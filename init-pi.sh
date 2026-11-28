@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # init-pi.sh — 将仓库中的 Pi 专属配置、全局指令、扩展、快捷键、shell 包装与跨运行时插件同步到本机：
+#   0. 按 pi/version.json 精确锁定对齐本机 Pi 主版本（npm install -g <package>@<version>；--skip-install / PI_SKIP_INSTALL=1 跳过，
+#      PI_NPM_REGISTRY 可覆盖安装源，默认使用本机 npm 配置）
 #   1. pi/settings.json 深度合并进 ~/.pi/agent/settings.json，按序注入仓内 pi/extensions/* 与 skills/（保留本机配置与其他扩展）
 #      并对共用状态目录 ~/.qwen/cliproxyapi/config.yaml 增量补齐 Antigravity 防风控基线（manager.py sync-config）
 #   2. pi/keybindings.json 软链接为 ~/.pi/agent/keybindings.json
@@ -29,15 +31,20 @@ APPLY_PATCH_TARGET="$AGENT_DIR/bin/apply_patch"
 PI_PLUGINS_TARGET="${PI_PLUGINS_DIR:-$HOME/.agents/plugins}"
 SHELL_RC="${PI_SHELL_RC:-$HOME/.zshrc}"
 PI_DOCS_SKILL_TARGET="${PI_DOCS_SKILL_DIR:-$SCRIPT_DIR/.agents/skills/pi-docs}"
+VERSION_LOCK_SRC="$SCRIPT_DIR/pi/version.json"
+DETECT_PI_PKG="$SCRIPT_DIR/pi/scripts/detect-pi-package.py"
 DRY_RUN=0
+SKIP_INSTALL="${PI_SKIP_INSTALL:-0}"
 
 usage() {
   cat <<EOF
-用法: ./init-pi.sh [--dry-run]
+用法: ./init-pi.sh [--dry-run] [--skip-install]
 
-将仓库中的 Pi 设置模板、全局指令、扩展、快捷键、shell 包装与跨运行时插件同步到本机。
-  --dry-run   只预览将发生的变更，不写入
-  -h, --help  显示本帮助
+将仓库中的 Pi 设置模板、全局指令、扩展、快捷键、shell 包装与跨运行时插件同步到本机，
+并按 pi/version.json 自动对齐本机 Pi 主版本（精确锁版）。
+  --dry-run       只预览将发生的变更，不写入
+  --skip-install  跳过 Pi 本体版本对齐（仅同步配置，不调用 npm）
+  -h, --help      显示本帮助
 
 环境变量:
   PI_AGENT_DIR        覆盖 Pi 配置根目录（默认 \$PI_CODING_AGENT_DIR 或 ~/.pi/agent）
@@ -48,6 +55,8 @@ usage() {
   PI_SHELL_RC         覆盖 shell 注册目标（默认 ~/.zshrc）
   PI_PACKAGE_DIR      指定本机 @earendil-works/pi-coding-agent 包目录（默认自动探测）
   PI_DOCS_SKILL_DIR   覆盖 pi-docs 文档软链落点（默认 <仓库根>/.agents/skills/pi-docs）
+  PI_SKIP_INSTALL     设为 1 时等效 --skip-install，跳过 Pi 本体版本对齐
+  PI_NPM_REGISTRY     可选覆盖 npm registry（仅安装 Pi 本体时生效；默认使用本机 npm 配置）
   CLIPROXYAPI_STATE_DIR 覆盖 cliproxyapi 状态目录（默认 ~/.qwen/cliproxyapi；其 config.yaml 存在时增量补齐基线段）
 EOF
 }
@@ -57,6 +66,7 @@ die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --skip-install) SKIP_INSTALL=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "未知参数: $1" ;;
   esac
@@ -69,6 +79,86 @@ command -v python3 >/dev/null 2>&1 || die "需要 python3"
 [[ -f "$GLOBAL_MD_SRC" ]] || die "找不到 Pi 全局指令文件: $GLOBAL_MD_SRC"
 [[ -f "$SHELL_SNIPPET" ]] || die "找不到 Pi shell 片段: $SHELL_SNIPPET"
 [[ -f "$APPLY_PATCH_SRC" ]] || die "找不到 apply_patch 工具: $APPLY_PATCH_SRC"
+[[ -f "$VERSION_LOCK_SRC" ]] || die "找不到 Pi 版本锁定文件: $VERSION_LOCK_SRC"
+[[ -f "$DETECT_PI_PKG" ]] || die "找不到 Pi 包探测脚本: $DETECT_PI_PKG"
+
+# 严格解析 pi/version.json：package 为非空字符串，version 为精确 semver（禁止范围/浮动 tag）
+VERSION_LOCK_OUT="$(python3 - "$VERSION_LOCK_SRC" <<'PY'
+import json, re, sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as e:
+    sys.exit(f"错误: 解析 Pi 版本锁定文件失败: {path}: {e}")
+if not isinstance(data, dict):
+    sys.exit(f"错误: {path} 顶层不是 JSON 对象")
+pkg = data.get("package")
+ver = data.get("version")
+if not isinstance(pkg, str) or not pkg.strip():
+    sys.exit(f"错误: {path} 的 package 必须是非空字符串")
+if not isinstance(ver, str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*", ver):
+    sys.exit(f"错误: {path} 的 version 必须是精确 semver（如 1.7.0，禁止 ^/~ 范围或 latest 等浮动 tag）: {ver!r}")
+print(pkg)
+print(ver)
+PY
+)" || die "Pi 版本锁定文件校验失败: $VERSION_LOCK_SRC"
+{ IFS= read -r PI_LOCKED_PACKAGE; IFS= read -r PI_LOCKED_VERSION; } <<< "$VERSION_LOCK_OUT"
+
+# 探测本机 Pi 包：输出 root/name/version 三行到全局变量（未找到时置空）
+PI_PKG_ROOT=""
+PI_PKG_NAME=""
+PI_PKG_VERSION=""
+probe_pi_package() {
+  local out
+  out="$(python3 "$DETECT_PI_PKG" "${PI_PACKAGE_DIR:-}" "$PI_LOCKED_PACKAGE")"
+  PI_PKG_ROOT=""; PI_PKG_NAME=""; PI_PKG_VERSION=""
+  if [[ -n "$out" ]]; then
+    { IFS= read -r PI_PKG_ROOT; IFS= read -r PI_PKG_NAME; IFS= read -r PI_PKG_VERSION; } <<< "$out"
+  fi
+}
+
+# --- 0. 对齐 Pi 本体锁定版本（pi/version.json；幂等，已锁定时零联网） ---
+if [[ "$SKIP_INSTALL" == "1" ]]; then
+  echo "Pi 本体：已跳过版本对齐（--skip-install / PI_SKIP_INSTALL=1）"
+  probe_pi_package
+else
+  probe_pi_package
+  if [[ "$PI_PKG_NAME" == "$PI_LOCKED_PACKAGE" && "$PI_PKG_VERSION" == "$PI_LOCKED_VERSION" ]]; then
+    echo "Pi 本体：已锁定为 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}，无需安装"
+  else
+    INSTALL_CMD=(npm install -g "${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}" --no-audit --no-fund)
+    if [[ -n "${PI_NPM_REGISTRY:-}" ]]; then
+      INSTALL_CMD+=(--registry "$PI_NPM_REGISTRY")
+    fi
+    CURRENT_DESC="未安装"
+    if [[ -n "$PI_PKG_ROOT" ]]; then
+      CURRENT_DESC="${PI_PKG_NAME}@${PI_PKG_VERSION}（${PI_PKG_ROOT}）"
+    fi
+    if [[ "$DRY_RUN" == 1 ]]; then
+      echo "[dry-run] Pi 本体：当前 ${CURRENT_DESC}，目标 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}；将运行: ${INSTALL_CMD[*]}"
+    else
+      command -v npm >/dev/null 2>&1 || die "需要 npm 以安装 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（可用 --skip-install 仅同步配置）"
+      echo "Pi 本体：安装 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（当前 ${CURRENT_DESC}）"
+      if ! "${INSTALL_CMD[@]}"; then
+        printf '错误: 安装 %s@%s 失败。若默认 npm 源尚未同步该版本，可用 PI_NPM_REGISTRY=https://registry.npmmirror.com ./init-pi.sh 重试；或用 --skip-install（或 PI_SKIP_INSTALL=1）仅同步配置。\n' \
+          "$PI_LOCKED_PACKAGE" "$PI_LOCKED_VERSION" >&2
+        exit 1
+      fi
+      probe_pi_package
+      if [[ "$PI_PKG_NAME" == "$PI_LOCKED_PACKAGE" && "$PI_PKG_VERSION" == "$PI_LOCKED_VERSION" ]]; then
+        echo "Pi 本体：已对齐到 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（${PI_PKG_ROOT}）"
+      elif [[ -n "$PI_PKG_ROOT" ]]; then
+        printf '警告: 安装完成后探测到的 Pi 包仍为 %s@%s（路径 %s），不是目标 %s@%s；可能 PATH 中存在更高优先级的旧 pi 二进制，或 PI_PACKAGE_DIR 指向旧包，请检查。\n' \
+          "$PI_PKG_NAME" "$PI_PKG_VERSION" "$PI_PKG_ROOT" "$PI_LOCKED_PACKAGE" "$PI_LOCKED_VERSION" >&2
+      else
+        printf '警告: 安装完成后仍未探测到 Pi 包（目标 %s@%s）；请检查 npm 全局 bin 是否在 PATH 中，或传 PI_PACKAGE_DIR=<包目录>。\n' \
+          "$PI_LOCKED_PACKAGE" "$PI_LOCKED_VERSION" >&2
+      fi
+    fi
+  fi
+fi
 
 # --- 1. 合并 pi/settings.json + 注入受管 pi/extensions/* 与 skills/ ---
 PI_SYNC_DRY_RUN="$DRY_RUN" python3 - "$TEMPLATE" "$SETTINGS_TARGET" "$EXTENSIONS_SRC" "$SKILLS_SRC" <<'PY'
@@ -414,61 +504,7 @@ if backup_path:
 PY
 
 # --- 6. 软链接本机 @earendil-works/pi-coding-agent 文档到 .agents/skills/pi-docs/ ---
-PI_PKG_ROOT="$(python3 - "${PI_PACKAGE_DIR:-}" <<'PY'
-import json, os, shutil, subprocess, sys
-from pathlib import Path
-
-override = sys.argv[1].strip()
-valid_names = {"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}
-
-def is_pi_pkg(path: Path) -> bool:
-    pkg = path / "package.json"
-    if not (pkg.is_file() and (path / "docs").is_dir()):
-        return False
-    try:
-        name = json.loads(pkg.read_text(encoding="utf-8")).get("name")
-    except Exception:
-        return False
-    return name in valid_names
-
-def find_from_bin() -> Path | None:
-    pi_bin = shutil.which("pi")
-    if not pi_bin:
-        return None
-    real = Path(os.path.realpath(pi_bin))
-    for parent in real.parents:
-        if is_pi_pkg(parent):
-            return parent
-    return None
-
-def candidates():
-    if override:
-        yield Path(override).expanduser()
-        return
-    from_bin = find_from_bin()
-    if from_bin:
-        yield from_bin
-    npm = shutil.which("npm")
-    if npm:
-        try:
-            res = subprocess.run([npm, "root", "-g"], text=True, capture_output=True, timeout=3, check=False)
-            if res.returncode == 0 and res.stdout.strip():
-                root = Path(res.stdout.strip())
-                yield root / "@earendil-works" / "pi-coding-agent"
-                yield root / "@mariozechner" / "pi-coding-agent"
-        except Exception:
-            pass
-    for base in ("/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules"):
-        yield Path(base) / "@earendil-works" / "pi-coding-agent"
-        yield Path(base) / "@mariozechner" / "pi-coding-agent"
-
-for cand in candidates():
-    if is_pi_pkg(cand):
-        print(os.path.realpath(cand))
-        sys.exit(0)
-PY
-)"
-
+# 复用 Step 0 的探测结果（若刚完成安装，则为重新探测后的最新包路径）
 if [[ -n "$PI_PKG_ROOT" ]]; then
   [[ "$DRY_RUN" == 1 ]] || mkdir -p "$PI_DOCS_SKILL_TARGET"
   for asset in docs examples schemas README.md; do

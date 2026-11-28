@@ -7,8 +7,9 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 | 路径 | 说明 |
 |---|---|
 | `init-qwen.sh` | Qwen 同步脚本：合并设置 + 注入 HARNESS_CONFIG_ROOT + 链接插件 + 注册 shell 片段 + 链接全局 QWEN.md + 链接 agent 定义 + 注入 cliproxyapi 懒加载 SessionStart hook（清理旧版 SessionEnd 回收 hook）、清理 comfyui-draw 旧版 classic hooks（已迁 Mods）与旧版 codex-proxy hooks、迁移旧 codex-proxy 状态目录 |
-| `init-pi.sh` | 同步到 Pi：合并 `pi/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/` 到 `~/.pi/agent/settings.json` + 链接 `pi/keybindings.json` + 链接 `pi/GLOBAL.md` 到 `~/.pi/agent/AGENTS.md` + 复制 `pi/bin/apply_patch` 到 `~/.pi/agent/bin/` + 链接跨运行时插件到 `~/.agents/plugins` + 注册 `pi/shell.zsh` 到 `~/.zshrc` + 自动软链本机 Pi 包文档到 `.agents/skills/pi-docs/` |
+| `init-pi.sh` | 同步到 Pi：按 `pi/version.json` 对齐 Pi 主版本（`--skip-install` / `PI_SKIP_INSTALL=1` 跳过，`PI_NPM_REGISTRY` 可选覆盖安装源）+ 合并 `pi/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/` 到 `~/.pi/agent/settings.json` + 链接 `pi/keybindings.json` + 链接 `pi/GLOBAL.md` 到 `~/.pi/agent/AGENTS.md` + 复制 `pi/bin/apply_patch` 到 `~/.pi/agent/bin/` + 链接跨运行时插件到 `~/.agents/plugins` + 注册 `pi/shell.zsh` 到 `~/.zshrc` + 自动软链本机 Pi 包文档到 `.agents/skills/pi-docs/` |
 | `pi/settings.json` | Pi 跨机通用设置模板（`hideThinkingBlock`、`cacheWarming`、`defaultTools` 与锁版社区包 `npm:@arhen/pi-core-ask@1.1.0` / `git:github.com/mhbzhy-lost/pi-dcp@v1.0.1`），深度合并进 `~/.pi/agent/settings.json`（保留本机模型、本地 packages 与非受管扩展） |
+| `pi/version.json` | Pi 主版本精确锁定（`@earendil-works/pi-coding-agent@1.7.0`，仅 `package`/`version` 两键），`init-pi.sh` 默认自动 `npm install -g` 对齐：已锁定则幂等跳过，`--skip-install` / `PI_SKIP_INSTALL=1` 仅同步配置，`PI_NPM_REGISTRY` 可选覆盖 registry（默认用本机 npm 配置） |
 | `pi/GLOBAL.md` | Pi 全局指令（Commit 规范、Pi bin 工具与 `bash_async` 约定），软链接为 `~/.pi/agent/AGENTS.md`（仓内不命名为 `AGENTS.md` 避免目录扫描误加载） |
 | `pi/keybindings.json` | Pi 快捷键配置（`alt+p` / `shift+alt+p` 切换模型），软链接为 `~/.pi/agent/keybindings.json` |
 | `pi/bin/` | Pi 辅助工具 `apply_patch`（由 `init-pi.sh` 复制到 `~/.pi/agent/bin/apply_patch`，与 Pi 原生管理的 `fd` / `rg` 一同自动进入 Pi bash 子进程 `PATH`） |
@@ -37,7 +38,7 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 本仓按运行时分为四块，各自由对应 init 脚本幂等同步；凭据与 per-machine 状态一律不入库：
 
 - **Qwen Code（`./init-qwen.sh`）**：模板中定义的设置键；`plugins/*` → `~/.qwen/extensions/<name>` 软链接；`qwen/shell.zsh` 的 source 注册进 `~/.zshrc`；`qwen/QWEN.md` → `~/.qwen/QWEN.md` 软链接（全局指令）；`skills/` 经注入的 `skills.directories` 加载（user 级 skill）；`qwen/agents/*.md` → `~/.qwen/agents/<name>.md` 逐文件软链接（subagent 定义）；`qwen/extensions/*` → `~/.qwen/extensions/<name>` 软链接 + cliproxyapi 懒加载 `SessionStart` hook 注入 settings（同时清理旧版 `SessionEnd` 回收 hook、comfyui-draw 旧版 classic hooks 与旧版 codex-proxy hooks、旧 `codex-proxy` 软链，并迁移 `~/.qwen/codex-proxy` → `~/.qwen/cliproxyapi`）。
-- **Pi（`./init-pi.sh`）**：`pi/settings.json` 深度合并进 `~/.pi/agent/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/`（保留本机模型、本地 packages 与非受管扩展；自动剔除已退役受管扩展的遗留路径）；`pi/keybindings.json`、`pi/GLOBAL.md`（→ `AGENTS.md`）软链接；`plugins/*` 逐插件软链到 `~/.agents/plugins/`（Pi 经 `agent-plugins` 扩展加载）；注册 `pi/shell.zsh`；软链本机 Pi 包文档到 `.agents/skills/pi-docs/`。
+- **Pi（`./init-pi.sh`）**：按 `pi/version.json` 自动对齐 Pi 主版本（精确锁版 `@earendil-works/pi-coding-agent@1.7.0`；已锁定则零联网跳过，`--skip-install` / `PI_SKIP_INSTALL=1` 跳过安装，`PI_NPM_REGISTRY` 覆盖安装源）；`pi/settings.json` 深度合并进 `~/.pi/agent/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/`（保留本机模型、本地 packages 与非受管扩展；自动剔除已退役受管扩展的遗留路径）；`pi/keybindings.json`、`pi/GLOBAL.md`（→ `AGENTS.md`）软链接；`plugins/*` 逐插件软链到 `~/.agents/plugins/`（Pi 经 `agent-plugins` 扩展加载）；注册 `pi/shell.zsh`；软链本机 Pi 包文档到 `.agents/skills/pi-docs/`。
 - **AGY（`./init-agy.sh`）**：`agy/settings.json` 深度合并进 `~/.gemini/antigravity-cli/settings.json`；`plugins/*` 软链到 `~/.gemini/config/plugins`；`skills/` 目录注册进 `skills.json`；`agy/rules/*.md`、`agy/agents/*.md` 逐文件软链；`agy/hooks/` 按名注入 `hooks.json`；注册 `agy/shell.zsh`。
 - **remote-terminal（`./init-remote.sh`，可选）**：检查 Node >= 22.19 与 tmux、按需 `npm install`、注册 `rt` / `rtctl` 包装进 `~/.zshrc`；运行时状态与配置保存在 `~/.harness-remote/`，不入库。
 - **不同步（per-machine）**：Qwen 的 `model`、`fastModel`、`agents.modelGrades`、`modelProviders`、`security.auth`、`env` 中的密钥、`providerMetadata`、`$version`、`ui.autoModeAcknowledged`，Pi 的模型选择、`models.json`、`auth.json`、`enabledModels`，AGY 的本机登录态与模型选择，以及各插件的 `.env` / `.ssh/` / `config/*.env` 凭据等机器本地状态。具体模型、轻量档位映射、提供商和认证在各机器自行配置；模板只写 `fast` / `inherit` 等抽象角色档位。
@@ -109,6 +110,8 @@ cp plugins/deepseek-search/.env.example plugins/deepseek-search/.env   # 填写�
 ```bash
 ./init-qwen.sh --dry-run    # 预览 Qwen 变更
 ./init-pi.sh --dry-run      # 预览 Pi 变更
+./init-pi.sh --skip-install # 仅同步 Pi 配置，跳过 Pi 本体版本对齐（等效 PI_SKIP_INSTALL=1）
+PI_NPM_REGISTRY=https://registry.npmmirror.com ./init-pi.sh   # 默认 npm 源未同步锁定版本时覆盖安装源
 ./init-agy.sh --dry-run     # 预览 AGY 变更
 ./init-remote.sh --dry-run  # 预览 remote-terminal 变更
 python3 -m unittest discover -s tests -p 'test_*.py'   # Qwen 路由、Qwen/Pi/AGY/remote-terminal 同步脚本与 pi-manage-provider 回归测试

@@ -87,6 +87,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(shell_rc)
             env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
             env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
 
             res = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh"), "--dry-run"],
@@ -124,6 +125,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(shell_rc)
             env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
             env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
 
             res = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh")],
@@ -182,6 +184,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(shell_rc)
             env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
             env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
 
             first = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh")],
@@ -284,6 +287,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(Path(tmp) / ".zshrc")
             env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
             env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
 
             res = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh")],
@@ -560,6 +564,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
             env["PI_PACKAGE_DIR"] = str(fake_pkg)
             env["PI_DOCS_SKILL_DIR"] = str(docs_target)
+            env["PI_SKIP_INSTALL"] = "1"  # 假包版本 1.6.0 与锁版不同，离线测试须跳过版本对齐
 
             # 1. --dry-run 不落盘
             dry = subprocess.run(
@@ -625,6 +630,7 @@ class PiSyncTest(unittest.TestCase):
             env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
             env["PI_PACKAGE_DIR"] = str(tmp_path / "does-not-exist")
             env["PI_DOCS_SKILL_DIR"] = str(docs_target)
+            env["PI_SKIP_INSTALL"] = "1"
 
             res = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh")],
@@ -637,6 +643,178 @@ class PiSyncTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertIn("未找到本机 @earendil-works/pi-coding-agent 包", res.stdout)
             self.assertFalse(docs_target.exists())
+
+
+    # ---------- Pi 主版本锁定（pi/version.json + init-pi.sh 版本对齐，全部离线） ----------
+
+    @staticmethod
+    def _write_fake_pi_pkg(pkg_dir: Path, version: str) -> None:
+        for sub in ("docs", "examples", "schemas"):
+            (pkg_dir / sub).mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "README.md").write_text("# Pi\n", encoding="utf-8")
+        (pkg_dir / "package.json").write_text(
+            json.dumps({"name": "@earendil-works/pi-coding-agent", "version": version}),
+            encoding="utf-8",
+        )
+
+    def _lock_fixture(self, tmp_path: Path, installed_version: str | None):
+        """构造完全离线的锁版测试环境：假包目录 + 假 npm（PATH 隔离，记录每次调用参数）。"""
+        fake_pkg = tmp_path / "pkg"
+        if installed_version is not None:
+            self._write_fake_pi_pkg(fake_pkg, installed_version)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        npm_log = tmp_path / "npm-calls.jsonl"
+        fake_npm = bin_dir / "npm"
+        fake_npm.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "with open(os.environ['FAKE_NPM_LOG'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['root', '-g']:\n"
+            "    print(os.environ['FAKE_NPM_GLOBAL_ROOT']); sys.exit(0)\n"
+            "if os.environ.get('FAKE_NPM_FAIL') == '1':\n"
+            "    sys.stderr.write('fake npm: simulated install failure\\n'); sys.exit(7)\n"
+            "name, _, version = args[2].rpartition('@')\n"
+            "pkg_dir = os.environ['FAKE_NPM_PKG_DIR']\n"
+            "for sub in ('docs', 'examples', 'schemas'):\n"
+            "    os.makedirs(os.path.join(pkg_dir, sub), exist_ok=True)\n"
+            "with open(os.path.join(pkg_dir, 'README.md'), 'w') as f:\n"
+            "    f.write('# Pi\\n')\n"
+            "with open(os.path.join(pkg_dir, 'package.json'), 'w') as f:\n"
+            "    json.dump({'name': name, 'version': version}, f)\n",
+            encoding="utf-8",
+        )
+        fake_npm.chmod(0o755)
+        env = os.environ.copy()
+        env.pop("PI_NPM_REGISTRY", None)
+        env.pop("PI_SKIP_INSTALL", None)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["PI_AGENT_DIR"] = str(tmp_path / "agent")
+        env["PI_PLUGINS_DIR"] = str(tmp_path / "plugins")
+        env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
+        env["PI_PACKAGE_DIR"] = str(fake_pkg)
+        env["PI_DOCS_SKILL_DIR"] = str(tmp_path / "pi-docs")
+        env["FAKE_NPM_LOG"] = str(npm_log)
+        env["FAKE_NPM_GLOBAL_ROOT"] = str(tmp_path / "global-root")
+        env["FAKE_NPM_PKG_DIR"] = str(fake_pkg)
+        return env, fake_pkg, npm_log
+
+    @staticmethod
+    def _npm_calls(npm_log: Path) -> list:
+        if not npm_log.is_file():
+            return []
+        return [json.loads(line) for line in npm_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _run_init_pi(self, env: dict, *args: str):
+        return subprocess.run(
+            ["bash", str(ROOT / "init-pi.sh"), *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_pi_version_lock_file_pins_exact_version(self) -> None:
+        lock_path = ROOT / "pi/version.json"
+        self.assertTrue(lock_path.is_file(), msg=f"缺少版本锁定文件: {lock_path}")
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(data), {"package", "version"}, msg="锁定文件只应包含 package 与 version 两键")
+        self.assertEqual(data["package"], "@earendil-works/pi-coding-agent")
+        self.assertEqual(data["version"], "1.7.0")
+        self.assertRegex(data["version"], r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$")
+        self.assertFalse(data["version"].startswith(("^", "~", ">", "<", "=", "*")))
+        self.assertNotIn(data["version"], ("latest", "next", "dev"))
+
+    def test_init_pi_locked_version_never_calls_npm(self) -> None:
+        """已是锁定版本时，不传 --skip-install 也不调用 npm（幂等、零联网）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            env, fake_pkg, npm_log = self._lock_fixture(tmp_path, "1.7.0")
+            env["FAKE_NPM_FAIL"] = "1"  # 任何意外的 npm 调用都会失败，双保险
+            res = self._run_init_pi(env)
+            self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            self.assertIn("已锁定为 @earendil-works/pi-coding-agent@1.7.0", res.stdout)
+            self.assertEqual(self._npm_calls(npm_log), [], msg="已锁定时不得调用 npm")
+
+    def test_init_pi_version_mismatch_or_missing_dry_run_and_skip(self) -> None:
+        """版本不一致或缺失时：--dry-run 零写入零联网；--skip-install / PI_SKIP_INSTALL=1 均跳过 npm。"""
+        for installed in ("1.6.1", None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                env, fake_pkg, npm_log = self._lock_fixture(tmp_path, installed)
+                expected_cmd = "npm install -g @earendil-works/pi-coding-agent@1.7.0 --no-audit --no-fund"
+
+                dry = self._run_init_pi(env, "--dry-run")
+                self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+                self.assertIn("[dry-run] Pi 本体", dry.stdout)
+                self.assertIn(expected_cmd, dry.stdout)
+                self.assertIn("未安装" if installed is None else "1.6.1", dry.stdout)
+                self.assertEqual(self._npm_calls(npm_log), [], msg="dry-run 不得调用 npm")
+                self.assertFalse((tmp_path / "agent").exists())
+                self.assertFalse((tmp_path / "pi-docs").exists())
+
+                skip_flag = self._run_init_pi(env, "--skip-install")
+                self.assertEqual(skip_flag.returncode, 0, msg=skip_flag.stderr)
+                self.assertIn("已跳过版本对齐（--skip-install / PI_SKIP_INSTALL=1）", skip_flag.stdout)
+                self.assertEqual(self._npm_calls(npm_log), [], msg="--skip-install 不得调用 npm")
+
+                env["PI_SKIP_INSTALL"] = "1"
+                skip_env = self._run_init_pi(env)
+                self.assertEqual(skip_env.returncode, 0, msg=skip_env.stderr)
+                self.assertIn("已跳过版本对齐（--skip-install / PI_SKIP_INSTALL=1）", skip_env.stdout)
+                self.assertEqual(self._npm_calls(npm_log), [], msg="PI_SKIP_INSTALL=1 不得调用 npm")
+                if installed is not None:
+                    self.assertEqual(
+                        json.loads((fake_pkg / "package.json").read_text(encoding="utf-8"))["version"],
+                        "1.6.1",
+                        msg="跳过安装时不得改动已装包",
+                    )
+                else:
+                    self.assertFalse(fake_pkg.exists())
+
+    def test_init_pi_installs_locked_version_with_fake_npm(self) -> None:
+        """真实执行路径（假 npm）：参数精确、registry 覆盖生效、安装后对齐并建好 pi-docs 软链。"""
+        for installed in ("1.6.1", None):
+            for registry in (None, "https://registry.example.test"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp).resolve()
+                    env, fake_pkg, npm_log = self._lock_fixture(tmp_path, installed)
+                    if registry:
+                        env["PI_NPM_REGISTRY"] = registry
+                    res = self._run_init_pi(env)
+                    self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                    expected = ["install", "-g", "@earendil-works/pi-coding-agent@1.7.0", "--no-audit", "--no-fund"]
+                    if registry:
+                        expected += ["--registry", registry]
+                    self.assertEqual(self._npm_calls(npm_log), [expected], msg="npm 参数必须精确匹配锁版安装命令")
+                    self.assertEqual(
+                        json.loads((fake_pkg / "package.json").read_text(encoding="utf-8"))["version"],
+                        "1.7.0",
+                    )
+                    self.assertIn("已对齐到 @earendil-works/pi-coding-agent@1.7.0", res.stdout)
+                    for asset in ("docs", "examples", "schemas", "README.md"):
+                        link = tmp_path / "pi-docs" / asset
+                        self.assertTrue(link.is_symlink(), msg=f"安装后缺少 pi-docs 软链: {link}")
+                        self.assertEqual(link.resolve(), (fake_pkg / asset).resolve())
+
+    def test_init_pi_install_failure_exits_nonzero_with_hint(self) -> None:
+        """npm 安装失败时非零退出，stderr 含 PI_NPM_REGISTRY 与 --skip-install 提示。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            env, fake_pkg, npm_log = self._lock_fixture(tmp_path, "1.6.1")
+            env["FAKE_NPM_FAIL"] = "1"
+            res = self._run_init_pi(env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("PI_NPM_REGISTRY", res.stderr)
+            self.assertIn("--skip-install", res.stderr)
+            self.assertEqual(
+                json.loads((fake_pkg / "package.json").read_text(encoding="utf-8"))["version"],
+                "1.6.1",
+                msg="安装失败时不得改动已装包",
+            )
 
 
 if __name__ == "__main__":
