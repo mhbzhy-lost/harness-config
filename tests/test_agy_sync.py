@@ -491,6 +491,9 @@ class AgySyncTest(unittest.TestCase):
     def test_pi_worker_session_injector_hook_behavior(self) -> None:
         hook_path = ROOT / "agy/hooks/pi-worker-session-injector.py"
         self.assertTrue(hook_path.exists())
+        bound_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(bound_tmp.cleanup)
+        bound_path = str(Path(bound_tmp.name) / "monitor-bound.json")
 
         def run_hook(stdin_text: str, extra_env: dict | None = None) -> dict:
             # 清理 ANTIGRAVITY_* 环境变量，保证断言不受本机运行态影响
@@ -499,6 +502,7 @@ class AgySyncTest(unittest.TestCase):
                 for k, v in os.environ.items()
                 if not k.startswith("ANTIGRAVITY_")
             }
+            env["AGY_MONITOR_BOUND_PATH"] = bound_path
             if extra_env:
                 env.update(extra_env)
             res = subprocess.run(
@@ -511,6 +515,25 @@ class AgySyncTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             return json.loads(res.stdout)
+
+        def bind_monitor(conv: str) -> None:
+            out = run_hook(
+                json.dumps(
+                    {
+                        "conversationId": conv,
+                        "cwd": "/repo/app",
+                        "toolCall": {
+                            "name": "mcp_pi-worker_pi-worker_pi_worker_monitor",
+                            "args": {},
+                        },
+                    }
+                )
+            )
+            self.assertEqual(out["decision"], "allow")
+
+        # 机械门禁：先经 pi_worker_monitor 绑定待测会话，再验证 start 注入
+        bind_monitor("conv-123")
+        bind_monitor("conv-456")
 
         # 1. Eager pi_worker_start 缺省 parentSessionId → 自动补全 conversationId
         self.assertEqual(
@@ -656,6 +679,7 @@ class AgySyncTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as cache_tmp:
             cache_path = str(Path(cache_tmp) / "title-cache.json")
+            bound_path = str(Path(cache_tmp) / "monitor-bound.json")
 
             def run_hook(payload: dict, extra_env: dict | None = None) -> dict:
                 env = {
@@ -664,6 +688,7 @@ class AgySyncTest(unittest.TestCase):
                     if not k.startswith("ANTIGRAVITY_")
                 }
                 env["AGY_TITLE_CACHE_PATH"] = cache_path
+                env["AGY_MONITOR_BOUND_PATH"] = bound_path
                 if extra_env:
                     env.update(extra_env)
                 res = subprocess.run(
@@ -677,7 +702,24 @@ class AgySyncTest(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, msg=res.stderr)
                 return json.loads(res.stdout)
 
+            def bind_monitor(conv: str, extra_env: dict | None = None) -> None:
+                out = run_hook(
+                    {
+                        "conversationId": conv,
+                        "cwd": "/repo/app",
+                        "toolCall": {
+                            "name": "mcp_pi-worker_pi-worker_pi_worker_monitor",
+                            "args": {},
+                        },
+                    },
+                    extra_env,
+                )
+                self.assertEqual(out["decision"], "allow")
+
             try:
+                # 机械门禁：先经 pi_worker_monitor 绑定待测会话（与 start 同 LS 地址）
+                bind_monitor("conv-t1", ls_env)
+
                 # 1. Eager start：ConversationService 命中 → 清洗单行后注入
                 self.assertEqual(
                     run_hook(
@@ -735,6 +777,8 @@ class AgySyncTest(unittest.TestCase):
                         "args": {"cwd": "/repo/app", "prompt": "x"},
                     },
                 }
+                bind_monitor("conv-summary", ls_env)
+                bind_monitor("conv-long", ls_env)
                 out = run_hook({**eager_start, "conversationId": "conv-summary"}, ls_env)
                 self.assertEqual(out["overwrite"]["parentSessionTitle"], "摘要 标题")
                 out = run_hook({**eager_start, "conversationId": "conv-long"}, ls_env)
@@ -747,6 +791,7 @@ class AgySyncTest(unittest.TestCase):
                     (ls_env, "conv-bad"),
                     (None, "conv-t1"),
                 ):
+                    bind_monitor(conv, env)
                     out = run_hook(
                         {
                             "conversationId": conv,
@@ -863,6 +908,123 @@ class AgySyncTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_pi_worker_session_injector_enforces_monitor_before_start(self) -> None:
+        """机械硬门禁：pi_worker_start 前必须已完成当前会话 pi_worker_monitor 绑定（Eager/Lazy 双路径）。"""
+        hook_path = ROOT / "agy/hooks/pi-worker-session-injector.py"
+        self.assertTrue(hook_path.exists())
+        bound_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(bound_tmp.cleanup)
+        bound_path = str(Path(bound_tmp.name) / "monitor-bound.json")
+
+        def run_hook(payload: dict, extra_env: dict | None = None) -> dict:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("ANTIGRAVITY_")
+            }
+            env["AGY_MONITOR_BOUND_PATH"] = bound_path
+            if extra_env:
+                env.update(extra_env)
+            res = subprocess.run(
+                ["python3", str(hook_path)],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            return json.loads(res.stdout)
+
+        def start_payload(conv: str | None, lazy: bool = False) -> dict:
+            args = {"cwd": "/repo/app", "prompt": "x"}
+            if lazy:
+                tool_call = {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "pi-worker_pi-worker",
+                        "ToolName": "pi_worker_start",
+                        "Arguments": args,
+                    },
+                }
+            else:
+                tool_call = {"name": "mcp_pi-worker_pi-worker_pi_worker_start", "args": args}
+            payload: dict = {"cwd": "/repo/app", "toolCall": tool_call}
+            if conv is not None:
+                payload["conversationId"] = conv
+            return payload
+
+        def monitor_payload(conv: str, lazy: bool = False) -> dict:
+            if lazy:
+                tool_call = {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "pi-worker_pi-worker",
+                        "ToolName": "pi_worker_monitor",
+                        "Arguments": {},
+                    },
+                }
+            else:
+                tool_call = {"name": "mcp_pi-worker_pi-worker_pi_worker_monitor", "args": {}}
+            return {"conversationId": conv, "cwd": "/repo/app", "toolCall": tool_call}
+
+        # 仅设 LS 地址、不设 CSRF token：不会发起真实 LS 请求，仅影响绑定账本键
+        ls_a = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:10001"}
+        ls_b = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:10002"}
+
+        # 1. 未绑定：Eager 与 Lazy pi_worker_start 均机械拦截，reason 含工具名与会话 ID
+        for lazy in (False, True):
+            out = run_hook(start_payload("conv-a", lazy=lazy), ls_a)
+            self.assertEqual(out["decision"], "deny")
+            self.assertIn("pi_worker_monitor", out["reason"])
+            self.assertIn("conv-a", out["reason"])
+
+        # 2a. Eager monitor 绑定后，同会话 Eager start 立刻放行并补全 parentSessionId
+        out = run_hook(monitor_payload("conv-a"), ls_a)
+        self.assertEqual(out["decision"], "allow")
+        self.assertEqual(
+            run_hook(start_payload("conv-a"), ls_a),
+            {"decision": "allow", "overwrite": {"parentSessionId": "conv-a"}},
+        )
+
+        # 2b. Lazy monitor 绑定（另一会话）后，同会话 Lazy start 立刻放行并补全 Arguments
+        out = run_hook(monitor_payload("conv-lazy", lazy=True), ls_a)
+        self.assertEqual(out["decision"], "allow")
+        self.assertEqual(
+            run_hook(start_payload("conv-lazy", lazy=True), ls_a),
+            {
+                "decision": "allow",
+                "overwrite": {
+                    "Arguments": {
+                        "cwd": "/repo/app",
+                        "prompt": "x",
+                        "parentSessionId": "conv-lazy",
+                    }
+                },
+            },
+        )
+
+        # 3. 其他会话不受已绑定会话影响，直到它自己调过 pi_worker_monitor
+        out = run_hook(start_payload("conv-other"), ls_a)
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("conv-other", out["reason"])
+        self.assertEqual(run_hook(monitor_payload("conv-other"), ls_a)["decision"], "allow")
+        self.assertEqual(run_hook(start_payload("conv-other"), ls_a)["decision"], "allow")
+
+        # 4. LS 地址变更（模拟 IDE/LS 重启）后，同会话需重新绑定才放行
+        out = run_hook(start_payload("conv-a"), ls_b)
+        self.assertEqual(out["decision"], "deny")
+        self.assertEqual(run_hook(monitor_payload("conv-a"), ls_b)["decision"], "allow")
+        self.assertEqual(run_hook(start_payload("conv-a"), ls_b)["decision"], "allow")
+        # 原地址下的绑定仍在，不受新地址重绑影响
+        self.assertEqual(run_hook(start_payload("conv-a"), ls_a)["decision"], "allow")
+
+        # 5. 缺 conversationId 的异常载荷 → fail-open 放行
+        self.assertEqual(run_hook(start_payload(None), ls_a), {"decision": "allow"})
+        self.assertEqual(
+            run_hook(start_payload(None, lazy=True), ls_a), {"decision": "allow"}
+        )
 
     def test_agy_settings_enables_alt_screen(self) -> None:
         settings_path = ROOT / "agy/settings.json"
@@ -1350,8 +1512,24 @@ class AgySyncTest(unittest.TestCase):
             hook_env["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{server.server_address[1]}"
             hook_env["ANTIGRAVITY_CSRF_TOKEN"] = "csrf-test"
             hook_env["AGY_TITLE_CACHE_PATH"] = str(cache_path)
+            hook_env["AGY_MONITOR_BOUND_PATH"] = str(tmp_path / "monitor-bound.json")
 
             try:
+                # 机械门禁：先经 pi_worker_monitor 绑定 conv-cache-ok（首次 LS 请求发生在绑定时）
+                bind_payload = json.dumps(
+                    {
+                        "conversationId": "conv-cache-ok",
+                        "cwd": "/repo/app",
+                        "toolCall": {
+                            "name": "mcp_pi-worker_pi-worker_pi_worker_monitor",
+                            "args": {},
+                        },
+                    }
+                )
+                bind_res = subprocess.run(["sh", "-c", cmd], input=bind_payload, env=hook_env, text=True, capture_output=True, check=False)
+                self.assertEqual(bind_res.returncode, 0, msg=bind_res.stderr)
+                self.assertEqual(json.loads(bind_res.stdout)["decision"], "allow")
+
                 payload = json.dumps(
                     {
                         "conversationId": "conv-cache-ok",
@@ -1375,6 +1553,17 @@ class AgySyncTest(unittest.TestCase):
                 self.assertEqual(hits, ["conv-cache-ok"], msg="命中缓存不应再次请求 LS")
 
                 # 失败负缓存 30s：同一失败会话第二次不再请求 LS，降级 lastUserInput
+                fail_bind = json.dumps(
+                    {
+                        "conversationId": "conv-fail",
+                        "cwd": "/repo/app",
+                        "toolCall": {
+                            "name": "mcp_pi-worker_pi-worker_pi_worker_monitor",
+                            "args": {},
+                        },
+                    }
+                )
+                subprocess.run(["sh", "-c", cmd], input=fail_bind, env=hook_env, text=True, capture_output=True, check=False)
                 fail_payload = json.dumps(
                     {
                         "conversationId": "conv-fail",

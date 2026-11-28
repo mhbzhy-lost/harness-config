@@ -9,7 +9,14 @@ Lazy 间接调用（call_mcp_tool + ServerName/ToolName/Arguments）：
   GetConversation 读取 annotations.title / state.summary（350ms 超时），
   失败或未配置环境变量时降级取 payload.lastUserInput 首条非空行；
 - 显式传入的 parentSessionId / parentSessionTitle / cwd 原样保留；
-  任何异常 fail-open 放行，绝不阻塞工具调用。
+- 机械硬门禁：pi_worker_start（Eager 与 Lazy 双路径）前必须已在当前会话调用过
+  pi_worker_monitor 完成侧面板作用域绑定，否则返回 deny；绑定账本按
+  (ANTIGRAVITY_LS_ADDRESS, conversationId) 记录（IDE/LS 重启换端口后旧绑定
+  自动失效、强制重绑），单条 TTL 24 小时、最多 256 条，私有本地文件默认
+  ~/.cache/harness-config/agy-pi-worker-monitor-bound.json，可经环境变量
+  AGY_MONITOR_BOUND_PATH 覆盖（便于测试隔离）；缺 conversationId 或账本
+  遇到不可恢复 IO/权限/符号链接异常时 fail-open 放行；
+- 其余任何异常 fail-open 放行，绝不阻塞工具调用。
 """
 
 import json
@@ -26,6 +33,8 @@ _CONVERSATION_TIMEOUT_SECONDS = 0.35
 _TITLE_CACHE_OK_TTL_SECONDS = 300.0
 _TITLE_CACHE_FAIL_TTL_SECONDS = 30.0
 _TITLE_CACHE_MAX_ENTRIES = 128
+_MONITOR_BOUND_TTL_SECONDS = 86400.0
+_MONITOR_BOUND_MAX_ENTRIES = 256
 
 
 def _non_empty_str(value) -> str | None:
@@ -109,7 +118,12 @@ def _load_title_cache(cache_path: Path, now: float) -> dict[str, dict]:
     return valid
 
 
-def _save_title_cache(cache_path: Path, entries: dict[str, dict], now: float) -> None:
+def _save_title_cache(
+    cache_path: Path,
+    entries: dict[str, dict],
+    now: float,
+    max_entries: int = _TITLE_CACHE_MAX_ENTRIES,
+) -> None:
     try:
         if not _ensure_private_dir(cache_path.parent):
             return
@@ -118,12 +132,12 @@ def _save_title_cache(cache_path: Path, entries: dict[str, dict], now: float) ->
             for k, v in entries.items()
             if isinstance(v, dict) and isinstance(v.get("expiresAt"), (int, float)) and v["expiresAt"] > now
         ]
-        if len(pruned) > _TITLE_CACHE_MAX_ENTRIES:
+        if len(pruned) > max_entries:
             pruned.sort(
                 key=lambda item: item[1].get("updatedAt", 0) if isinstance(item[1].get("updatedAt"), (int, float)) else 0,
                 reverse=True,
             )
-            pruned = pruned[:_TITLE_CACHE_MAX_ENTRIES]
+            pruned = pruned[:max_entries]
         payload = json.dumps({"entries": dict(pruned)}, ensure_ascii=False)
         tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -146,6 +160,108 @@ def _save_title_cache(cache_path: Path, entries: dict[str, dict], now: float) ->
                 pass
     except Exception:
         pass
+
+
+def _monitor_bound_path() -> Path:
+    configured = _non_empty_str(os.environ.get("AGY_MONITOR_BOUND_PATH"))
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".cache" / "harness-config" / "agy-pi-worker-monitor-bound.json"
+
+
+def _monitor_bound_key(conv_id: str) -> str:
+    ls_address = _non_empty_str(os.environ.get("ANTIGRAVITY_LS_ADDRESS"))
+    return f"{ls_address or ''}\0{conv_id}"
+
+
+def _load_monitor_bound(now: float) -> dict[str, dict] | None:
+    """读取监控绑定账本。
+
+    文件不存在/内容损坏 → {}（视为未绑定）；
+    不可恢复 IO/权限/符号链接异常 → None（调用方 fail-open 放行）。
+    """
+    bound_path = _monitor_bound_path()
+    try:
+        if bound_path.parent.is_symlink():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(bound_path, flags)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            raw = json.load(f)
+    except (ValueError, UnicodeDecodeError):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return {}
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    valid: dict[str, dict] = {}
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        expires_at = entry.get("expiresAt")
+        if isinstance(expires_at, (int, float)) and expires_at > now:
+            valid[key] = entry
+    return valid
+
+
+def _is_monitor_bound(conv_id: str) -> bool:
+    try:
+        entries = _load_monitor_bound(time.time())
+        if entries is None:
+            return True  # 账本不可读 → fail-open，不因文件系统故障卡死工具链
+        return _monitor_bound_key(conv_id) in entries
+    except Exception:
+        return True
+
+
+def _record_monitor_bound(conv_id: str) -> None:
+    try:
+        now = time.time()
+        entries = _load_monitor_bound(now)
+        if entries is None:
+            return
+        entries[_monitor_bound_key(conv_id)] = {
+            "expiresAt": now + _MONITOR_BOUND_TTL_SECONDS,
+            "updatedAt": now,
+        }
+        _save_title_cache(
+            _monitor_bound_path(), entries, now, max_entries=_MONITOR_BOUND_MAX_ENTRIES
+        )
+    except Exception:
+        pass
+
+
+def _monitor_required_deny(conv_id: str) -> dict:
+    return {
+        "decision": "deny",
+        "reason": (
+            f"本会话（{conv_id}）尚未调用 pi_worker_monitor 绑定侧面板作用域，已机械拦截 pi_worker_start；"
+            "请先调用 pi_worker_monitor（<10ms 同步返回）完成当前会话绑定后再派发任务。"
+        ),
+    }
 
 
 def _fetch_conversation_title(conv_id: str) -> str | None:
@@ -269,6 +385,10 @@ def inject_pi_worker_session(payload: dict) -> dict:
             return {"decision": "allow"}
         if target_tool not in ("pi_worker_start", "pi_worker_monitor"):
             return {"decision": "allow"}
+        if target_tool == "pi_worker_start" and conv_id and not _is_monitor_bound(conv_id):
+            return _monitor_required_deny(conv_id)
+        if target_tool == "pi_worker_monitor" and conv_id:
+            _record_monitor_bound(conv_id)
         raw_inner = args.get("Arguments")
         inner = dict(raw_inner) if isinstance(raw_inner, dict) else {}
         changed = False
@@ -288,6 +408,8 @@ def inject_pi_worker_session(payload: dict) -> dict:
 
     # 2. Eager 路径：直接工具调用（前缀可能为 mcp_pi-worker_pi-worker_ 或无前缀）
     if tool_name.endswith("pi_worker_start"):
+        if conv_id and not _is_monitor_bound(conv_id):
+            return _monitor_required_deny(conv_id)
         overwrite: dict[str, str] = {}
         if conv_id and not _non_empty_str(args.get("parentSessionId")):
             overwrite["parentSessionId"] = conv_id
@@ -299,6 +421,8 @@ def inject_pi_worker_session(payload: dict) -> dict:
         return {"decision": "allow"}
 
     if tool_name.endswith("pi_worker_monitor"):
+        if conv_id:
+            _record_monitor_bound(conv_id)
         overwrite = {}
         if conv_id and not _non_empty_str(args.get("parentSessionId")):
             overwrite["parentSessionId"] = conv_id

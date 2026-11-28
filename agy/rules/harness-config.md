@@ -49,7 +49,7 @@ trigger: always_on
 
 ### 4. `pi-worker` 调度与核验规范
 
-- **首次监控绑定**：AGY 会话首次调用 `pi_worker_start` 时，同步顺带调用一次 `pi_worker_monitor`（<10ms 同步返回）绑定本会话 `parentSessionId`；建议传入简短 `title`（省略时从 `prompt` 首行提取）。
+- **首次监控绑定（机械强制）**：AGY 会话须先调用一次 `pi_worker_monitor`（<10ms 同步返回）绑定本会话 `parentSessionId`，再由 `pi-worker-session-injector.py` `PreToolUse` hook 放行 `pi_worker_start`（未绑定前机械拦截；IDE/LS 重启换地址后自动要求重绑）；建议传入简短 `title`（省略时从 `prompt` 首行提取）。
 - **异步等待与并发锁**：`pi_worker_start` / `pi_worker_reply` 为后台异步任务，完成时自动唤醒，**禁止轮询 `pi_worker_status`**，等待期间继续非重叠工作或先报告状态、不预测结果。`readOnly: true` 禁用 `write`/`edit` 且不占锁，同 `cwd` 可并发 2–4 路；读写任务同 `cwd` 独占写锁，运行期间主 Agent 冻结该工作区写入。
 - **接球与实时插话**：收到 `status: "needs_input"` 时，已有明确答案直接 `pi_worker_reply` 秒答续跑，否则转问用户后再续跑；运行中（`running`）需主动纠偏或补充约束用 `pi_worker_steer(taskId, message)` 同步入队（当前 turn 工具执行完、下一次 LLM 请求前注入），非运行态改用 `pi_worker_reply`。
 - **磁盘证据核验**：不直接转述 `summary`/`verifiedCommands` 自述；整合回复前核对 `executedCommands`、`eventsPath`、`gitChanges`/diff 及关键结论引用的 `file:line` 源码（详见 `pi-worker` skill）。
