@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { normalizeFingerprint } from "../protocol.ts";
+import { normalizeProxyUrl } from "./proxy.ts";
 
 export type WebExposure = "off" | "lan" | "public";
 
@@ -16,6 +17,8 @@ export type WebRelayConfig = {
   agentToken: string;
   /** CA SHA256 指纹（归一化后大写冒号分隔） */
   caFingerprint: string;
+  /** 可选出站代理地址（http:// / https:// / socks5:// / socks5h://） */
+  proxy?: string;
 };
 
 export type RemoteSettings = { exposure: WebExposure; relay: WebRelayConfig | null };
@@ -58,7 +61,7 @@ export function validateRemoteSettings(settings: { webExposure?: unknown; webRel
   if (!rawRelay || typeof rawRelay !== "object" || Array.isArray(rawRelay)) fail("webRelay 必须是 JSON 对象");
   const obj = rawRelay as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (key !== "url" && key !== "agentToken" && key !== "caFingerprint") fail(`webRelay 包含不支持的字段 ${key}`);
+    if (key !== "url" && key !== "agentToken" && key !== "caFingerprint" && key !== "proxy") fail(`webRelay 包含不支持的字段 ${key}`);
   }
 
   const url = obj.url;
@@ -90,7 +93,15 @@ export function validateRemoteSettings(settings: { webExposure?: unknown; webRel
   const caFingerprint = normalizeFingerprint(rawFp);
   if (!caFingerprint) fail("webRelay.caFingerprint 不是合法的 SHA256 指纹（64 位 hex，可冒号分隔）");
 
-  return { exposure, relay: { url, agentToken, caFingerprint } };
+  let proxy: string | undefined;
+  if (obj.proxy !== undefined) {
+    if (typeof obj.proxy !== "string") fail("webRelay.proxy 必须是字符串");
+    const normProxy = normalizeProxyUrl(obj.proxy);
+    if (!normProxy) fail("webRelay.proxy 必须是合法的 http(s):// 或 socks5(h):// 代理地址");
+    proxy = normProxy;
+  }
+
+  return { exposure, relay: { url, agentToken, caFingerprint, ...(proxy ? { proxy } : {}) } };
 }
 
 /** 读取配置文件；不存在时视为 off（默认不启用外部访问） */

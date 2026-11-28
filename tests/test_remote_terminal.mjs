@@ -28,6 +28,12 @@ import {
   MAX_HEADER_BUFFER_BYTES,
 } from "../remote-terminal/src/relay/header-rewrite.ts";
 import { parseInjection } from "../remote-terminal/src/relay/join.ts";
+import {
+  createProxyAgent,
+  isHostBypassed,
+  parseScutilProxy,
+  resolveEnvProxy,
+} from "../remote-terminal/src/relay/proxy.ts";
 import { parseRequestUrl } from "../remote-terminal/src/web/url.ts";
 
 const VALID_FP = "a".repeat(64);
@@ -54,15 +60,21 @@ test("config: 缺失文件默认 off，合法 public 配置与非法字段校验
       url: "wss://1.2.3.4:8443",
       agentToken: VALID_TOKEN,
       caFingerprint: `SHA256:${VALID_FP}`,
+      proxy: "http://127.0.0.1:7897",
     },
   });
   assert.equal(parsed.exposure, "public");
   assert.equal(parsed.relay?.caFingerprint, Array(32).fill("AA").join(":"));
+  assert.equal(parsed.relay?.proxy, "http://127.0.0.1:7897/");
 
   assert.throws(() => validateRemoteSettings({ webExposure: "invalid" }), /webExposure/);
   assert.throws(
     () => validateRemoteSettings({ webExposure: "public", webRelay: { url: "http://1.2.3.4", agentToken: VALID_TOKEN, caFingerprint: VALID_FP } }),
     /wss:\/\//,
+  );
+  assert.throws(
+    () => validateRemoteSettings({ webExposure: "public", webRelay: { url: "wss://1.2.3.4", agentToken: VALID_TOKEN, caFingerprint: VALID_FP, proxy: "ftp://127.0.0.1:21" } }),
+    /webRelay\.proxy/,
   );
   assert.throws(
     () => validateRemoteSettings({ webExposure: "public", webRelay: { url: "wss://1.2.3.4", agentToken: VALID_TOKEN, caFingerprint: VALID_FP, extra: 1 } }),
@@ -318,4 +330,60 @@ test("relay header-rewrite: split HTTP headers across multiple chunks still rewr
   assert.match(agentSrc, /createHeaderRewriter/);
   assert.match(agentSrc, /createEarlyBuffer/);
   assert.match(agentSrc, /\.finally\(\(\)\s*=>\s*process\.exit\(/);
+});
+
+test("relay proxy: env/scutil 解析、NO_PROXY 旁路与 HTTP CONNECT 隧道", async () => {
+  assert.equal(
+    resolveEnvProxy("wss://121.40.187.130:9443", { HTTPS_PROXY: "http://127.0.0.1:7897" }),
+    "http://127.0.0.1:7897/",
+  );
+  assert.equal(
+    resolveEnvProxy("wss://121.40.187.130:9443", {
+      HTTPS_PROXY: "http://127.0.0.1:7897",
+      NO_PROXY: "127.0.0.1,121.40.187.130",
+    }),
+    null,
+  );
+  assert.equal(isHostBypassed("192.168.31.25", ["192.168.0.0/16", "10.0.0.0/8"]), true);
+  assert.equal(isHostBypassed("121.40.187.130", ["192.168.0.0/16", "10.0.0.0/8"]), false);
+
+  const scutilOut = `<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : *.local
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}`;
+  assert.equal(parseScutilProxy(scutilOut, "121.40.187.130"), "http://127.0.0.1:7897/");
+  assert.equal(parseScutilProxy(scutilOut, "192.168.1.10"), null);
+  assert.equal(parseScutilProxy(scutilOut, "myhost.local"), null);
+
+  // 启动一个本地 HTTP CONNECT 代理测试代理隧道握手与失败透传
+  const proxyServer = createServer();
+  let seenTarget = "";
+  proxyServer.on("connect", (req, clientSocket) => {
+    seenTarget = req.url ?? "";
+    clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    clientSocket.destroy();
+  });
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = proxyServer.address();
+    assert.ok(addr && typeof addr === "object");
+    const agent = createProxyAgent(`http://127.0.0.1:${addr.port}`);
+    const err = await new Promise((resolve) => {
+      const req = agent.createConnection({ host: "121.40.187.130", port: 9443 }, (e) => resolve(e));
+      assert.equal(req, undefined);
+    });
+    assert.equal(seenTarget, "121.40.187.130:9443");
+    assert.match(String(err), /CONNECT 失败：HTTP 502/);
+  } finally {
+    await new Promise((resolve) => proxyServer.close(resolve));
+  }
 });

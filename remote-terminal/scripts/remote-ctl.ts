@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
-import { request as httpsRequest } from "node:https";
+import { request as httpsRequest, type Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeFingerprint } from "../src/protocol.ts";
@@ -13,6 +13,7 @@ import { defaultConfigPath, defaultStateDir, loadRemoteSettings } from "../src/r
 import { approveByCode, denyByCode, readActivePending, readDevices, readLastSeen, revokeById } from "../src/relay/devices.ts";
 import { ensureRemote, statusReport, stopAll } from "../src/relay/ensure.ts";
 import { runJoin } from "../src/relay/join.ts";
+import { createProxyAgent, resolveEnvProxy, resolveSystemProxy } from "../src/relay/proxy.ts";
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateDir = defaultStateDir();
@@ -25,13 +26,9 @@ function usage(): never {
   process.exit(1);
 }
 
-async function fetchCa(): Promise<void> {
-  const settings = await loadRemoteSettings(configPath);
-  if (!settings.relay) throw new Error(`缺少 webRelay 配置：请先写入 ${configPath} 或运行 rtctl join`);
-  const url = new URL(settings.relay.url);
-  const target = `https://${url.hostname}${url.port ? `:${url.port}` : ""}/ca.crt`;
-  const pem = await new Promise<string>((resolve, reject) => {
-    const req = httpsRequest(target, { rejectUnauthorized: false, timeout: 10_000 }, (res) => {
+function fetchCaOnce(target: string, agent?: HttpsAgent): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const req = httpsRequest(target, { rejectUnauthorized: false, timeout: 10_000, ...(agent ? { agent } : {}) }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         reject(new Error(`下载 CA 失败：HTTP ${res.statusCode}`));
@@ -45,6 +42,31 @@ async function fetchCa(): Promise<void> {
     req.on("error", reject);
     req.end();
   });
+}
+
+async function fetchCa(): Promise<void> {
+  const settings = await loadRemoteSettings(configPath);
+  if (!settings.relay) throw new Error(`缺少 webRelay 配置：请先写入 ${configPath} 或运行 rtctl join`);
+  const url = new URL(settings.relay.url);
+  const target = `https://${url.hostname}${url.port ? `:${url.port}` : ""}/ca.crt`;
+  const configuredProxy = resolveEnvProxy(target) ?? settings.relay.proxy ?? null;
+  let pem: string;
+  if (configuredProxy) {
+    try {
+      pem = await fetchCaOnce(target, createProxyAgent(configuredProxy, { rejectUnauthorized: false }));
+    } catch (err) {
+      if (resolveEnvProxy(target)) throw err;
+      pem = await fetchCaOnce(target);
+    }
+  } else {
+    try {
+      pem = await fetchCaOnce(target);
+    } catch (err) {
+      const sysProxy = await resolveSystemProxy(target);
+      if (!sysProxy) throw err;
+      pem = await fetchCaOnce(target, createProxyAgent(sysProxy, { rejectUnauthorized: false }));
+    }
+  }
   const base64 = pem.replace(/-----BEGIN CERTIFICATE-----/g, "").replace(/-----END CERTIFICATE-----/g, "").replace(/\s+/g, "");
   const der = Buffer.from(base64, "base64");
   const fingerprint = normalizeFingerprint(createHash("sha256").update(der).digest("hex"));

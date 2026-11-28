@@ -32,6 +32,7 @@ import {
 import { loadRemoteSettings, resolveWebPort } from "./config.ts";
 import { addPending, clearStalePending, readDevices, readPending, writeLastSeen } from "./devices.ts";
 import { createEarlyBuffer, createHeaderRewriter, type HeaderRewriteState } from "./header-rewrite.ts";
+import { createProxyAgent, resolveEnvProxy, resolveSystemProxy } from "./proxy.ts";
 
 const execFileAsync = promisify(execFile);
 const HEARTBEAT_PING_CHECK_MS = 5_000;
@@ -188,6 +189,18 @@ export async function runAgent(stateDir: string, configPath: string): Promise<vo
   const webPort = resolveWebPort();
   const baseUrl = relay.url.replace(/\/+$/, "");
   const tlsOptions = { ca: caPem, rejectUnauthorized: true };
+  const envProxy = resolveEnvProxy(baseUrl);
+  const configuredProxy = envProxy ?? relay.proxy ?? null;
+  let activeProxyUrl: string | null = configuredProxy;
+
+  const resolveFallbackProxy = async (): Promise<string | null> =>
+    resolveEnvProxy(baseUrl) ?? relay.proxy ?? (await resolveSystemProxy(baseUrl));
+
+  const buildWsOptions = () => ({
+    ...tlsOptions,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    ...(activeProxyUrl ? { agent: createProxyAgent(activeProxyUrl, tlsOptions) } : {}),
+  });
 
   let control: WebSocket | null = null;
   let stopped = false;
@@ -209,10 +222,10 @@ export async function runAgent(stateDir: string, configPath: string): Promise<vo
   const activeChannels = new Set<() => void>();
 
   const openDataChannel = (channel: string): void => {
-    const ws = new WebSocket(`${baseUrl}/agent/data?agentToken=${encodeURIComponent(relay.agentToken)}&channel=${encodeURIComponent(channel)}`, {
-      ...tlsOptions,
-      maxPayload: MAX_WS_MESSAGE_BYTES,
-    });
+    const ws = new WebSocket(
+      `${baseUrl}/agent/data?agentToken=${encodeURIComponent(relay.agentToken)}&channel=${encodeURIComponent(channel)}`,
+      buildWsOptions(),
+    );
     let socket: Socket | null = null;
     const early = createEarlyBuffer();
     const headerRewriter = createHeaderRewriter();
@@ -304,12 +317,14 @@ export async function runAgent(stateDir: string, configPath: string): Promise<vo
   const connectControl = (): void => {
     if (stopped) return;
     void writeStatus(stateDir, "connecting", lastHeartbeat);
-    const ws = new WebSocket(`${baseUrl}/agent/control?agentToken=${encodeURIComponent(relay.agentToken)}`, {
-      ...tlsOptions,
-      maxPayload: MAX_WS_MESSAGE_BYTES,
-    });
+    const usedProxy = activeProxyUrl;
+    const ws = new WebSocket(
+      `${baseUrl}/agent/control?agentToken=${encodeURIComponent(relay.agentToken)}`,
+      buildWsOptions(),
+    );
     control = ws;
     let opened = false;
+    let lastErrorCode: string | null = null;
     ws.on("open", () => {
       opened = true;
       backoff = RECONNECT_MIN_MS;
@@ -320,7 +335,7 @@ export async function runAgent(stateDir: string, configPath: string): Promise<vo
         await clearStalePending(stateDir).catch(() => {});
         await diffDevices(false);
         await writeStatus(stateDir, "connected", lastHeartbeat);
-        log("control-connected");
+        log(usedProxy ? "control-connected-via-proxy" : "control-connected");
       })();
     });
     ws.on("ping", () => {
@@ -346,11 +361,36 @@ export async function runAgent(stateDir: string, configPath: string): Promise<vo
         void writeStatus(stateDir, "stopped", lastHeartbeat).catch(() => {}).finally(() => process.exit(1));
         return;
       }
+      if (!opened && !usedProxy) {
+        void (async () => {
+          const fallback = await resolveFallbackProxy();
+          if (fallback && !stopped) {
+            activeProxyUrl = fallback;
+            log(`control-direct-failed${lastErrorCode ? `(${lastErrorCode})` : ""}-switching-to-proxy`);
+            connectControl();
+            return;
+          }
+          log("control-connect-failed");
+          void writeStatus(stateDir, "connecting", lastHeartbeat);
+          scheduleReconnect();
+        })();
+        return;
+      }
+      if (!opened && usedProxy && !envProxy) {
+        // 代理不可达（如外出关闭本机代理）时，允许切回直连尝试
+        activeProxyUrl = null;
+        log(`control-proxy-failed${lastErrorCode ? `(${lastErrorCode})` : ""}-fallback-to-direct`);
+        void writeStatus(stateDir, "connecting", lastHeartbeat);
+        scheduleReconnect();
+        return;
+      }
       log(opened ? "control-disconnected" : "control-connect-failed");
       void writeStatus(stateDir, "connecting", lastHeartbeat);
       scheduleReconnect();
     });
-    ws.on("error", () => {});
+    ws.on("error", (err) => {
+      lastErrorCode = (err as NodeJS.ErrnoException)?.code ?? null;
+    });
   };
 
   const scheduleReconnect = (): void => {
