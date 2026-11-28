@@ -593,6 +593,7 @@ def run_init_qwen(home_dir: Path, *extra_args: str, timeout: float = 60.0) -> su
     env["QWEN_SHELL_RC"] = str(home_dir / ".zshrc")
     env["QWEN_GLOBAL_MD"] = str(qwen_dir / "QWEN.md")
     env["QWEN_AGENTS_DIR"] = str(qwen_dir / "agents")
+    env["QWEN_SKIP_UPDATE"] = "1"  # 离线测试：绝不触发真实 qwen update
     return subprocess.run(
         ["bash", str(ROOT / "init-qwen.sh"), *extra_args],
         env=env, text=True, capture_output=True, timeout=timeout, check=False,

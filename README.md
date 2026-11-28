@@ -6,7 +6,7 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 
 | 路径 | 说明 |
 |---|---|
-| `init-qwen.sh` | Qwen 同步脚本：合并设置 + 注入 HARNESS_CONFIG_ROOT + 链接插件 + 注册 shell 片段 + 链接全局 QWEN.md + 链接 agent 定义 + 注入 cliproxyapi 懒加载 SessionStart hook（清理旧版 SessionEnd 回收 hook）、清理 comfyui-draw 旧版 classic hooks（已迁 Mods）与旧版 codex-proxy hooks、迁移旧 codex-proxy 状态目录 |
+| `init-qwen.sh` | Qwen 同步脚本：运行本机 `qwen update` 更新 Qwen Code 本体（`--skip-update` / `QWEN_SKIP_UPDATE=1` 跳过，`QWEN_UPDATE_PROXY` 覆盖代理）+ 合并设置 + 注入 HARNESS_CONFIG_ROOT + 链接插件 + 注册 shell 片段 + 链接全局 QWEN.md + 链接 agent 定义 + 注入 cliproxyapi 懒加载 SessionStart hook（清理旧版 SessionEnd 回收 hook）、清理 comfyui-draw 旧版 classic hooks（已迁 Mods）与旧版 codex-proxy hooks、迁移旧 codex-proxy 状态目录 |
 | `init-pi.sh` | 同步到 Pi：按 `pi/version.json` 对齐 Pi 主版本（`--skip-install` / `PI_SKIP_INSTALL=1` 跳过，`PI_NPM_REGISTRY` 可选覆盖安装源）+ 合并 `pi/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/` 到 `~/.pi/agent/settings.json` + 链接 `pi/keybindings.json` + 链接 `pi/GLOBAL.md` 到 `~/.pi/agent/AGENTS.md` + 复制 `pi/bin/apply_patch` 到 `~/.pi/agent/bin/` + 链接跨运行时插件到 `~/.agents/plugins` + 注册 `pi/shell.zsh` 到 `~/.zshrc` + 自动软链本机 Pi 包文档到 `.agents/skills/pi-docs/` |
 | `pi/settings.json` | Pi 跨机通用设置模板（`hideThinkingBlock`、`cacheWarming`、`defaultTools` 与锁版社区包 `npm:@arhen/pi-core-ask@1.1.0` / `git:github.com/mhbzhy-lost/pi-dcp@v1.0.1`），深度合并进 `~/.pi/agent/settings.json`（保留本机模型、本地 packages 与非受管扩展） |
 | `pi/version.json` | Pi 主版本精确锁定（`@earendil-works/pi-coding-agent@1.7.0`，仅 `package`/`version` 两键），`init-pi.sh` 默认自动 `npm install -g` 对齐：已锁定则幂等跳过，`--skip-install` / `PI_SKIP_INSTALL=1` 仅同步配置，`PI_NPM_REGISTRY` 可选覆盖 registry（默认用本机 npm 配置） |
@@ -37,7 +37,7 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 
 本仓按运行时分为四块，各自由对应 init 脚本幂等同步；凭据与 per-machine 状态一律不入库：
 
-- **Qwen Code（`./init-qwen.sh`）**：模板中定义的设置键；`plugins/*` → `~/.qwen/extensions/<name>` 软链接；`qwen/shell.zsh` 的 source 注册进 `~/.zshrc`；`qwen/QWEN.md` → `~/.qwen/QWEN.md` 软链接（全局指令）；`skills/` 经注入的 `skills.directories` 加载（user 级 skill）；`qwen/agents/*.md` → `~/.qwen/agents/<name>.md` 逐文件软链接（subagent 定义）；`qwen/extensions/*` → `~/.qwen/extensions/<name>` 软链接 + cliproxyapi 懒加载 `SessionStart` hook 注入 settings（同时清理旧版 `SessionEnd` 回收 hook、comfyui-draw 旧版 classic hooks 与旧版 codex-proxy hooks、旧 `codex-proxy` 软链，并迁移 `~/.qwen/codex-proxy` → `~/.qwen/cliproxyapi`）。
+- **Qwen Code（`./init-qwen.sh`）**：先运行本机 `qwen update` 更新 Qwen Code 本体（自动启用 `NODE_USE_ENV_PROXY=1`，无终端代理时探测 `127.0.0.1:7897` 仅监听时临时注入；`--skip-update` / `QWEN_SKIP_UPDATE=1` 跳过，`QWEN_UPDATE_PROXY=<url>` 覆盖、`off` 禁用，`QWEN_BIN` 覆盖可执行文件；未找到 qwen 时提示跳过不报错）；模板中定义的设置键；`plugins/*` → `~/.qwen/extensions/<name>` 软链接；`qwen/shell.zsh` 的 source 注册进 `~/.zshrc`；`qwen/QWEN.md` → `~/.qwen/QWEN.md` 软链接（全局指令）；`skills/` 经注入的 `skills.directories` 加载（user 级 skill）；`qwen/agents/*.md` → `~/.qwen/agents/<name>.md` 逐文件软链接（subagent 定义）；`qwen/extensions/*` → `~/.qwen/extensions/<name>` 软链接 + cliproxyapi 懒加载 `SessionStart` hook 注入 settings（同时清理旧版 `SessionEnd` 回收 hook、comfyui-draw 旧版 classic hooks 与旧版 codex-proxy hooks、旧 `codex-proxy` 软链，并迁移 `~/.qwen/codex-proxy` → `~/.qwen/cliproxyapi`）。
 - **Pi（`./init-pi.sh`）**：按 `pi/version.json` 自动对齐 Pi 主版本（精确锁版 `@earendil-works/pi-coding-agent@1.7.0`；已锁定则零联网跳过，`--skip-install` / `PI_SKIP_INSTALL=1` 跳过安装，`PI_NPM_REGISTRY` 覆盖安装源）；`pi/settings.json` 深度合并进 `~/.pi/agent/settings.json` 并按序注入 `pi/extensions/*` 与 `skills/`（保留本机模型、本地 packages 与非受管扩展；自动剔除已退役受管扩展的遗留路径）；`pi/keybindings.json`、`pi/GLOBAL.md`（→ `AGENTS.md`）软链接；`plugins/*` 逐插件软链到 `~/.agents/plugins/`（Pi 经 `agent-plugins` 扩展加载）；注册 `pi/shell.zsh`；软链本机 Pi 包文档到 `.agents/skills/pi-docs/`。
 - **AGY（`./init-agy.sh`）**：`agy/settings.json` 深度合并进 `~/.gemini/antigravity-cli/settings.json`；`plugins/*` 软链到 `~/.gemini/config/plugins`；`skills/` 目录注册进 `skills.json`；`agy/rules/*.md`、`agy/agents/*.md` 逐文件软链；`agy/hooks/` 按名注入 `hooks.json`；注册 `agy/shell.zsh`。
 - **remote-terminal（`./init-remote.sh`，可选）**：检查 Node >= 22.19 与 tmux、按需 `npm install`、注册 `rt` / `rtctl` 包装进 `~/.zshrc`；运行时状态与配置保存在 `~/.harness-remote/`，不入库。
@@ -79,7 +79,7 @@ CLIProxyAPI（`brew install cliproxyapi`）把 Codex（ChatGPT 订阅）、Claud
 
 ```bash
 git clone <repo-url> harness-config && cd harness-config
-./init-qwen.sh    # 使用 Qwen Code：合并设置 + 注入 HARNESS_CONFIG_ROOT + 链接插件/shell/QWEN.md/agents/extensions
+./init-qwen.sh    # 使用 Qwen Code：qwen update 更新本体 + 合并设置 + 注入 HARNESS_CONFIG_ROOT + 链接插件/shell/QWEN.md/agents/extensions
 ./init-pi.sh      # 使用 Pi：合并 settings + 注入扩展与 skills + 链接 keybindings/AGENTS.md/插件 + 注册 shell + 软链 pi-docs
 ./init-agy.sh     # 使用 AGY：合并 settings + 链接插件/skills/rules/agents + 注入 hooks + 注册 shell
 ./init-remote.sh  # 可选：初始化通用远程终端 rt/rtctl（需要 Node >= 22.19 与 tmux；--skip-install 可跳过 npm install）
@@ -109,6 +109,8 @@ cp plugins/deepseek-search/.env.example plugins/deepseek-search/.env   # 填写�
 
 ```bash
 ./init-qwen.sh --dry-run    # 预览 Qwen 变更
+./init-qwen.sh --skip-update # 仅同步 Qwen 配置，跳过 qwen update（等效 QWEN_SKIP_UPDATE=1）
+QWEN_UPDATE_PROXY=http://127.0.0.1:7897 ./init-qwen.sh   # 覆盖 qwen update 使用的代理（off 禁用自动探测）
 ./init-pi.sh --dry-run      # 预览 Pi 变更
 ./init-pi.sh --skip-install # 仅同步 Pi 配置，跳过 Pi 本体版本对齐（等效 PI_SKIP_INSTALL=1）
 PI_NPM_REGISTRY=https://registry.npmmirror.com ./init-pi.sh   # 默认 npm 源未同步锁定版本时覆盖安装源
@@ -116,7 +118,7 @@ PI_NPM_REGISTRY=https://registry.npmmirror.com ./init-pi.sh   # 默认 npm 源�
 ./init-remote.sh --dry-run  # 预览 remote-terminal 变更
 python3 -m unittest discover -s tests -p 'test_*.py'   # Qwen 路由、Qwen/Pi/AGY/remote-terminal 同步脚本与 pi-manage-provider 回归测试
 node --test tests/test_*.mjs                           # JS 回归测试：Pi 扩展与 session-owner、pi-worker、home-connect 异步工具、remote-terminal
-QWEN_SETTINGS_PATH=/tmp/t.json QWEN_EXTENSIONS_DIR=/tmp/ext QWEN_SHELL_RC=/tmp/zshrc QWEN_GLOBAL_MD=/tmp/QWEN.md QWEN_AGENTS_DIR=/tmp/agents ./init-qwen.sh   # 临时目录同步测试
+QWEN_SETTINGS_PATH=/tmp/t.json QWEN_EXTENSIONS_DIR=/tmp/ext QWEN_SHELL_RC=/tmp/zshrc QWEN_GLOBAL_MD=/tmp/QWEN.md QWEN_AGENTS_DIR=/tmp/agents QWEN_SKIP_UPDATE=1 ./init-qwen.sh   # 临时目录同步测试（离线，跳过 qwen update）
 PI_AGENT_DIR=/tmp/pi-agent PI_PLUGINS_DIR=/tmp/pi-plugins PI_SHELL_RC=/tmp/pi-zshrc ./init-pi.sh   # Pi 临时目录同步测试
 AGY_SETTINGS_PATH=/tmp/agy-settings.json AGY_CONFIG_DIR=/tmp/agy-config ./init-agy.sh   # AGY 临时目录同步测试
 ```

@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -98,6 +99,7 @@ class QwenRoutingConfigTest(unittest.TestCase):
                     "QWEN_SHELL_RC": str(tmp_path / ".zshrc"),
                     "QWEN_GLOBAL_MD": str(tmp_path / "QWEN.md"),
                     "QWEN_AGENTS_DIR": str(tmp_path / "agents"),
+                    "QWEN_SKIP_UPDATE": "1",
                 }
             )
             result = subprocess.run(
@@ -132,6 +134,198 @@ class QwenRoutingConfigTest(unittest.TestCase):
                 agent_link.resolve(),
                 (ROOT / "qwen/agents/test-runner.md").resolve(),
             )
+
+    def test_qwen_shell_wrapper_is_theme_only(self) -> None:
+        text = (ROOT / "qwen/shell.zsh").read_text(encoding="utf-8")
+        self.assertIn('QWEN_THEME="$theme" command qwen "$@"', text)
+        for forbidden in (
+            "NODE_USE_ENV_PROXY",
+            "QWEN_UPDATE_PROXY",
+            "update|upgrade",
+            "ztcp",
+        ):
+            self.assertNotIn(forbidden, text)
+
+
+class InitQwenUpdateStepTest(unittest.TestCase):
+    """init-qwen.sh Step 0（qwen update）的离线单元测试：全部用假 qwen 脚本，绝不联网。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
+        self.home = self.tmp_path / "home"
+        self.log = self.tmp_path / "fake-qwen.log"
+
+        fake_bin = self.tmp_path / "bin"
+        fake_bin.mkdir()
+        self.fake_qwen = fake_bin / "qwen"
+        self.fake_qwen.write_text(
+            "#!/bin/sh\n"
+            'printf "CALLED=1\\nNODE_PROXY=%s\\nHTTPS_PROXY=%s\\nHTTP_PROXY=%s\\nNO_PROXY=%s\\nARGS=%s\\n" '
+            '"${NODE_USE_ENV_PROXY:-}" "${https_proxy:-}" "${HTTP_PROXY:-}" "${NO_PROXY:-}" "$*" '
+            '> "$QWEN_FAKE_LOG"\n'
+            'exit "${QWEN_FAKE_EXIT:-0}"\n',
+            encoding="utf-8",
+        )
+        self.fake_qwen.chmod(0o755)
+
+        self.base_env = os.environ.copy()
+        for key in (
+            "NODE_USE_ENV_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "no_proxy",
+            "QWEN_SKIP_UPDATE",
+            "QWEN_UPDATE_PROXY",
+            "QWEN_UPDATE_PROXY_HOST",
+            "QWEN_UPDATE_PROXY_PORT",
+            "QWEN_BIN",
+            "QWEN_FAKE_EXIT",
+        ):
+            self.base_env.pop(key, None)
+        self.base_env.update(
+            {
+                "PATH": f"{fake_bin}:{self.base_env.get('PATH', '')}",
+                "HOME": str(self.home),
+                "QWEN_SETTINGS_PATH": str(self.home / ".qwen/settings.json"),
+                "QWEN_EXTENSIONS_DIR": str(self.home / ".qwen/extensions"),
+                "QWEN_SHELL_RC": str(self.home / ".zshrc"),
+                "QWEN_GLOBAL_MD": str(self.home / ".qwen/QWEN.md"),
+                "QWEN_AGENTS_DIR": str(self.home / ".qwen/agents"),
+                "QWEN_FAKE_LOG": str(self.log),
+                # 默认指向未监听端口，避免探测到真实本机代理导致测试不确定
+                "QWEN_UPDATE_PROXY_PORT": str(self.closed_port()),
+            }
+        )
+
+    @staticmethod
+    def closed_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def run_init(
+        self, *args: str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(self.base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(ROOT / "init-qwen.sh"), *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def fake_call(self) -> dict[str, str]:
+        self.assertTrue(self.log.exists(), "假 qwen 未被调用")
+        out: dict[str, str] = {}
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition("=")
+            out[k] = v
+        return out
+
+    def test_dry_run_does_not_call_qwen_or_write_anything(self) -> None:
+        res = self.run_init("--dry-run")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("[dry-run] Qwen Code 本体", res.stdout)
+        self.assertIn("NODE_USE_ENV_PROXY=1", res.stdout)
+        self.assertFalse(self.log.exists(), "--dry-run 不得调用假 qwen")
+        self.assertFalse(self.home.exists(), "--dry-run 不得落盘任何目标文件")
+
+    def test_skip_update_flag_skips_fake_qwen(self) -> None:
+        res = self.run_init("--skip-update")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("已跳过更新", res.stdout)
+        self.assertFalse(self.log.exists(), "--skip-update 不得调用假 qwen")
+        self.assertTrue((self.home / ".qwen/settings.json").exists(), "跳过更新后同步仍须成功")
+
+    def test_skip_update_env_skips_fake_qwen(self) -> None:
+        res = self.run_init(extra_env={"QWEN_SKIP_UPDATE": "1"})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("已跳过更新", res.stdout)
+        self.assertFalse(self.log.exists(), "QWEN_SKIP_UPDATE=1 不得调用假 qwen")
+        self.assertTrue((self.home / ".qwen/settings.json").exists())
+
+    def test_probe_injects_proxy_when_port_listening(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            port = srv.getsockname()[1]
+            res = self.run_init(extra_env={"QWEN_UPDATE_PROXY_PORT": str(port)})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        call = self.fake_call()
+        self.assertEqual(call["CALLED"], "1")
+        self.assertEqual(call["ARGS"], "update")
+        self.assertEqual(call["NODE_PROXY"], "1")
+        self.assertEqual(call["HTTPS_PROXY"], f"http://127.0.0.1:{port}")
+        self.assertEqual(call["HTTP_PROXY"], f"http://127.0.0.1:{port}")
+        self.assertEqual(call["NO_PROXY"], "localhost,127.0.0.1,::1")
+
+    def test_no_proxy_when_port_closed_or_disabled(self) -> None:
+        # 端口未监听：优雅回退直连
+        res = self.run_init()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        call = self.fake_call()
+        self.assertEqual(call["NODE_PROXY"], "1")
+        self.assertEqual(call["HTTPS_PROXY"], "")
+        self.assertEqual(call["ARGS"], "update")
+
+        # QWEN_UPDATE_PROXY=off：即使端口监听也不注入
+        self.log.unlink()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            port = srv.getsockname()[1]
+            res = self.run_init(
+                extra_env={
+                    "QWEN_UPDATE_PROXY_PORT": str(port),
+                    "QWEN_UPDATE_PROXY": "off",
+                }
+            )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        call = self.fake_call()
+        self.assertEqual(call["NODE_PROXY"], "1")
+        self.assertEqual(call["HTTPS_PROXY"], "")
+
+    def test_respects_existing_terminal_proxy_and_explicit_override(self) -> None:
+        # 已有终端代理：不探测、不覆盖
+        res = self.run_init(extra_env={"https_proxy": "http://127.0.0.1:9999"})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        call = self.fake_call()
+        self.assertEqual(call["NODE_PROXY"], "1")
+        self.assertEqual(call["HTTPS_PROXY"], "http://127.0.0.1:9999")
+
+        # 显式 QWEN_UPDATE_PROXY：直接使用其值
+        self.log.unlink()
+        res = self.run_init(extra_env={"QWEN_UPDATE_PROXY": "http://127.0.0.1:8888"})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        call = self.fake_call()
+        self.assertEqual(call["NODE_PROXY"], "1")
+        self.assertEqual(call["HTTPS_PROXY"], "http://127.0.0.1:8888")
+
+    def test_missing_qwen_bin_skips_update_but_sync_succeeds(self) -> None:
+        res = self.run_init(
+            extra_env={"QWEN_BIN": str(self.tmp_path / "no-such-qwen")}
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("跳过更新", res.stdout)
+        self.assertFalse(self.log.exists(), "QWEN_BIN 不存在时不得调用 PATH 中的假 qwen")
+        self.assertTrue((self.home / ".qwen/settings.json").exists(), "同步仍须成功")
+
+    def test_update_failure_exits_nonzero_with_hint(self) -> None:
+        res = self.run_init(extra_env={"QWEN_FAKE_EXIT": "3"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.fake_call()["ARGS"], "update")
+        self.assertIn("--skip-update", res.stderr)
+        self.assertIn("QWEN_UPDATE_PROXY", res.stderr)
+        self.assertIn("QWEN_SKIP_UPDATE=1", res.stderr)
 
 
 if __name__ == "__main__":

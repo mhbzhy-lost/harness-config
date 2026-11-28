@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # init-qwen.sh — 将仓库中的 Qwen Code 配置与插件同步到本机：
+#   0. 调用本机 qwen update 更新 Qwen Code 本体（自动启用 NODE_USE_ENV_PROXY=1，
+#      无终端代理时探测 127.0.0.1:7897 临时注入；--skip-update / QWEN_SKIP_UPDATE=1 跳过）
 #   1. qwen/settings.json 深度合并进 ~/.qwen/settings.json，注入 env.HARNESS_CONFIG_ROOT=仓库根，
 #      确保 skills.directories 含 <仓库根>/skills，注入 cliproxyapi 懒加载 SessionStart hook，
 #      清理 comfyui-draw 旧版 classic hooks（已迁 Mods）与旧版 codex-proxy / cliproxyapi SessionEnd hooks，
@@ -26,22 +28,30 @@ AGENTS_SRC="$SCRIPT_DIR/qwen/agents"
 AGENTS_DIR="${QWEN_AGENTS_DIR:-$HOME/.qwen/agents}"
 NATIVE_EXT_SRC="$SCRIPT_DIR/qwen/extensions"
 DRY_RUN=0
+SKIP_UPDATE="${QWEN_SKIP_UPDATE:-0}"
 
 usage() {
   cat <<EOF
-用法: ./init-qwen.sh [--dry-run]
+用法: ./init-qwen.sh [--dry-run] [--skip-update]
 
-  --dry-run   只预览将发生的变更，不写入
-  -h, --help  显示本帮助
+  --dry-run      只预览将发生的变更，不写入
+  --skip-update  跳过 Step 0（qwen update 更新 Qwen Code 本体），仅同步配置
+  -h, --help     显示本帮助
 
 环境变量:
+  QWEN_SKIP_UPDATE      设为 1 跳过 qwen update（等价 --skip-update）
+  QWEN_UPDATE_PROXY     更新用代理 URL；off/none 禁用；未设且终端无代理时
+                        探测 ${QWEN_UPDATE_PROXY_HOST:-127.0.0.1}:${QWEN_UPDATE_PROXY_PORT:-7897}，仅监听时临时注入
+  QWEN_BIN              覆盖 qwen 可执行文件路径（默认 command -v qwen，回退 ~/.local/bin/qwen）
   QWEN_SETTINGS_PATH    覆盖目标配置路径（默认 ~/.qwen/settings.json）
   QWEN_EXTENSIONS_DIR   覆盖插件链接目录（默认 ~/.qwen/extensions）
   QWEN_SHELL_RC         覆盖 shell 注册目标（默认 ~/.zshrc）
   QWEN_GLOBAL_MD        覆盖全局 QWEN.md 链接目标（默认 ~/.qwen/QWEN.md）
   QWEN_AGENTS_DIR       覆盖 agent 定义链接目录（默认 ~/.qwen/agents）
 
-脚本会向目标设置的 env 注入 HARNESS_CONFIG_ROOT（本仓库绝对路径），
+脚本会先运行本机 qwen update 更新 Qwen Code 本体（自动启用 NODE_USE_ENV_PROXY=1，
+无终端代理时按需探测本地代理端口；未找到 qwen 时提示跳过，不报错），
+再向目标设置的 env 注入 HARNESS_CONFIG_ROOT（本仓库绝对路径），
 确保 skills.directories 含本仓 skills/ 目录（保留其他已有条目），
 注入 cliproxyapi 懒加载 SessionStart hook（按 name 幂等管理，保留其他 hooks；代理由 Qwen Code 与 Pi 共用，
 退出不自动回收，手动 manager.py stop 停止），
@@ -61,6 +71,7 @@ die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --skip-update) SKIP_UPDATE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "未知参数: $1" ;;
   esac
@@ -71,6 +82,76 @@ command -v python3 >/dev/null 2>&1 || die "需要 python3"
 [[ -f "$TEMPLATE" ]] || die "找不到模板: $TEMPLATE"
 [[ -f "$SHELL_SNIPPET" ]] || die "找不到 shell 片段: $SHELL_SNIPPET"
 [[ -f "$GLOBAL_MD_SRC" ]] || die "找不到全局指令文件: $GLOBAL_MD_SRC"
+
+# --- 0. 更新 Qwen Code 本体（qwen update；自动启用 NODE_USE_ENV_PROXY=1，无终端代理时按需探测本地代理端口） ---
+if [[ "$SKIP_UPDATE" == 1 ]]; then
+  echo "Qwen Code 本体：已跳过更新（--skip-update / QWEN_SKIP_UPDATE=1）"
+else
+  QWEN_BIN_PATH=""
+  if [[ -n "${QWEN_BIN:-}" ]]; then
+    if [[ -x "$QWEN_BIN" ]]; then
+      QWEN_BIN_PATH="$QWEN_BIN"
+    else
+      echo "提示: QWEN_BIN=$QWEN_BIN 不可执行，跳过更新"
+    fi
+  elif QWEN_BIN_PATH="$(command -v qwen 2>/dev/null)"; then
+    :
+  elif [[ -x "$HOME/.local/bin/qwen" ]]; then
+    QWEN_BIN_PATH="$HOME/.local/bin/qwen"
+  else
+    QWEN_BIN_PATH=""
+  fi
+
+  if [[ -z "$QWEN_BIN_PATH" ]]; then
+    [[ -n "${QWEN_BIN:-}" ]] || echo "提示: 未找到本机 qwen 可执行文件，跳过更新"
+  else
+    UPDATE_PROXY=""
+    if [[ "${QWEN_UPDATE_PROXY:-}" == "off" || "${QWEN_UPDATE_PROXY:-}" == "none" ]]; then
+      UPDATE_PROXY=""
+    elif [[ -n "${QWEN_UPDATE_PROXY:-}" ]]; then
+      UPDATE_PROXY="$QWEN_UPDATE_PROXY"
+    elif [[ -z "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+      probe_host="${QWEN_UPDATE_PROXY_HOST:-127.0.0.1}"
+      probe_port="${QWEN_UPDATE_PROXY_PORT:-7897}"
+      if python3 - "$probe_host" "$probe_port" <<'PY' 2>/dev/null
+import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.5):
+        pass
+except OSError:
+    sys.exit(1)
+PY
+      then
+        UPDATE_PROXY="http://${probe_host}:${probe_port}"
+      fi
+    fi
+
+    if [[ "$DRY_RUN" == 1 ]]; then
+      if [[ -n "$UPDATE_PROXY" ]]; then
+        echo "[dry-run] Qwen Code 本体：将运行 NODE_USE_ENV_PROXY=${NODE_USE_ENV_PROXY:-1} http_proxy/https_proxy=$UPDATE_PROXY $QWEN_BIN_PATH update"
+      else
+        echo "[dry-run] Qwen Code 本体：将运行 NODE_USE_ENV_PROXY=${NODE_USE_ENV_PROXY:-1} $QWEN_BIN_PATH update（不注入代理）"
+      fi
+    else
+      echo "Qwen Code 本体：运行 $QWEN_BIN_PATH update（NODE_USE_ENV_PROXY=${NODE_USE_ENV_PROXY:-1}${UPDATE_PROXY:+，代理 $UPDATE_PROXY}）"
+      update_ok=0
+      if [[ -n "$UPDATE_PROXY" ]]; then
+        NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}" \
+          http_proxy="$UPDATE_PROXY" https_proxy="$UPDATE_PROXY" \
+          HTTP_PROXY="$UPDATE_PROXY" HTTPS_PROXY="$UPDATE_PROXY" \
+          NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}" \
+          no_proxy="${no_proxy:-localhost,127.0.0.1,::1}" \
+          "$QWEN_BIN_PATH" update && update_ok=1
+      else
+        NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}" "$QWEN_BIN_PATH" update && update_ok=1
+      fi
+      if [[ "$update_ok" != 1 ]]; then
+        printf '错误: qwen update 失败。可用 QWEN_UPDATE_PROXY=<url> 覆盖代理（off 禁用），或 --skip-update / QWEN_SKIP_UPDATE=1 跳过更新仅同步配置。\n' >&2
+        exit 1
+      fi
+    fi
+  fi
+fi
 
 # --- 1. 合并设置 + 注入 HARNESS_CONFIG_ROOT ---
 QWEN_SYNC_DRY_RUN="$DRY_RUN" python3 - "$TEMPLATE" "$TARGET" "$SCRIPT_DIR" <<'PY'
