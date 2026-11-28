@@ -166,8 +166,7 @@ EOF
     return $?
   fi
 
-  _rt_tmux_tune
-  local cols rows name
+  local cols rows name prev_exit_empty=""
   cols="${COLUMNS:-$(tput cols 2>/dev/null)}"
   rows="${LINES:-$(tput lines 2>/dev/null)}"
   cols="${cols:-100}"
@@ -175,23 +174,39 @@ EOF
 
   if [[ $# -eq 0 ]]; then
     name="${custom_name:-$(_rt_session_name shell)}"
-    tmux new-session -s "$name" -x "$cols" -y "$rows"
+  else
+    name="${custom_name:-$(_rt_session_name "$1")}"
+  fi
+
+  # 冷启动（尚无 tmux server）时先拉起 server 并临时关闭 exit-empty，
+  # 避免 _rt_tmux_tune 因 no server running 全部静默跳过，导致 pi 首次启动看到 extended-keys=off。
+  if ! tmux list-sessions >/dev/null 2>&1; then
+    prev_exit_empty="$(tmux start-server \; show-options -sv exit-empty \; set-option -s exit-empty off 2>/dev/null || true)"
+  fi
+  _rt_tmux_tune
+
+  local -a tmux_prefix=(tmux)
+  if [[ "$prev_exit_empty" == "on" ]]; then
+    tmux_prefix+=(set-option -s exit-empty on ';')
+  fi
+
+  if [[ $# -eq 0 ]]; then
+    "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows"
     return $?
   fi
 
   local cmd="$1"
-  name="${custom_name:-$(_rt_session_name "$cmd")}"
 
   # 保留本仓 pi / qwen 包装能力，其余任意命令按原 argv 数组直传（无 shell 注入风险）
   if [[ "$cmd" == "pi" && -x "${_HARNESS_CONFIG_ROOT}/pi/launcher.zsh" ]]; then
     shift
-    tmux new-session -s "$name" -x "$cols" -y "$rows" \
+    "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" \
       "${_HARNESS_CONFIG_ROOT}/pi/launcher.zsh" "$@"
   elif [[ "$cmd" == "qwen" && -f "${_HARNESS_CONFIG_ROOT}/qwen/shell.zsh" ]]; then
     shift
-    tmux new-session -s "$name" -x "$cols" -y "$rows" \
+    "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" \
       zsh -c 'source "$1"; shift; qwen "$@"' _ "${_HARNESS_CONFIG_ROOT}/qwen/shell.zsh" "$@"
   else
-    tmux new-session -s "$name" -x "$cols" -y "$rows" -- "$@"
+    "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" -- "$@"
   fi
 }
