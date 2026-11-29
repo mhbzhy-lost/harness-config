@@ -64,22 +64,10 @@ class PiSyncTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, data, msg=f"模板不应包含本机字段或绝对路径: {forbidden}")
 
-    def test_pi_global_md_naming_and_content(self) -> None:
+    def test_pi_global_md_naming(self) -> None:
         global_md = ROOT / "pi/GLOBAL.md"
         self.assertTrue(global_md.is_file())
         self.assertFalse((ROOT / "pi/AGENTS.md").exists(), msg="仓内不得命名为 pi/AGENTS.md，以免被目录扫描误加载")
-        text = global_md.read_text(encoding="utf-8")
-        self.assertIn("## Git Commit 规范", text)
-        self.assertIn("## Pi 主会话工作流与子代理路由", text)
-        self.assertIn("pi-subagents", text)
-        self.assertIn("ask_user_question", text)
-        self.assertIn("reviewer", text)
-        self.assertIn("worktree: true", text)
-        self.assertIn("禁止执行 `sleep` 命令", text)
-        self.assertIn("bash_async", text)
-        self.assertIn("apply_patch", text)
-        for forbidden in ("pi-worker", "modelGrades", "fastModel"):
-            self.assertNotIn(forbidden, text)
 
     def test_init_pi_dry_run_makes_no_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

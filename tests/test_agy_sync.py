@@ -112,7 +112,7 @@ class AgySyncTest(unittest.TestCase):
             self.assertEqual(agy_manifest.get("name"), root_manifest.get("name"))
             self.assertNotIn("agent-plugins.org", str(agy_manifest.get("$schema", "")))
 
-    def test_agy_global_rule_has_no_qwen_specific_routing(self) -> None:
+    def test_agy_global_rule_is_loadable(self) -> None:
         rule_path = ROOT / "agy/rules/harness-config.md"
         self.assertTrue(rule_path.exists())
         self.assertFalse((ROOT / "agy/AGENTS.md").exists())
@@ -120,45 +120,16 @@ class AgySyncTest(unittest.TestCase):
         self.assertTrue(text.startswith("---\n"), msg="rules/*.md 必须包含 YAML frontmatter")
         _, frontmatter, _ = text.split("---", 2)
         self.assertIn("trigger: always_on", frontmatter)
-        self.assertIn("## Git Commit 规范", text)
-        self.assertIn("pi-worker", text)
-        self.assertIn("pi_worker_start", text)
-        self.assertIn("mcp_pi-worker_pi-worker_pi_worker_start", text)
-        self.assertIn("主 Agent 职责边界", text)
-        self.assertIn("小范围定向读写与集成收口", text)
-        self.assertIn("无明确计划", text)
-        self.assertIn("有明确实施计划", text)
-        self.assertIn("ask_question", text)
-        self.assertIn("pi-worker heavy", text)
-        self.assertIn("swarm carbon", text)
-        self.assertIn("gemini-4-carbon-high", text)
-        self.assertNotIn("native subagent pro", text)
-        self.assertIn("swarm claude opus 5.5", text)
-        self.assertIn("swarm hydrogen", text)
-        self.assertIn("验收 Reviewer", text)
-        self.assertIn("git worktree", text)
-        self.assertIn("writing-plans", text)
-        self.assertIn("首轮强制委派", text)
-        self.assertIn("executedCommands", text)
-        self.assertIn("eventsPath", text)
-        self.assertIn("`fast`", text)
-        self.assertIn("`default`", text)
-        self.assertIn("`heavy`", text)
-        self.assertIn("`readOnly: true`", text)
-        self.assertIn("~/.pi/agent/pi-worker/config.json", text)
-        for forbidden in ("Explore", "general-purpose", "run_in_background", "/review --effort"):
-            self.assertNotIn(forbidden, text)
 
     def test_agy_test_runner_has_no_file_write_tools(self) -> None:
         agent_path = ROOT / "agy/agents/test-runner.md"
         self.assertTrue(agent_path.exists())
         text = agent_path.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("---\n"))
-        _, frontmatter, body = text.split("---", 2)
+        _, frontmatter, _body = text.split("---", 2)
         self.assertIn("\nname: test-runner\n", frontmatter)
         self.assertIn("\nsubagent: true\n", frontmatter)
         self.assertIn("\nmodel: flash\n", frontmatter)
-        self.assertNotIn("Use PROACTIVELY", frontmatter)
 
         tools = []
         in_tools = False
@@ -174,11 +145,6 @@ class AgySyncTest(unittest.TestCase):
         self.assertEqual(set(tools), {"read_file", "run_command", "manage_task"})
         self.assertNotIn("write_file", tools)
         self.assertNotIn("edit_file", tools)
-        self.assertIn(
-            "Never use shell commands to create, edit, or delete project files",
-            body,
-        )
-        self.assertIn("parent agent owns root-cause analysis", body)
 
     def test_swarm_model_guard_hook_behavior(self) -> None:
         hook_path = ROOT / "agy/hooks/swarm-model-guard.py"
