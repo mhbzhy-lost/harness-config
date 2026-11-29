@@ -35,12 +35,28 @@ export interface PiExtensionApiLike {
   registerTool(def: PiToolDefLike): void;
   on(
     event: string,
-    handler: (event: Record<string, unknown>, ctx?: PiExtensionContextLike) => Promise<void> | void,
+    handler: (event: Record<string, unknown>, ctx?: PiExtensionContextLike) => Promise<unknown> | unknown,
   ): void;
   sendUserMessage?: (
     text: string,
     options?: { deliverAs?: "steer" | "followUp" },
   ) => Promise<void> | void;
+}
+
+const PI_HARNESS_PREAMBLE =
+  "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+const NEUTRAL_PREAMBLE =
+  "You are a helpful coding assistant. Help users inspect files, run commands, and modify code.";
+const PI_DOCS_SECTION_RE = /\n*<docs>\n[\s\S]*?<\/docs>\n*/;
+
+/**
+ * 清洗 Pi 默认系统提示词中与无头 worker 无关的 harness 自身说明（身份声明句与内置 <docs> 段），
+ * 保留 <tools>、<rules>、<addendum>（目标项目 AGENTS.md 与 worker 协议）、<skills>、<cwd>、<dcp>、<mcp_servers>。
+ */
+export function sanitizeWorkerSystemPrompt(systemPrompt: string): string {
+  let cleaned = systemPrompt.replace(PI_HARNESS_PREAMBLE, NEUTRAL_PREAMBLE);
+  cleaned = cleaned.replace(PI_DOCS_SECTION_RE, "\n\n");
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export interface RegisterWorkerExtOptions {
@@ -266,6 +282,15 @@ export function registerPiWorkerExtension(
         terminate: true,
       };
     },
+  });
+
+  // 清洗 Pi 内置 <docs> 与 harness 身份声明，保留工具/规则/技能/项目上下文等全部必要段落。
+  // worker-ext.ts 位于 -e 白名单末尾，可观测到前置扩展已注入的 sections 与 guidelines。
+  pi.on("before_agent_start", (event) => {
+    const current = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
+    if (!current) return;
+    const cleaned = sanitizeWorkerSystemPrompt(current);
+    if (cleaned !== current) return { systemPrompt: cleaned };
   });
 
   // 运行态 steer 消费：轻量 unref 定时器轮询 + 安全时机事件触发，

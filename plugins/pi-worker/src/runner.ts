@@ -594,6 +594,7 @@ export class PiWorkerRunner {
       "--session-id", record.taskId,
       ...resolveWorkerExtensionArgs(this.repoRoot),
       "--exclude-tools", record.excludeTools.join(","),
+      "--no-prompt-templates",
       "--no-context-files",
     ];
     for (const contextFile of discoverProjectContextFiles(record.cwd)) {

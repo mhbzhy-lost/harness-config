@@ -1267,9 +1267,11 @@ test("test_build_args_uses_strict_extension_whitelist_and_no_context_files", asy
     const [record] = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const argv = record.argv;
 
-    // 1. 严格白名单与上下文隔离开关
+    // 1. 严格白名单与上下文隔离开关（关闭 prompt templates，保留 skills 自动加载）
     assert.ok(argv.includes("--no-extensions"));
+    assert.ok(argv.includes("--no-prompt-templates"));
     assert.ok(argv.includes("--no-context-files"));
+    assert.ok(!argv.includes("--no-skills"));
     assert.ok(argv.includes("--exclude-tools"));
     for (const tool of DEFAULT_EXCLUDE_TOOLS) {
       assert.ok(argv[argv.indexOf("--exclude-tools") + 1].split(",").includes(tool));

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readOutcomeFile, appendSteerEntry, readSteerEntriesFromOffset } from "../plugins/pi-worker/src/protocol.ts";
-import piWorkerExtension, { registerPiWorkerExtension } from "../plugins/pi-worker/src/worker-ext.ts";
+import piWorkerExtension, { registerPiWorkerExtension, sanitizeWorkerSystemPrompt } from "../plugins/pi-worker/src/worker-ext.ts";
 
 function createMockPi({ withSendUserMessage = false } = {}) {
   const tools = new Map();
@@ -422,6 +422,51 @@ test("test_read_steer_entries_from_offset_consumes_complete_lines_and_resets_on_
     assert.equal(r5.entries.length, 1);
     assert.equal(r5.entries[0].id, "s3");
     assert.equal(r5.nextOffset, Buffer.byteLength(line3, "utf8"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("test_before_agent_start_sanitizes_pi_docs_and_keeps_tools_and_skills", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-ext-prompt-"));
+  try {
+    const outcomeFile = join(dir, "outcome.json");
+    const mockPi = createMockPi();
+    registerPiWorkerExtension(mockPi, { outcomeFile, setExitCode: () => {} });
+
+    const rawPrompt = [
+      "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+      "",
+      "<tools>\n- read: Read files\n</tools>",
+      "",
+      "<rules>\n- Be concise\n</rules>",
+      "",
+      "<docs>\nPi documentation (read only when the user asks about the harness itself):\n- Main documentation: /opt/pi/README.md\n</docs>",
+      "",
+      "<addendum>\n项目 AGENTS.md 内容\n</addendum>",
+      "",
+      "<skills>\n<available_skills><skill><name>deepseek-search</name></skill></available_skills>\n</skills>",
+      "",
+      "<cwd>\n/tmp/work\n</cwd>",
+    ].join("\n");
+
+    const handlers = mockPi.handlers.get("before_agent_start") ?? [];
+    assert.equal(handlers.length, 1);
+    const result = await handlers[0]({ type: "before_agent_start", systemPrompt: rawPrompt }, {});
+    assert.ok(result && typeof result.systemPrompt === "string");
+    assert.ok(!result.systemPrompt.includes("running inside pi, a coding agent harness"));
+    assert.ok(!result.systemPrompt.includes("<docs>"));
+    assert.ok(!result.systemPrompt.includes("Pi documentation"));
+    assert.ok(result.systemPrompt.includes("You are a helpful coding assistant."));
+    assert.ok(result.systemPrompt.includes("<tools>"));
+    assert.ok(result.systemPrompt.includes("<rules>"));
+    assert.ok(result.systemPrompt.includes("<addendum>"));
+    assert.ok(result.systemPrompt.includes("<skills>"));
+    assert.ok(result.systemPrompt.includes("<cwd>"));
+
+    // 已清洗过的 prompt 再次调用返回 undefined（幂等不覆写）
+    const second = await handlers[0]({ type: "before_agent_start", systemPrompt: sanitizeWorkerSystemPrompt(rawPrompt) }, {});
+    assert.equal(second, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
