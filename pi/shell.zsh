@@ -5,3 +5,7 @@ typeset -g _HARNESS_PI_ROOT="${${(%):-%N}:A:h}"
 pi() {
   "$_HARNESS_PI_ROOT/launcher.zsh" "$@"
 }
+
+pilite() {
+  "$_HARNESS_PI_ROOT/lite.zsh" "$@"
+}
