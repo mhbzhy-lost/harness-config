@@ -422,7 +422,7 @@ else
   echo "Pi 全局指令：已链接 → $GLOBAL_MD_SRC"
 fi
 
-# --- 4. 跨运行时插件软链接（~/.agents/plugins） ---
+# --- 4. 跨运行时插件软链接（~/.agents/plugins，排除 pi-worker） ---
 # 遗留整目录软链接：指向本仓 plugins/ → 升级为逐插件链接；指向别处 → 不动
 if [[ -L "$PI_PLUGINS_TARGET" ]]; then
   if [[ "$(readlink "$PI_PLUGINS_TARGET")" != "$PLUGINS_SRC" ]]; then
@@ -442,7 +442,7 @@ fi
 
 if [[ ! -L "$PI_PLUGINS_TARGET" ]]; then
   source "$SCRIPT_DIR/lib-plugins.sh"
-  link_plugins "$PLUGINS_SRC" "$PI_PLUGINS_TARGET" "$DRY_RUN"
+  link_plugins "$PLUGINS_SRC" "$PI_PLUGINS_TARGET" "$DRY_RUN" "pi-worker"
 fi
 
 # --- 5. 注册 pi/shell.zsh 进 ~/.zshrc ---

@@ -1,7 +1,9 @@
 # lib-plugins.sh — 插件软链接共享逻辑，由 init-qwen.sh / init-pi.sh / init-agy.sh source。
-# link_plugins <plugins_src_dir> <target_dir> <dry_run:0|1>
+# link_plugins <plugins_src_dir> <target_dir> <dry_run:0|1> [exclude_name ...]
 link_plugins() {
   local src="$1" target="$2" dry="$3"
+  shift 3
+  local -a excludes=("$@")
   if [[ ! -d "$src" ]]; then
     echo "（无 plugins/ 目录，跳过插件链接）"
     return 0
@@ -9,16 +11,36 @@ link_plugins() {
   if [[ "$dry" != 1 ]]; then
     mkdir -p "$target"
   fi
-  local plugin_path name link
+  local plugin_path name link excluded ex
   for plugin_path in "$src"/*/; do
     plugin_path="${plugin_path%/}"
     [[ -d "$plugin_path" ]] || continue
     name="$(basename "$plugin_path")"
+    excluded=0
+    if (( ${#excludes[@]} > 0 )); then
+      for ex in "${excludes[@]}"; do
+        if [[ "$name" == "$ex" ]]; then
+          excluded=1
+          break
+        fi
+      done
+    fi
+    link="$target/$name"
+    if (( excluded )); then
+      if [[ -L "$link" && "$(readlink "$link")" == "$plugin_path" ]]; then
+        if [[ "$dry" == 1 ]]; then
+          echo "[dry-run] 插件 ${name}：移除已排除的受管链接 → $link"
+        else
+          rm -f "$link"
+          echo "插件 ${name}：已移除排除的受管链接"
+        fi
+      fi
+      continue
+    fi
     if [[ ! -f "$plugin_path/plugin.json" ]]; then
       echo "跳过 ${name}：缺少 plugin.json"
       continue
     fi
-    link="$target/$name"
     if [[ -L "$link" ]]; then
       if [[ "$(readlink "$link")" == "$plugin_path" ]]; then
         echo "插件 ${name}：链接已正确"

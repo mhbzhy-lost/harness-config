@@ -339,7 +339,7 @@ CLIPROXYAPI_STATE_DIR="$(dirname "$TARGET")/cliproxyapi" python3 "$NATIVE_EXT_SR
 
 # --- 2. 插件软链接 ---
 source "$SCRIPT_DIR/lib-plugins.sh"
-link_plugins "$PLUGINS_SRC" "$EXT_DIR" "$DRY_RUN"
+link_plugins "$PLUGINS_SRC" "$EXT_DIR" "$DRY_RUN" "pi-worker"
 
 # --- 3. 注册 qwen shell 片段进 ~/.zshrc ---
 QWEN_SYNC_DRY_RUN="$DRY_RUN" python3 - "$SHELL_RC" "$SHELL_SNIPPET" <<'PY'

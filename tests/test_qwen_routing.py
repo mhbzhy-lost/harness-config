@@ -91,11 +91,16 @@ class QwenRoutingConfigTest(unittest.TestCase):
                 json.dumps(machine_settings), encoding="utf-8"
             )
 
+            ext_dir = tmp_path / "extensions"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            # 预置遗留 pi-worker 受管软链，验证 init-qwen.sh 会幂等清理
+            (ext_dir / "pi-worker").symlink_to(ROOT / "plugins/pi-worker")
+
             env = os.environ.copy()
             env.update(
                 {
                     "QWEN_SETTINGS_PATH": str(settings_path),
-                    "QWEN_EXTENSIONS_DIR": str(tmp_path / "extensions"),
+                    "QWEN_EXTENSIONS_DIR": str(ext_dir),
                     "QWEN_SHELL_RC": str(tmp_path / ".zshrc"),
                     "QWEN_GLOBAL_MD": str(tmp_path / "QWEN.md"),
                     "QWEN_AGENTS_DIR": str(tmp_path / "agents"),
@@ -133,6 +138,15 @@ class QwenRoutingConfigTest(unittest.TestCase):
             self.assertEqual(
                 agent_link.resolve(),
                 (ROOT / "qwen/agents/test-runner.md").resolve(),
+            )
+
+            for name in ("deepseek-search", "home-connect", "playwright"):
+                link = ext_dir / name
+                self.assertTrue(link.is_symlink(), msg=f"缺少插件软链: {link}")
+                self.assertEqual(link.resolve(), (ROOT / "plugins" / name).resolve())
+            self.assertFalse(
+                (ext_dir / "pi-worker").exists() or (ext_dir / "pi-worker").is_symlink(),
+                msg="pi-worker 不应链接到 Qwen Code，且遗留受管软链须被清理",
             )
 
     def test_qwen_shell_wrapper_is_theme_only(self) -> None:

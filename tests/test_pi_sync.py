@@ -70,10 +70,15 @@ class PiSyncTest(unittest.TestCase):
         self.assertFalse((ROOT / "pi/AGENTS.md").exists(), msg="仓内不得命名为 pi/AGENTS.md，以免被目录扫描误加载")
         text = global_md.read_text(encoding="utf-8")
         self.assertIn("## Git Commit 规范", text)
+        self.assertIn("## Pi 主会话工作流与子代理路由", text)
+        self.assertIn("pi-subagents", text)
+        self.assertIn("ask_user_question", text)
+        self.assertIn("reviewer", text)
+        self.assertIn("worktree: true", text)
         self.assertIn("禁止执行 `sleep` 命令", text)
         self.assertIn("bash_async", text)
         self.assertIn("apply_patch", text)
-        for forbidden in ("subagent", "子代理", "modelGrades", "fastModel"):
+        for forbidden in ("pi-worker", "modelGrades", "fastModel"):
             self.assertNotIn(forbidden, text)
 
     def test_init_pi_dry_run_makes_no_writes(self) -> None:
@@ -157,6 +162,9 @@ class PiSyncTest(unittest.TestCase):
             agent_dir = Path(tmp) / "pi-agent"
             agent_dir.mkdir(parents=True)
             plugins_dir = Path(tmp) / "plugins"
+            plugins_dir.mkdir(parents=True)
+            # 预置遗留 pi-worker 受管软链，验证 init-pi.sh 会幂等清理
+            (plugins_dir / "pi-worker").symlink_to(ROOT / "plugins/pi-worker")
             shell_rc = Path(tmp) / ".zshrc"
             shell_rc.write_text("# existing zshrc\n", encoding="utf-8")
 
@@ -247,11 +255,15 @@ class PiSyncTest(unittest.TestCase):
             self.assertTrue(os.access(copied_bin, os.X_OK))
             self.assertEqual(copied_bin.read_bytes(), (ROOT / "pi/bin/apply_patch").read_bytes())
 
-            # 3. 插件软链
-            for name in ("deepseek-search", "home-connect", "pi-worker", "playwright"):
+            # 3. 插件软链（排除 pi-worker 且清理遗留受管软链）
+            for name in ("deepseek-search", "home-connect", "playwright"):
                 link = plugins_dir / name
                 self.assertTrue(link.is_symlink(), msg=f"缺少插件软链: {link}")
                 self.assertEqual(link.resolve(), (ROOT / "plugins" / name).resolve())
+            self.assertFalse(
+                (plugins_dir / "pi-worker").exists() or (plugins_dir / "pi-worker").is_symlink(),
+                msg="pi-worker 不应链接到 Pi，且遗留受管软链须被清理",
+            )
 
             # 4. shell.zsh 注册进 ~/.zshrc
             rc_text = shell_rc.read_text(encoding="utf-8")
