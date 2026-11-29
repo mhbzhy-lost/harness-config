@@ -197,11 +197,15 @@ EOF
 
   local cmd="$1"
 
-  # 保留本仓 pi / qwen 包装能力，其余任意命令按原 argv 数组直传（无 shell 注入风险）
+  # 保留本仓 pi / pilite / qwen 包装能力，其余任意命令按原 argv 数组直传（无 shell 注入风险）
   if [[ "$cmd" == "pi" && -x "${_HARNESS_CONFIG_ROOT}/pi/launcher.zsh" ]]; then
     shift
     "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" \
       "${_HARNESS_CONFIG_ROOT}/pi/launcher.zsh" "$@"
+  elif [[ "$cmd" == "pilite" && -x "${_HARNESS_CONFIG_ROOT}/pi/lite.zsh" ]]; then
+    shift
+    "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" \
+      "${_HARNESS_CONFIG_ROOT}/pi/lite.zsh" "$@"
   elif [[ "$cmd" == "qwen" && -f "${_HARNESS_CONFIG_ROOT}/qwen/shell.zsh" ]]; then
     shift
     "${tmux_prefix[@]}" new-session -s "$name" -x "$cols" -y "$rows" \
