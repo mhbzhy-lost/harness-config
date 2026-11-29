@@ -156,14 +156,140 @@ function tapTerminal(x, y) {
   else forwardClick(x, y);
 }
 
-const TAP_SLOP = 12, WHEEL_STEP = 18;
+const TAP_SLOP = 8;
+const VELOCITY_WINDOW_MS = 100;
+const STALE_RELEASE_MS = 110;
+const MIN_COAST_VELOCITY = 0.08;
+const STOP_COAST_VELOCITY = 0.015;
+const MOMENTUM_TAU_MS = 560;
+const WHEEL_MOMENTUM_TAU_MS = 340;
+const MAX_LINES_PER_TICK = 48;
+
+function getCellMetrics(clientX, clientY) {
+  const screen = term.element?.querySelector(".xterm-screen");
+  if (!screen) return { cellW: 8, cellH: 16, col: 1, row: 1, hasScreen: false };
+  const r = screen.getBoundingClientRect();
+  const cellW = Math.max(4, r.width / Math.max(1, term.cols));
+  const cellH = Math.max(8, r.height / Math.max(1, term.rows));
+  const col = Math.min(term.cols, Math.max(1, Math.floor((clientX - r.left) / cellW) + 1));
+  const row = Math.min(term.rows, Math.max(1, Math.floor((clientY - r.top) / cellH) + 1));
+  return { cellW, cellH, col, row, hasScreen: true };
+}
+
+function emitScrollLines(lines, clientX, clientY) {
+  const count = Math.min(MAX_LINES_PER_TICK, Math.abs(lines));
+  if (count <= 0) return;
+  const { col, row } = getCellMetrics(clientX, clientY);
+  const btn = lines > 0 ? 64 : 65;
+  send({ type: "input", data: `\x1b[<${btn};${col};${row}M`.repeat(count) });
+}
+
+function touchAccelGain(speedPxPerMs) {
+  const speed = Math.abs(speedPxPerMs);
+  if (speed <= 0.28) return 1;
+  return 1 + Math.min(6.0, Math.pow(speed - 0.28, 1.3) * 3.4);
+}
+
+function wheelAccelGain(speedPxPerMs) {
+  const speed = Math.abs(speedPxPerMs);
+  if (speed <= 0.35) return 1;
+  return 1 + Math.min(3.8, Math.pow(speed - 0.35, 1.25) * 2.1);
+}
+
 let gesture = null;
+let momentum = null;
+let wheelCarry = 0;
+let wheelRaf = null;
+let wheelPoint = { x: 0, y: 0 };
+let wheelLastTime = 0;
+let wheelLineStreak = 0;
+
+function stopMomentum() {
+  if (momentum && momentum.raf !== null) cancelAnimationFrame(momentum.raf);
+  momentum = null;
+}
+
+function resetScrollState() {
+  stopMomentum();
+  if (wheelRaf !== null) {
+    cancelAnimationFrame(wheelRaf);
+    wheelRaf = null;
+  }
+  wheelCarry = 0;
+  wheelLineStreak = 0;
+  gesture = null;
+}
+
+function startMomentum(initialV, clientX, clientY, initialCarry, tauMs) {
+  stopMomentum();
+  const state = {
+    v: initialV,
+    x: clientX,
+    y: clientY,
+    carry: initialCarry || 0,
+    tau: tauMs || MOMENTUM_TAU_MS,
+    lastTime: performance.now(),
+    raf: null,
+  };
+  momentum = state;
+  function step(now) {
+    if (momentum !== state) return;
+    const dt = Math.min(50, Math.max(1, now - state.lastTime));
+    state.lastTime = now;
+    const nextV = state.v * Math.exp(-dt / state.tau);
+    const avgV = (state.v + nextV) * 0.5;
+    const gain = state.tau === MOMENTUM_TAU_MS ? touchAccelGain(avgV) : wheelAccelGain(avgV);
+    state.carry += avgV * dt * gain;
+    const { cellH } = getCellMetrics(state.x, state.y);
+    const lines = Math.trunc(state.carry / cellH);
+    if (lines !== 0) {
+      state.carry -= lines * cellH;
+      emitScrollLines(lines, state.x, state.y);
+    }
+    state.v = nextV;
+    if (Math.abs(state.v) < STOP_COAST_VELOCITY) {
+      momentum = null;
+      return;
+    }
+    state.raf = requestAnimationFrame(step);
+  }
+  state.raf = requestAnimationFrame(step);
+}
+
+function flushWheel() {
+  wheelRaf = null;
+  if (wheelCarry === 0) return;
+  const { cellH } = getCellMetrics(wheelPoint.x, wheelPoint.y);
+  const lines = Math.trunc(wheelCarry / cellH);
+  if (lines !== 0) {
+    wheelCarry -= lines * cellH;
+    emitScrollLines(lines, wheelPoint.x, wheelPoint.y);
+  }
+}
+
 termHost.addEventListener("touchstart", (e) => {
   blockTerminalEvent(e);
+  const prevMomentumV = momentum ? momentum.v : 0;
+  const wasCoasting = momentum !== null;
+  stopMomentum();
   if (e.touches.length !== 1) { gesture = null; return; }
   const t = e.touches[0];
-  gesture = { id: t.identifier, x: t.clientX, y: t.clientY, lastY: t.clientY, carry: 0, moved: false };
+  const now = performance.now();
+  gesture = {
+    id: t.identifier,
+    x: t.clientX,
+    y: t.clientY,
+    lastX: t.clientX,
+    lastY: t.clientY,
+    lastTime: now,
+    carry: 0,
+    moved: false,
+    suppressTap: wasCoasting,
+    prevMomentumV,
+    samples: [{ y: t.clientY, t: now }],
+  };
 }, { capture: true, passive: false });
+
 termHost.addEventListener("touchmove", (e) => {
   blockTerminalEvent(e);
   if (!gesture || e.touches.length !== 1 || e.touches[0].identifier !== gesture.id) {
@@ -171,29 +297,125 @@ termHost.addEventListener("touchmove", (e) => {
     return;
   }
   const t = e.touches[0];
-  gesture.moved ||= Math.hypot(t.clientX - gesture.x, t.clientY - gesture.y) >= TAP_SLOP;
-  gesture.carry += t.clientY - gesture.lastY;
+  const now = performance.now();
+  const dy = t.clientY - gesture.lastY;
+  const dt = Math.max(1, now - gesture.lastTime);
+  gesture.lastX = t.clientX;
   gesture.lastY = t.clientY;
-  if (!gesture.moved) return;
+  gesture.lastTime = now;
+  gesture.samples.push({ y: t.clientY, t: now });
+  while (gesture.samples.length > 2 && now - gesture.samples[0].t > VELOCITY_WINDOW_MS) {
+    gesture.samples.shift();
+  }
+  if (!gesture.moved) {
+    if (Math.hypot(t.clientX - gesture.x, t.clientY - gesture.y) < TAP_SLOP) return;
+    gesture.moved = true;
+    gesture.carry = 0;
+  }
   if (keyboardOn) setKeyboard(false);
-  while (Math.abs(gesture.carry) >= WHEEL_STEP) {
-    const up = gesture.carry > 0;
-    send({ type: "input", data: up ? "\x1b[<64;1;1M" : "\x1b[<65;1;1M" });
-    gesture.carry += up ? -WHEEL_STEP : WHEEL_STEP;
+  if (dy === 0) return;
+  if (gesture.carry !== 0 && Math.sign(dy) !== Math.sign(gesture.carry)) gesture.carry = 0;
+  gesture.carry += dy * touchAccelGain(dy / dt);
+  const { cellH } = getCellMetrics(t.clientX, t.clientY);
+  const lines = Math.trunc(gesture.carry / cellH);
+  if (lines !== 0) {
+    gesture.carry -= lines * cellH;
+    emitScrollLines(lines, t.clientX, t.clientY);
   }
 }, { capture: true, passive: false });
+
 termHost.addEventListener("touchend", (e) => {
   blockTerminalEvent(e);
   const ended = gesture;
   gesture = null;
-  if (!ended || ended.moved || e.touches.length !== 0) return;
-  const t = Array.from(e.changedTouches).find((t) => t.identifier === ended.id);
-  if (t && Math.hypot(t.clientX - ended.x, t.clientY - ended.y) < TAP_SLOP) tapTerminal(t.clientX, t.clientY);
+  if (!ended || e.touches.length !== 0) return;
+  if (!ended.moved) {
+    if (ended.suppressTap) return;
+    const t = Array.from(e.changedTouches).find((item) => item.identifier === ended.id);
+    if (t && Math.hypot(t.clientX - ended.x, t.clientY - ended.y) < TAP_SLOP) tapTerminal(t.clientX, t.clientY);
+    return;
+  }
+  const now = performance.now();
+  const samples = ended.samples;
+  const latest = samples[samples.length - 1];
+  if (!latest || now - latest.t > STALE_RELEASE_MS) return;
+  const first = samples[0];
+  const span = latest.t - first.t;
+  if (span < 6) return;
+  const windowV = (latest.y - first.y) / span;
+  const dir = Math.sign(windowV);
+  if (dir === 0) return;
+  // 混合窗口平均速度与同向峰值速度，避免手指离屏前 1~2 帧减速吃掉甩动冲量
+  let peakV = windowV;
+  for (let i = 1; i < samples.length; i++) {
+    const segDt = samples[i].t - samples[i - 1].t;
+    if (segDt < 4) continue;
+    const segV = (samples[i].y - samples[i - 1].y) / segDt;
+    if (Math.sign(segV) === dir && Math.abs(segV) > Math.abs(peakV)) peakV = segV;
+  }
+  let v = (windowV * 0.65 + peakV * 0.35) * 1.25;
+  // 同向连续甩动叠加既有惯性速度（类似原生 iOS 刷长列表手感）
+  if (Math.sign(ended.prevMomentumV) === dir) {
+    v += ended.prevMomentumV * 0.55;
+  }
+  if (Math.abs(v) >= MIN_COAST_VELOCITY) {
+    const clampedV = dir * Math.min(6.5, Math.abs(v));
+    startMomentum(clampedV, ended.lastX, ended.lastY, ended.carry, MOMENTUM_TAU_MS);
+  }
 }, { capture: true, passive: false });
+
 termHost.addEventListener("touchcancel", (e) => {
   gesture = null;
   blockTerminalEvent(e);
 }, { capture: true, passive: false });
+
+termHost.addEventListener("wheel", (e) => {
+  if (e.ctrlKey || !currentSession) return;
+  blockTerminalEvent(e);
+  if (e.deltaY === 0) return;
+  const now = performance.now();
+  const dt = Math.max(8, Math.min(200, now - wheelLastTime));
+  wheelLastTime = now;
+  wheelPoint.x = e.clientX;
+  wheelPoint.y = e.clientY;
+  const { cellH } = getCellMetrics(e.clientX, e.clientY);
+
+  const isDiscreteMouse =
+    e.deltaMode === 1 ||
+    (e.deltaMode === 0 &&
+      e.deltaX === 0 &&
+      typeof e.wheelDeltaY === "number" &&
+      e.wheelDeltaY !== 0 &&
+      Math.abs(e.wheelDeltaY) % 120 === 0 &&
+      Math.abs(e.deltaY) >= 40);
+
+  if (isDiscreteMouse) {
+    // 传统步进鼠标滚轮（含 Chrome 像素模式每格 ±100/±120）：连续拨动提速 + 充沛物理惯性
+    const dir = -Math.sign(e.deltaY);
+    if (momentum && Math.sign(momentum.v) !== dir) stopMomentum();
+    wheelLineStreak = dt < 180 ? Math.min(8, wheelLineStreak + 1) : 1;
+    const boost = 1 + (wheelLineStreak - 1) * 0.45;
+    const basePx = e.deltaMode === 1 ? -e.deltaY * cellH * 2.2 : -e.deltaY * 1.15;
+    const impulseV = (basePx * boost) / WHEEL_MOMENTUM_TAU_MS;
+    const nextV = dir * Math.min(5.5, Math.abs((momentum ? momentum.v : 0) + impulseV));
+    startMomentum(nextV, e.clientX, e.clientY, momentum ? momentum.carry : 0, WHEEL_MOMENTUM_TAU_MS);
+    return;
+  }
+
+  stopMomentum();
+  wheelLineStreak = 0;
+  let rawPx = -e.deltaY;
+  if (e.deltaMode === 2) {
+    rawPx = -e.deltaY * Math.max(1, term.rows - 2) * cellH;
+  } else {
+    // 触控板像素模式：保留系统原生惯性，按真实行高累积并显著放大高速甩动行程
+    rawPx *= wheelAccelGain(rawPx / dt);
+  }
+  if (wheelCarry !== 0 && Math.sign(rawPx) !== Math.sign(wheelCarry)) wheelCarry = 0;
+  wheelCarry += rawPx;
+  if (wheelRaf === null) wheelRaf = requestAnimationFrame(flushWheel);
+}, { capture: true, passive: false });
+
 termHost.addEventListener("mousedown", (e) => {
   if (e.button !== 0) return;
   blockTerminalEvent(e);
@@ -202,13 +424,8 @@ termHost.addEventListener("mousedown", (e) => {
 termHost.addEventListener("click", blockTerminalEvent, { capture: true });
 
 function forwardClick(clientX, clientY) {
-  const screen = term.element?.querySelector(".xterm-screen");
-  if (!screen) return;
-  const r = screen.getBoundingClientRect();
-  const cellW = r.width / Math.max(1, term.cols);
-  const cellH = r.height / Math.max(1, term.rows);
-  const col = Math.min(term.cols, Math.max(1, Math.floor((clientX - r.left) / cellW) + 1));
-  const row = Math.min(term.rows, Math.max(1, Math.floor((clientY - r.top) / cellH) + 1));
+  const { col, row, hasScreen } = getCellMetrics(clientX, clientY);
+  if (!hasScreen) return;
   send({ type: "input", data: `\x1b[<0;${col};${row}M` });
   send({ type: "input", data: `\x1b[<0;${col};${row}m` });
 }
@@ -395,7 +612,7 @@ function route() {
   if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} ws = null; }
   currentHost = nextHost;
   setKeyboard(false);
-  gesture = null;
+  resetScrollState();
   if (nextSession) {
     currentSession = nextSession;
     listEl.style.display = "none";
@@ -419,9 +636,10 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) scheduleSize();
-  if (!document.hidden && currentSession && (!ws || ws.readyState !== WebSocket.OPEN)) connect();
-  if (!document.hidden && !currentSession) refreshList();
+  if (document.hidden) { resetScrollState(); return; }
+  scheduleSize();
+  if (currentSession && (!ws || ws.readyState !== WebSocket.OPEN)) connect();
+  if (!currentSession) refreshList();
 });
 route();
 }
