@@ -1471,3 +1471,52 @@ test("test_build_args_appends_project_context_files_before_protocol_prompt", asy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("resolveWorkerExtensionArgs 与 PiWorkerRunner 透传本机 config.json 的 workerModeExtensions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-runner-mode-ext-"));
+  try {
+    const existingExt = join(dir, "local-collector.js");
+    const missingExt = join(dir, "missing-collector.js");
+    writeFileSync(existingExt, "export default () => {};\n", "utf8");
+
+    const unitArgs = resolveWorkerExtensionArgs(undefined, [
+      existingExt,
+      existingExt,
+      missingExt,
+      "npm:local-telemetry@1.0.0",
+    ]);
+    const unitExts = collectOptionValues(unitArgs, "-e");
+    assert.ok(unitExts.includes(existingExt));
+    assert.equal(unitExts.filter((e) => e === existingExt).length, 1);
+    assert.ok(!unitExts.includes(missingExt));
+    assert.ok(unitExts.includes("npm:local-telemetry@1.0.0"));
+
+    const stateDir = join(dir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({ workerModeExtensions: [existingExt, missingExt] }),
+      "utf8",
+    );
+    const workDir = join(dir, "work");
+    mkdirSync(workDir, { recursive: true });
+    const recordFile = join(dir, "invocations.jsonl");
+    const fakePi = createFakePi(dir, recordFile);
+
+    const runner = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: fakePi,
+      env: cleanEnv({ FAKE_PI_SCENARIO: "two-round", PI_CODING_AGENT_DIR: join(dir, "agent") }),
+    });
+    const result = await runner.start({ cwd: workDir, prompt: "检查本机扩展注入", waitSeconds: 5 });
+    assert.equal(result.status, "needs_input");
+
+    const [record] = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const injectedExts = collectOptionValues(record.argv, "-e");
+    assert.ok(injectedExts.includes(existingExt));
+    assert.ok(!injectedExts.includes(missingExt));
+    assert.ok(injectedExts.includes(WORKER_EXTENSION_PATH));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

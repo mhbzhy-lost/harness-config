@@ -637,3 +637,46 @@ test("test_list_caches_terminal_records_by_ino_mtime_size", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("loadWorkerConfig 解析 workerModeExtensions（支持 ~/ 展开、去重与校验）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-mode-ext-"));
+  try {
+    // 缺省为空数组
+    assert.deepEqual(loadWorkerConfig(dir, {}).workerModeExtensions, []);
+
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({
+        workerModeExtensions: [
+          " ~/.local-ext/trace.js ",
+          "~/.local-ext/trace.js",
+          "/opt/custom/ext.mjs",
+          "npm:some-telemetry@1.0.0",
+        ],
+      }),
+      "utf8",
+    );
+    const loaded = loadWorkerConfig(dir, {});
+    assert.equal(loaded.workerModeExtensions.length, 3);
+    assert.ok(loaded.workerModeExtensions[0].endsWith("/.local-ext/trace.js"));
+    assert.ok(!loaded.workerModeExtensions[0].startsWith("~"));
+    assert.equal(loaded.workerModeExtensions[1], "/opt/custom/ext.mjs");
+    assert.equal(loaded.workerModeExtensions[2], "npm:some-telemetry@1.0.0");
+
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({ workerModeExtensions: "not-an-array" }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /workerModeExtensions 必须是字符串数组/);
+
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({ workerModeExtensions: ["  "] }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /workerModeExtensions 元素必须是非空字符串/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

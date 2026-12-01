@@ -143,6 +143,7 @@ export interface WorkerDefaultConfig {
 export interface WorkerConfig {
   default: WorkerDefaultConfig;
   tiers: Partial<Record<WorkerTier, WorkerDefaultConfig>>;
+  workerModeExtensions: string[];
 }
 
 const VALID_TIER_SET = new Set<string>(WORKER_TIERS);
@@ -222,6 +223,32 @@ function overlayEnvProfile(
   };
 }
 
+function expandHomePath(spec: string): string {
+  if (spec === "~") return homedir();
+  if (spec.startsWith("~/")) return join(homedir(), spec.slice(2));
+  return spec;
+}
+
+function parseWorkerModeExtensions(value: unknown, source: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(`${source} 中的 workerModeExtensions 必须是字符串数组`);
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new Error(`${source} 中的 workerModeExtensions 元素必须是非空字符串`);
+    }
+    const normalized = expandHomePath(item.trim());
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
 export function loadWorkerConfig(
   stateDir: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -229,6 +256,7 @@ export function loadWorkerConfig(
   const configPath = join(resolve(stateDir), "config.json");
   let fileDefault: WorkerDefaultConfig = {};
   const fileTiers: Partial<Record<WorkerTier, WorkerDefaultConfig>> = {};
+  let fileWorkerModeExtensions: string[] = [];
 
   let raw: string | null = null;
   try {
@@ -292,6 +320,10 @@ export function loadWorkerConfig(
         };
       }
     }
+    fileWorkerModeExtensions = parseWorkerModeExtensions(
+      obj.workerModeExtensions,
+      `默认配置文件 (${configPath})`,
+    );
   }
 
   const resolvedDefault = overlayEnvProfile(fileDefault, env, "PI_WORKER_DEFAULT");
@@ -307,6 +339,7 @@ export function loadWorkerConfig(
   return {
     default: resolvedDefault,
     tiers: resolvedTiers,
+    workerModeExtensions: fileWorkerModeExtensions,
   };
 }
 
@@ -510,6 +543,10 @@ export class TaskStore {
 
   get configPath(): string {
     return join(this.stateDir, "config.json");
+  }
+
+  loadConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
+    return loadWorkerConfig(this.stateDir, env);
   }
 
   loadDefaultConfig(env: NodeJS.ProcessEnv = process.env): WorkerDefaultConfig {

@@ -81,17 +81,33 @@ function findDcpPackageSpec(repoRoot: string): string | undefined {
 /**
  * 构造子进程扩展参数：`--no-extensions` 关闭自动发现，再按白名单显式 `-e` 注入，
  * 避免本机 settings.json / 交互式包（pi-subagents 等）与纯交互扩展泄漏到无头 worker。
+ * 支持通过本机 `config.json` 的 `workerModeExtensions` 声明在 worker 模式下也会被加载的本机扩展名单。
  */
-export function resolveWorkerExtensionArgs(repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")): string[] {
+export function resolveWorkerExtensionArgs(
+  repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../.."),
+  workerModeExtensions: readonly string[] = [],
+): string[] {
   const args: string[] = ["--no-extensions"];
-  for (const builtin of WORKER_BUILTIN_EXTENSIONS) args.push("-e", builtin);
+  const added = new Set<string>();
+  const addExt = (spec: string): void => {
+    if (added.has(spec)) return;
+    added.add(spec);
+    args.push("-e", spec);
+  };
+  for (const builtin of WORKER_BUILTIN_EXTENSIONS) addExt(builtin);
   const dcpSpec = findDcpPackageSpec(repoRoot);
-  if (dcpSpec) args.push("-e", dcpSpec);
+  if (dcpSpec) addExt(dcpSpec);
   for (const name of WORKER_MANAGED_EXTENSIONS) {
     const extPath = join(repoRoot, "pi", "extensions", name, `${name}.ts`);
-    if (existsSync(extPath)) args.push("-e", extPath);
+    if (existsSync(extPath)) addExt(extPath);
   }
-  args.push("-e", WORKER_EXTENSION_PATH);
+  for (const rawSpec of workerModeExtensions) {
+    const spec = rawSpec.trim();
+    if (!spec) continue;
+    if (isAbsolute(spec) && !existsSync(spec)) continue;
+    addExt(spec);
+  }
+  addExt(WORKER_EXTENSION_PATH);
   return args;
 }
 
@@ -587,12 +603,13 @@ export class PiWorkerRunner {
     const appendPrompt = record.readOnly
       ? `${PROTOCOL_APPEND_PROMPT}\n${READONLY_APPEND_PROMPT}`
       : PROTOCOL_APPEND_PROMPT;
+    const workerModeExtensions = this.store.loadConfig(this.baseEnv).workerModeExtensions;
     const args: string[] = [
       "--mode", "json",
       "--print",
       "--session-dir", record.sessionDir,
       "--session-id", record.taskId,
-      ...resolveWorkerExtensionArgs(this.repoRoot),
+      ...resolveWorkerExtensionArgs(this.repoRoot, workerModeExtensions),
       "--exclude-tools", record.excludeTools.join(","),
       "--no-prompt-templates",
       "--no-context-files",
