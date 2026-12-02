@@ -51,6 +51,12 @@ export const EMPTY_SCOPE: MonitorScope = {
 
 /** 会话锁定态低频轮询间隔：保证同会话后续新派发任务自动出现 */
 export const LOCKED_IDLE_POLL_MS = 2500;
+/**
+ * 会话锁定且全空闲时的阶梯退避：连续无变更轮询越多，间隔越长。
+ * idleStreak < 3 → 2500ms；< 6 → 5000ms；>= 6 → 10000ms。
+ * 任意变更（任务列表/当前任务/新事件/切换/手动刷新/恢复可见）都会把计数归零。
+ */
+export const LOCKED_IDLE_BACKOFF_MS = [2500, 5000, 10000] as const;
 /** 首屏兜底快照延迟：仅在既无 ontoolinput 也无 ontoolresult 时触发一次 */
 export const INITIAL_FALLBACK_MS = 600;
 
@@ -260,17 +266,24 @@ export function pickAutoFocusTaskId(tasks: readonly ScopeTaskLike[]): string | n
   return tasks.find((t) => t.status === "running")?.taskId ?? tasks[0]?.taskId ?? null;
 }
 
-/** 轮询节奏：hasMore 80ms / running 500ms / needs_input 3s / 会话锁定空闲 2.5s，否则停 */
+/** 轮询节奏：hasMore 80ms / running 500ms / needs_input 3s / 会话锁定空闲阶梯退避（2.5s→5s→10s），否则停 */
 export function resolvePollDelayMs(input: {
   hasMore: boolean;
   taskStatus?: string | null;
   tasks: readonly ScopeTaskLike[];
   sessionLocked: boolean;
+  /** 可选：连续空闲无变更轮询次数（默认 0，向后兼容既有调用） */
+  idleStreak?: number;
 }): number | null {
   if (input.hasMore) return 80;
   if (input.taskStatus === "running") return 500;
   if (input.taskStatus === "needs_input") return 3000;
   if (!input.taskStatus && input.tasks.some((t) => t.status === "running")) return 1500;
-  if (input.sessionLocked) return LOCKED_IDLE_POLL_MS;
+  if (input.sessionLocked) {
+    const streak = input.idleStreak ?? 0;
+    if (streak < 3) return LOCKED_IDLE_BACKOFF_MS[0];
+    if (streak < 6) return LOCKED_IDLE_BACKOFF_MS[1];
+    return LOCKED_IDLE_BACKOFF_MS[2];
+  }
   return null;
 }

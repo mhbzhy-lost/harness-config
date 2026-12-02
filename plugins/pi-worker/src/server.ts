@@ -506,7 +506,7 @@ async function buildMonitorPayload(opts: {
   scope: { parentSessionId: string | null; parentSessionTitle: string | null; cwd: string | null };
   tasks: ReturnType<PiWorkerRunner["list"]>;
   groups: TaskSessionGroup[];
-  task: TaskRecord | null;
+  task: Omit<TaskRecord, "recentEvents"> | null;
   stream: ReturnType<typeof readFormattedEventsDelta> | null;
 }> {
   // 会话作用域优先：同时传入 parentSessionId 与 cwd 时仅按会话过滤，
@@ -540,6 +540,13 @@ async function buildMonitorPayload(opts: {
     ?? groups[0]?.parentSessionTitle
     ?? (opts.parentSessionId ? await fetchConversationTitle(opts.parentSessionId) : null)
     ?? null;
+  // 监控面板 UI 不消费 recentEvents：剥离后再返回，避免每轮轮询重复序列化传输大量历史事件文本。
+  // 仅裁剪 buildMonitorPayload 的 task；pi_worker_status / start / reply 等工具仍返回完整 TaskRecord。
+  let monitorTask: Omit<TaskRecord, "recentEvents"> | null = null;
+  if (task) {
+    const { recentEvents: _recentEvents, ...rest } = task;
+    monitorTask = rest;
+  }
   return {
     scope: {
       parentSessionId: opts.parentSessionId ?? null,
@@ -548,7 +555,7 @@ async function buildMonitorPayload(opts: {
     },
     tasks,
     groups,
-    task,
+    task: monitorTask,
     stream,
   };
 }

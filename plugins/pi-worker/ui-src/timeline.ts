@@ -124,66 +124,155 @@ export function summarizeDetailPreview(detail: string, maxChars = DEFAULT_PREVIE
  * - 同一 (round, blockId) 的 text_delta 增量实时拼接，并在收到对应 assistant 定稿时收口；
  * - 同一 round 内按 toolCallId（或回退 toolName）将 tool_start + tool_end 合并为单张工具调用卡；
  * - 跨轮（round 切换）自动插入 Round 分隔并保证所有 key 全局唯一。
+ *
+ * 实现为「createTimelineState + appendTimelineEvents + finalizeTimelineRunningState」的全量便捷入口，
+ * 与增量归约共用同一套逻辑，保证输出 100% 一致。
  */
 export function reduceTimelineItems(
   events: readonly TimelineEventLike[],
   isTaskRunning: boolean,
 ): TimelineItem[] {
-  const items: TimelineItem[] = [];
-  const thinkingByBlock = new Map<string, Extract<TimelineItem, { type: "thinking" }>>();
-  const assistantByBlock = new Map<string, Extract<TimelineItem, { type: "assistant" }>>();
-  const openToolsById = new Map<string, Extract<TimelineItem, { type: "tool" }>>();
+  const appended = appendTimelineEvents(createTimelineState(), events, isTaskRunning);
+  return finalizeTimelineRunningState(appended, isTaskRunning).items;
+}
 
-  let lastRound: number | null = null;
-  let activeThinking: Extract<TimelineItem, { type: "thinking" }> | null = null;
-  let activeAssistant: Extract<TimelineItem, { type: "assistant" }> | null = null;
+type ThinkingItem = Extract<TimelineItem, { type: "thinking" }>;
+type AssistantItem = Extract<TimelineItem, { type: "assistant" }>;
+type ToolItem = Extract<TimelineItem, { type: "tool" }>;
+
+/** 增量归约状态：持有已消费事件数与各类索引，支持仅对新事件做增量追加 */
+export interface TimelineState {
+  items: TimelineItem[];
+  /** 已消费的原始事件总数（作为后续追加事件的全局 idx 基准，保证 key 与全量归约一致） */
+  eventCount: number;
+  lastRound: number | null;
+  thinkingByBlock: Map<string, ThinkingItem>;
+  assistantByBlock: Map<string, AssistantItem>;
+  openToolsById: Map<string, ToolItem>;
+  activeThinking: ThinkingItem | null;
+  activeAssistant: AssistantItem | null;
+}
+
+export function createTimelineState(): TimelineState {
+  return {
+    items: [],
+    eventCount: 0,
+    lastRound: null,
+    thinkingByBlock: new Map(),
+    assistantByBlock: new Map(),
+    openToolsById: new Map(),
+    activeThinking: null,
+    activeAssistant: null,
+  };
+}
+
+/**
+ * 增量追加新事件（copy-on-write）：
+ * - 仅对新产生或被追加更新的 TimelineItem 生成新对象引用，未受影响的历史 item 保持原引用（===）；
+ * - 无任何新事件时直接返回原 state（items 引用不变）；
+ * - 输入 state 不被修改（索引 Map 浅克隆，items 数组懒克隆）。
+ * 注意：streamReset 或窗口裁剪头部事件时，调用方应改用 createTimelineState() 全量重建。
+ */
+export function appendTimelineEvents(
+  state: TimelineState,
+  newEvents: readonly TimelineEventLike[],
+  isTaskRunning: boolean,
+): TimelineState {
+  if (newEvents.length === 0) return state;
+
+  const next: TimelineState = {
+    items: state.items,
+    eventCount: state.eventCount,
+    lastRound: state.lastRound,
+    thinkingByBlock: new Map(state.thinkingByBlock),
+    assistantByBlock: new Map(state.assistantByBlock),
+    openToolsById: new Map(state.openToolsById),
+    activeThinking: state.activeThinking,
+    activeAssistant: state.activeAssistant,
+  };
+
+  let itemsCloned = false;
+  const writableItems = (): TimelineItem[] => {
+    if (!itemsCloned) {
+      next.items = next.items.slice();
+      itemsCloned = true;
+    }
+    return next.items;
+  };
+  const pushItem = (item: TimelineItem): void => {
+    writableItems().push(item);
+  };
+  /** 用新引用替换旧 item，并同步所有索引 Map 与 active 指针（不修改输入 state） */
+  const replaceItem = (oldItem: TimelineItem, newItem: TimelineItem): void => {
+    const arr = writableItems();
+    const at = arr.indexOf(oldItem);
+    if (at >= 0) arr[at] = newItem;
+    for (const [k, v] of next.thinkingByBlock) {
+      if (v === oldItem) next.thinkingByBlock.set(k, newItem as ThinkingItem);
+    }
+    for (const [k, v] of next.assistantByBlock) {
+      if (v === oldItem) next.assistantByBlock.set(k, newItem as AssistantItem);
+    }
+    for (const [k, v] of next.openToolsById) {
+      if (v === oldItem) next.openToolsById.set(k, newItem as ToolItem);
+    }
+    if (next.activeThinking === oldItem) next.activeThinking = newItem as ThinkingItem;
+    if (next.activeAssistant === oldItem) next.activeAssistant = newItem as AssistantItem;
+  };
 
   const closeOpenThinking = (): void => {
-    if (activeThinking) {
-      activeThinking.isStreaming = false;
-      activeThinking = null;
+    const cur = next.activeThinking;
+    if (cur) {
+      if (cur.isStreaming) replaceItem(cur, { ...cur, isStreaming: false });
+      next.activeThinking = null;
     }
   };
-
   const closeOpenAssistant = (): void => {
-    if (activeAssistant) {
-      activeAssistant.isStreaming = false;
-      activeAssistant = null;
+    const cur = next.activeAssistant;
+    if (cur) {
+      if (cur.isStreaming) replaceItem(cur, { ...cur, isStreaming: false });
+      next.activeAssistant = null;
     }
   };
 
-  for (let idx = 0; idx < events.length; idx += 1) {
-    const ev = events[idx];
+  for (let i = 0; i < newEvents.length; i += 1) {
+    const ev = newEvents[i];
+    const idx = state.eventCount + i;
     const round = typeof ev.round === "number" && ev.round >= 1 ? ev.round : 1;
 
-    if (lastRound !== null && round !== lastRound) {
+    if (next.lastRound !== null && round !== next.lastRound) {
       closeOpenThinking();
       closeOpenAssistant();
-      items.push({
+      pushItem({
         type: "round",
         key: `round-${round}-${idx}`,
         round,
         timestamp: ev.timestamp,
       });
     }
-    lastRound = round;
+    next.lastRound = round;
 
     if (ev.kind === "thinking") {
       closeOpenAssistant();
       const blockId = typeof ev.blockId === "number" ? ev.blockId : null;
       const mapKey = blockId !== null ? `${round}:${blockId}` : null;
-      const existing = mapKey ? thinkingByBlock.get(mapKey) : undefined;
+      const existing = mapKey ? next.thinkingByBlock.get(mapKey) : undefined;
       const chunk = ev.detail ?? "";
 
       if (existing) {
-        existing.text += chunk;
-        existing.thinkingChars = Math.max(existing.thinkingChars, ev.thinkingChars ?? existing.text.length);
-        existing.updatedAt = ev.timestamp;
-        existing.isStreaming = isTaskRunning;
-        activeThinking = existing;
+        const text = existing.text + chunk;
+        const updated: ThinkingItem = {
+          ...existing,
+          text,
+          thinkingChars: Math.max(existing.thinkingChars, ev.thinkingChars ?? text.length),
+          updatedAt: ev.timestamp,
+          isStreaming: isTaskRunning,
+        };
+        replaceItem(existing, updated);
+        next.activeThinking = updated;
       } else {
         closeOpenThinking();
-        const item: Extract<TimelineItem, { type: "thinking" }> = {
+        const item: ThinkingItem = {
           type: "thinking",
           key: mapKey ? `thinking-${mapKey}` : `thinking-${round}-${ev.seq}-${idx}`,
           round,
@@ -194,9 +283,9 @@ export function reduceTimelineItems(
           updatedAt: ev.timestamp,
           isStreaming: isTaskRunning,
         };
-        if (mapKey) thinkingByBlock.set(mapKey, item);
-        items.push(item);
-        activeThinking = item;
+        if (mapKey) next.thinkingByBlock.set(mapKey, item);
+        pushItem(item);
+        next.activeThinking = item;
       }
       continue;
     }
@@ -205,17 +294,21 @@ export function reduceTimelineItems(
       closeOpenThinking();
       const blockId = typeof ev.blockId === "number" ? ev.blockId : null;
       const mapKey = blockId !== null ? `${round}:${blockId}` : null;
-      const existing = mapKey ? assistantByBlock.get(mapKey) : undefined;
+      const existing = mapKey ? next.assistantByBlock.get(mapKey) : undefined;
       const chunk = ev.detail ?? "";
 
       if (existing) {
-        existing.text += chunk;
-        existing.timestamp = ev.timestamp;
-        existing.isStreaming = isTaskRunning;
-        activeAssistant = existing;
+        const updated: AssistantItem = {
+          ...existing,
+          text: existing.text + chunk,
+          timestamp: ev.timestamp,
+          isStreaming: isTaskRunning,
+        };
+        replaceItem(existing, updated);
+        next.activeAssistant = updated;
       } else {
         closeOpenAssistant();
-        const item: Extract<TimelineItem, { type: "assistant" }> = {
+        const item: AssistantItem = {
           type: "assistant",
           key: mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}-${idx}`,
           round,
@@ -226,9 +319,9 @@ export function reduceTimelineItems(
           isStreaming: isTaskRunning,
           timestamp: ev.timestamp,
         };
-        if (mapKey) assistantByBlock.set(mapKey, item);
-        items.push(item);
-        activeAssistant = item;
+        if (mapKey) next.assistantByBlock.set(mapKey, item);
+        pushItem(item);
+        next.activeAssistant = item;
       }
       continue;
     }
@@ -237,18 +330,23 @@ export function reduceTimelineItems(
       closeOpenThinking();
       const blockId = typeof ev.blockId === "number" ? ev.blockId : null;
       const mapKey = blockId !== null ? `${round}:${blockId}` : null;
-      const existing = mapKey ? assistantByBlock.get(mapKey) : undefined;
+      const existing = mapKey ? next.assistantByBlock.get(mapKey) : undefined;
 
       if (existing) {
-        if (ev.detail !== undefined) existing.text = ev.detail;
-        existing.title = ev.title || existing.title;
-        existing.isError = ev.isError === true;
-        existing.isStreaming = false;
-        existing.timestamp = ev.timestamp;
-        if (activeAssistant === existing) activeAssistant = null;
+        const wasActive = next.activeAssistant === existing;
+        const updated: AssistantItem = {
+          ...existing,
+          ...(ev.detail !== undefined ? { text: ev.detail } : {}),
+          title: ev.title || existing.title,
+          isError: ev.isError === true,
+          isStreaming: false,
+          timestamp: ev.timestamp,
+        };
+        replaceItem(existing, updated);
+        if (wasActive) next.activeAssistant = null;
       } else {
         closeOpenAssistant();
-        items.push({
+        pushItem({
           type: "assistant",
           key: mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}-${idx}`,
           round,
@@ -271,7 +369,7 @@ export function reduceTimelineItems(
       const key = toolCallId
         ? `tool-${round}-${toolCallId}-${idx}`
         : `tool-${round}-${ev.seq}-${idx}`;
-      const item: Extract<TimelineItem, { type: "tool" }> = {
+      const item: ToolItem = {
         type: "tool",
         key,
         round,
@@ -283,9 +381,9 @@ export function reduceTimelineItems(
         startedAt: ev.timestamp,
       };
       if (toolCallId) {
-        openToolsById.set(`${round}:${toolCallId}`, item);
+        next.openToolsById.set(`${round}:${toolCallId}`, item);
       }
-      items.push(item);
+      pushItem(item);
       continue;
     }
 
@@ -294,28 +392,39 @@ export function reduceTimelineItems(
       closeOpenAssistant();
       const toolName = ev.toolName ?? ev.title ?? "tool";
       const toolCallId = ev.toolCallId;
-      let target: Extract<TimelineItem, { type: "tool" }> | undefined;
+      let target: ToolItem | undefined;
       if (toolCallId) {
         const lookupKey = `${round}:${toolCallId}`;
-        target = openToolsById.get(lookupKey);
-        if (target) openToolsById.delete(lookupKey);
+        target = next.openToolsById.get(lookupKey);
+        if (target) next.openToolsById.delete(lookupKey);
       }
       if (!target) {
-        for (let j = items.length - 1; j >= 0; j -= 1) {
-          const cand = items[j];
-          if (cand.type === "tool" && cand.round === round && cand.status === "running" && cand.toolName === toolName) {
+        const arr = next.items;
+        for (let j = arr.length - 1; j >= 0; j -= 1) {
+          const cand = arr[j];
+          // interrupted 是增量路径中 finalize(false) 提前收口的原 running 工具，
+          // 后续迟到的 tool_end 仍应合并（与全量归约末尾才收口的行为等价）
+          if (
+            cand.type === "tool" && cand.round === round
+            && (cand.status === "running" || cand.status === "interrupted")
+            && cand.toolName === toolName
+          ) {
             target = cand;
             break;
           }
         }
       }
       if (target) {
-        target.status = ev.isError === true ? "error" : "done";
-        if (ev.detail !== undefined) target.output = ev.detail;
-        if (ev.durationMs !== undefined) target.durationMs = ev.durationMs;
-        target.endedAt = ev.timestamp;
+        const updated: ToolItem = {
+          ...target,
+          status: ev.isError === true ? "error" : "done",
+          ...(ev.detail !== undefined ? { output: ev.detail } : {}),
+          ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+          endedAt: ev.timestamp,
+        };
+        replaceItem(target, updated);
       } else {
-        items.push({
+        pushItem({
           type: "tool",
           key: `tool-end-${round}-${ev.seq}-${idx}`,
           round,
@@ -333,7 +442,7 @@ export function reduceTimelineItems(
 
     closeOpenThinking();
     closeOpenAssistant();
-    items.push({
+    pushItem({
       type: "event",
       key: `ev-${round}-${ev.seq}-${idx}`,
       round,
@@ -345,15 +454,67 @@ export function reduceTimelineItems(
     });
   }
 
-  if (!isTaskRunning) {
-    for (const item of items) {
-      if (item.type === "thinking" || item.type === "assistant") {
-        item.isStreaming = false;
-      } else if (item.type === "tool" && item.status === "running") {
-        item.status = "interrupted";
-      }
-    }
-  }
+  next.eventCount = state.eventCount + newEvents.length;
+  return next;
+}
 
-  return items;
+/**
+ * 任务非 running 时收口流式态（显示层投影）：仅浅拷贝并更新原本 isStreaming: true 或 status === "running" 的项，
+ * 其余历史项引用保持不变；无可收口项或 isTaskRunning 为 true 时直接返回原 state。
+ *
+ * 注意：调用方（如 app.tsx）应保留未投影的 raw state 作为后续 appendTimelineEvents 的输入，
+ * 投影结果仅用于展示；这样 running 态任意翻转后展示结果仍与全量 reduceTimelineItems 一致。
+ */
+export function finalizeTimelineRunningState(
+  state: TimelineState,
+  isTaskRunning: boolean,
+): TimelineState {
+  if (isTaskRunning) return state;
+  const hasLive = state.items.some((item) =>
+    item.type === "thinking" || item.type === "assistant"
+      ? item.isStreaming
+      : item.type === "tool" && item.status === "running");
+  if (!hasLive) return state;
+
+  const next: TimelineState = {
+    ...state,
+    thinkingByBlock: new Map(state.thinkingByBlock),
+    assistantByBlock: new Map(state.assistantByBlock),
+    openToolsById: new Map(state.openToolsById),
+    items: state.items.map((item) => {
+      if (item.type === "thinking" || item.type === "assistant") {
+        return item.isStreaming ? { ...item, isStreaming: false } : item;
+      }
+      if (item.type === "tool" && item.status === "running") {
+        return { ...item, status: "interrupted" as const };
+      }
+      return item;
+    }),
+  };
+
+  const replaced = new Map<TimelineItem, TimelineItem>();
+  state.items.forEach((oldItem, i) => {
+    if (next.items[i] !== oldItem) replaced.set(oldItem, next.items[i]);
+  });
+  for (const [k, v] of next.thinkingByBlock) {
+    const nv = replaced.get(v);
+    if (nv) next.thinkingByBlock.set(k, nv as ThinkingItem);
+  }
+  for (const [k, v] of next.assistantByBlock) {
+    const nv = replaced.get(v);
+    if (nv) next.assistantByBlock.set(k, nv as AssistantItem);
+  }
+  for (const [k, v] of next.openToolsById) {
+    const nv = replaced.get(v);
+    if (nv) next.openToolsById.set(k, nv as ToolItem);
+  }
+  if (next.activeThinking) {
+    const nv = replaced.get(next.activeThinking);
+    if (nv) next.activeThinking = nv as ThinkingItem;
+  }
+  if (next.activeAssistant) {
+    const nv = replaced.get(next.activeAssistant);
+    if (nv) next.activeAssistant = nv as AssistantItem;
+  }
+  return next;
 }

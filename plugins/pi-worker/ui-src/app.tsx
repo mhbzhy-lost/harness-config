@@ -29,12 +29,16 @@ import {
 } from "./scope.ts";
 import type { MonitorScope, ScopeGroupLike, ScopeMode, ScopeTaskLike } from "./scope.ts";
 import {
+  appendTimelineEvents,
+  createTimelineState,
+  finalizeTimelineRunningState,
   iconForEvent,
   isExpandableDetail,
-  reduceTimelineItems,
   summarizeDetailPreview,
 } from "./timeline.ts";
-import type { TimelineEventLike, TimelineItem } from "./timeline.ts";
+import type { TimelineEventLike, TimelineItem, TimelineState } from "./timeline.ts";
+import { taskGroupsEqual, taskRecordsEqual, taskSummariesEqual } from "./snapshot-equal.ts";
+import type { ExecutedCommandLike } from "./snapshot-equal.ts";
 import {
   clearExpandedKeys,
   collapseExpandables,
@@ -68,6 +72,7 @@ interface TaskRecord extends TaskSummary {
   exitCode: number | null;
   error: string | null;
   gitChanges: string[];
+  executedCommands?: ExecutedCommandLike[];
 }
 
 interface EventsDeltaResult {
@@ -134,7 +139,7 @@ function CopyButton({ text, label = "复制" }: { text: string; label?: string }
   );
 }
 
-function MarkdownView({
+const MarkdownView = React.memo(function MarkdownView({
   content,
   isStreaming = false,
   onOpenLink,
@@ -183,9 +188,9 @@ function MarkdownView({
       </Streamdown>
     </div>
   );
-}
+});
 
-function ThinkingBlock({ item, expand }: { item: Extract<TimelineItem, { type: "thinking" }>; expand: ExpandControl }) {
+const ThinkingBlock = React.memo(function ThinkingBlock({ item, expand }: { item: Extract<TimelineItem, { type: "thinking" }>; expand: ExpandControl }) {
   const preview = item.text ? summarizeDetailPreview(item.text, 100) : "";
   const label = item.isStreaming
     ? `思考中 (${item.thinkingChars} chars)`
@@ -217,9 +222,9 @@ function ThinkingBlock({ item, expand }: { item: Extract<TimelineItem, { type: "
       </div>
     </details>
   );
-}
+});
 
-function ToolCard({ item, expand }: { item: Extract<TimelineItem, { type: "tool" }>; expand: ExpandControl }) {
+const ToolCard = React.memo(function ToolCard({ item, expand }: { item: Extract<TimelineItem, { type: "tool" }>; expand: ExpandControl }) {
   const isError = item.status === "error";
   const isRunning = item.status === "running";
   const dur = fmtDuration(item.durationMs);
@@ -289,9 +294,9 @@ function ToolCard({ item, expand }: { item: Extract<TimelineItem, { type: "tool"
       </div>
     </details>
   );
-}
+});
 
-function AssistantCard({
+const AssistantCard = React.memo(function AssistantCard({
   item,
   onOpenLink,
 }: {
@@ -317,9 +322,9 @@ function AssistantCard({
       )}
     </div>
   );
-}
+});
 
-function GenericEventRow({
+const GenericEventRow = React.memo(function GenericEventRow({
   item,
   onOpenLink,
   expand,
@@ -380,6 +385,31 @@ function GenericEventRow({
       {item.detail && renderBody(item.detail)}
     </div>
   );
+});
+
+/**
+ * 为每个可折叠块生成稳定的 ExpandControl 引用：仅当该 key 的展开态翻转时才产生新对象，
+ * 避免某张卡片展开/折叠时把随全量 expanded 集合新建的 expand 对象透传给其他未变更卡片，
+ * 导致 React.memo 浅比较失效引发整树重渲染。缓存以 onToggle 函数身份为锚（WeakMap），
+ * 不同面板实例天然隔离，实例释放后缓存自动回收。
+ */
+const itemExpandCache = new WeakMap<ExpandControl["onToggle"], Map<string, { open: boolean; control: ExpandControl }>>();
+
+function itemExpandControl(expand: ExpandControl, key: string): ExpandControl {
+  const open = expand.expanded.has(key);
+  let byKey = itemExpandCache.get(expand.onToggle);
+  if (!byKey) {
+    byKey = new Map();
+    itemExpandCache.set(expand.onToggle, byKey);
+  }
+  const cached = byKey.get(key);
+  if (cached && cached.open === open) return cached.control;
+  const control: ExpandControl = {
+    expanded: open ? new Set([key]) : new Set<string>(),
+    onToggle: expand.onToggle,
+  };
+  byKey.set(key, { open, control });
+  return control;
 }
 
 /**
@@ -429,16 +459,16 @@ export function TimelineCard({
               );
             }
             if (item.type === "thinking") {
-              return <ThinkingBlock key={item.key} item={item} expand={expand} />;
+              return <ThinkingBlock key={item.key} item={item} expand={itemExpandControl(expand, item.key)} />;
             }
             if (item.type === "tool") {
-              return <ToolCard key={item.key} item={item} expand={expand} />;
+              return <ToolCard key={item.key} item={item} expand={itemExpandControl(expand, item.key)} />;
             }
             if (item.type === "assistant") {
               return <AssistantCard key={item.key} item={item} onOpenLink={onOpenLink} />;
             }
             return (
-              <GenericEventRow key={item.key} item={item} onOpenLink={onOpenLink} expand={expand} />
+              <GenericEventRow key={item.key} item={item} onOpenLink={onOpenLink} expand={itemExpandControl(expand, item.key)} />
             );
           })}
         </div>
@@ -446,6 +476,9 @@ export function TimelineCard({
     </div>
   );
 }
+
+/** 面板内部使用的 memo 版 TimelineCard；导出保持纯函数以兼容单测直接调用 */
+const MemoTimelineCard = React.memo(TimelineCard);
 
 function MonitorApp() {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -479,6 +512,18 @@ function MonitorApp() {
   const fallbackTimerRef = useRef<number | null>(null);
   const inConversationSurfaceRef = useRef(true);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  // 连续空闲无变更轮询计数：驱动会话锁定态阶梯退避（任意变更/恢复可见归零）
+  const idleStreakRef = useRef(0);
+  // 上一轮已应用快照的字段级比较基准：内容无变化时跳过 setState，避免整树空转重渲染
+  const tasksRef = useRef<TaskSummary[]>([]);
+  const groupsRef = useRef<TaskSessionGroup[]>([]);
+  const currentTaskRef = useRef<TaskRecord | null>(null);
+  // 增量时间线归约状态与已消费事件前缀（前缀引用不匹配时全量重建）；
+  // raw 状态始终以 running=true 追加保留原始流式态，isRunning 仅用于显示投影，
+  // 保证任意 running 翻转后结果与全量 reduceTimelineItems(events, isRunning) 一致
+  const timelineStateRef = useRef<TimelineState>(createTimelineState());
+  const consumedEventsRef = useRef<readonly TimelineEventLike[]>([]);
+  const projectedRef = useRef<{ state: TimelineState; running: boolean; items: TimelineItem[] } | null>(null);
 
   const syncConversationSurface = useCallback(() => {
     const next = isConversationSurface(appRef.current?.getHostCapabilities());
@@ -557,12 +602,25 @@ function MonitorApp() {
 
   schedulePollRef.current = (hasMore: boolean, nextTask: TaskRecord | null, nextTasks: TaskSummary[]) => {
     clearPoll();
+    // 后台标签页：暂停定时调度，恢复可见时由 visibilitychange 立即刷新一次
+    if (typeof document !== "undefined" && document.hidden) return;
+    const sessionLocked = isSessionLocked(initialScopeRef.current);
+    const idleStreak = idleStreakRef.current;
     const delayMs = resolvePollDelayMs({
       hasMore,
       taskStatus: nextTask?.status ?? null,
       tasks: nextTasks,
-      sessionLocked: isSessionLocked(initialScopeRef.current),
+      sessionLocked,
+      idleStreak,
     });
+    // 空闲无变更轮询后递增退避计数（任何变更已在 applyPayload 中归零）
+    if (
+      sessionLocked && !hasMore
+      && nextTask?.status !== "running" && nextTask?.status !== "needs_input"
+      && !nextTasks.some((t) => t.status === "running")
+    ) {
+      idleStreakRef.current = idleStreak + 1;
+    }
     if (delayMs !== null) {
       pollTimerRef.current = window.setTimeout(() => {
         void pollSnapshot(false);
@@ -572,11 +630,13 @@ function MonitorApp() {
 
   applyPayloadRef.current = (payload: MonitorPayload, resetStream: boolean, fromToolResult = false): boolean => {
     setLoadingInitial(false);
+    let changed = false;
     if (fromToolResult) {
       const decision = mergeToolResultScope(initialScopeRef.current, payload.scope, inConversationSurfaceRef.current);
       if (decision.preservePreviousSession) {
         // 宿主重载/重放 {} 返回的无作用域全量 payload：不得覆盖已锁定会话与当前列表，按锁定会话重拉
         initialScopeRef.current = decision.nextScope;
+        idleStreakRef.current = 0;
         void pollSnapshot(false);
         return false;
       }
@@ -588,13 +648,17 @@ function MonitorApp() {
         setScopeMode(scopeModeRef.current);
         setSelectedGroupKey(null);
         currentTaskIdRef.current = null;
+        currentTaskRef.current = null;
         setCurrentTask(null);
         selectedTaskIdRef.current = null;
         setSelectedTaskId(null);
+        tasksRef.current = [];
+        groupsRef.current = [];
         setTasks([]);
         setGroups([]);
         setEvents([]);
         offsetRef.current = 0;
+        idleStreakRef.current = 0;
         setLoadingInitial(false);
         return false;
       }
@@ -606,12 +670,24 @@ function MonitorApp() {
       scopeModeRef.current = nextMode;
       setScopeMode(nextMode);
       setSelectedGroupKey(null);
+      // 工具结果重新锁定作用域：视为一次变更，重置空闲退避
+      changed = true;
     }
 
     const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : null;
     if (nextTasks) {
-      setTasks(nextTasks);
-      setGroups(Array.isArray(payload.groups) ? payload.groups : fallbackGroupTasks(nextTasks));
+      // 字段级相等时跳过 setState，避免每轮轮询塞新引用引发整树重渲染
+      if (!taskSummariesEqual(tasksRef.current, nextTasks)) {
+        tasksRef.current = nextTasks;
+        setTasks(nextTasks);
+        changed = true;
+      }
+      const nextGroups = Array.isArray(payload.groups) ? payload.groups : fallbackGroupTasks(nextTasks);
+      if (!taskGroupsEqual(groupsRef.current, nextGroups)) {
+        groupsRef.current = nextGroups;
+        setGroups(nextGroups);
+        changed = true;
+      }
     }
 
     const incomingTask = payload.task ?? null;
@@ -620,7 +696,11 @@ function MonitorApp() {
     const shouldReset = resetStream || switched || !incomingTask;
 
     currentTaskIdRef.current = incomingTask?.taskId ?? null;
-    setCurrentTask(incomingTask);
+    if (!taskRecordsEqual(currentTaskRef.current, incomingTask)) {
+      currentTaskRef.current = incomingTask;
+      setCurrentTask(incomingTask);
+      changed = true;
+    }
     if (incomingTask) {
       selectedTaskIdRef.current = incomingTask.taskId;
       setSelectedTaskId(incomingTask.taskId);
@@ -640,14 +720,21 @@ function MonitorApp() {
       hasMore = payload.stream.hasMore;
       const incomingEvents = payload.stream.events;
       if (streamReset) {
-        setEvents(sliceUiEventsWindow(incomingEvents));
+        setEvents((prev) => {
+          const next = sliceUiEventsWindow(incomingEvents);
+          return prev.length === 0 && next.length === 0 ? prev : next;
+        });
+        if (incomingEvents.length > 0 || resetStream || switched) changed = true;
       } else if (incomingEvents.length > 0) {
         setEvents((prev) => sliceUiEventsWindow([...prev, ...incomingEvents]));
+        changed = true;
       }
     } else if (shouldReset) {
-      setEvents([]);
+      setEvents((prev) => (prev.length === 0 ? prev : []));
     }
 
+    // 本轮存在实际变更（列表/详情/新事件/切换/重置）：空闲退避计数归零
+    if (changed) idleStreakRef.current = 0;
     return hasMore;
   };
 
@@ -683,6 +770,7 @@ function MonitorApp() {
         }
         requestEpochRef.current += 1;
         offsetRef.current = 0;
+        idleStreakRef.current = 0;
         clearPoll();
         if (shouldPollOnToolInput(parsed, initialScopeRef.current, inConversationSurfaceRef.current)) {
           setLoadingInitial(true);
@@ -734,12 +822,33 @@ function MonitorApp() {
     };
   }, [isConnected, app, pollSnapshot, clearPoll, clearFallback, syncConversationSurface]);
 
+  // 后台暂停 + 恢复立即刷新：document.hidden 时停止轮询；恢复可见时归零退避计数并立即拉一次快照
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearPoll();
+        return;
+      }
+      idleStreakRef.current = 0;
+      if (
+        isConnected
+        && canFetchSnapshot(scopeModeRef.current, initialScopeRef.current, inConversationSurfaceRef.current)
+      ) {
+        void pollSnapshot(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [isConnected, pollSnapshot, clearPoll]);
+
   const switchTask = useCallback((nextId: string | null) => {
     if (nextId === selectedTaskIdRef.current) return;
     selectedTaskIdRef.current = nextId;
     setSelectedTaskId(nextId);
     requestEpochRef.current += 1;
     offsetRef.current = 0;
+    idleStreakRef.current = 0;
     setEvents([]);
     clearPoll();
     void pollSnapshot(true);
@@ -766,6 +875,7 @@ function MonitorApp() {
     setSelectedTaskId(null);
     requestEpochRef.current += 1;
     offsetRef.current = 0;
+    idleStreakRef.current = 0;
     setEvents([]);
     clearPoll();
     void pollSnapshot(true);
@@ -781,6 +891,7 @@ function MonitorApp() {
   }, [groups, switchTask]);
 
   const handleRefresh = useCallback(() => {
+    idleStreakRef.current = 0;
     void pollSnapshot(false);
   }, [pollSnapshot]);
 
@@ -871,6 +982,34 @@ function MonitorApp() {
   const showGroupBar = sessionLocked || hasInitialScope || groups.length > 1;
 
   const isRunning = currentTask?.status === "running";
+
+  // 增量时间线归约（与全量入口同名，保持 useMemo 契约）：事件为纯追加时仅归约新事件，
+  // 未受影响的历史 item 保持原引用；streamReset / 窗口裁剪头部（前缀引用不匹配）时全量重建。
+  const reduceTimelineItems = useCallback((nextEvents: readonly TimelineEventLike[], running: boolean): TimelineItem[] => {
+    const consumed = consumedEventsRef.current;
+    let canAppend = nextEvents.length >= consumed.length;
+    if (canAppend) {
+      for (let i = 0; i < consumed.length; i += 1) {
+        if (nextEvents[i] !== consumed[i]) {
+          canAppend = false;
+          break;
+        }
+      }
+    }
+    let state = canAppend ? timelineStateRef.current : createTimelineState();
+    state = appendTimelineEvents(state, canAppend ? nextEvents.slice(consumed.length) : nextEvents, true);
+    timelineStateRef.current = state;
+    consumedEventsRef.current = nextEvents;
+    // 投影缓存：raw 状态与 running 均未变时复用同一 items 引用，避免空闲轮询重复浅拷贝流式项
+    const projected = projectedRef.current;
+    if (projected && projected.state === state && projected.running === running) {
+      return projected.items;
+    }
+    const items = finalizeTimelineRunningState(state, running).items;
+    projectedRef.current = { state, running, items };
+    return items;
+  }, []);
+
   const timelineItems = useMemo(
     () => reduceTimelineItems(events, isRunning),
     [events, isRunning],
@@ -1141,7 +1280,7 @@ function MonitorApp() {
                   </div>
                 )}
 
-                <TimelineCard
+                <MemoTimelineCard
                   items={timelineItems}
                   expand={expandControl}
                   hasExpanded={hasExpanded}
