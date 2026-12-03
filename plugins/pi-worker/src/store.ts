@@ -36,6 +36,8 @@ export interface TaskRecord {
   parentSessionId?: string;
   /** 任务简短可读标题（未显式传入时由 runner 从 prompt 首行提取） */
   title?: string;
+  /** 启动任务时的初始 prompt（监控面板展示用，已截断保护；历史任务可能无此字段；不进入 TaskSummary） */
+  prompt?: string;
   /** 父会话可读标题（由宿主注入或 ConversationService 补齐） */
   parentSessionTitle?: string;
   sessionDir: string;

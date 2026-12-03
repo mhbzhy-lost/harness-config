@@ -471,6 +471,28 @@ test("test_monitor_html_contains_session_lock_and_title_markers", () => {
   assert.ok(html.includes("未标记会话"), "monitor.html missing unlabeled-session group text");
 });
 
+test("test_monitor_html_contains_prompt_card_and_scroll_top_fab_markers", () => {
+  const html = readFileSync(MONITOR_HTML, "utf8");
+  // 启动 Prompt 卡片：默认折叠 details + Markdown 正文 + 字符数提示
+  for (const marker of ["prompt-card", "prompt-details", "prompt-summary", "prompt-preview", "prompt-body", "启动 Prompt"]) {
+    assert.ok(html.includes(marker), `monitor.html missing prompt marker: ${marker}`);
+  }
+  assert.ok(html.includes(" 字符"), "monitor.html missing prompt char-count hint");
+  // 回到顶部 / 回到底部 共用悬浮容器与胶囊样式
+  for (const marker of ["scroll-fab-group", "scroll-fab-btn", "scroll-top-btn", "scroll-bottom-btn", "↑ 回到顶部", "↓ 回到底部"]) {
+    assert.ok(html.includes(marker), `monitor.html missing scroll fab marker: ${marker}`);
+  }
+  // 回到顶部须先解除自动粘底再平滑滚动到顶部
+  assert.ok(/scrollTo\(\{\s*top:\s*0,\s*behavior:\s*"smooth"\s*\}\)/.test(html), "monitor.html missing scrollToTop logic");
+  // 源码：阈值仅在翻转时 setState，切换任务时同步检查
+  const src = readFileSync(join(UI_SRC, "app.tsx"), "utf8");
+  assert.ok(src.includes("SCROLL_TOP_THRESHOLD = 120"));
+  assert.ok(src.includes("onScroll={handleMainScroll}"));
+  assert.ok(src.includes("mergedScrollRef"));
+  assert.ok(src.includes("stopScroll();"));
+  assert.match(src, /useEffect\(\(\) => \{\s*updateShowScrollTop\(\);\s*\}, \[currentTask\?\.taskId, updateShowScrollTop\]\)/);
+});
+
 test("test_timeline_renders_steer_events_with_compass_icon_and_source", () => {
   assert.equal(iconForEvent({ kind: "steer" }), "🧭");
   const t = "2026-11-25T10:00:00.000Z";

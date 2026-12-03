@@ -331,6 +331,7 @@ test("test_snapshot_equality_skips_unchanged_and_detects_field_changes", () => {
     { gitChanges: ["M src/a.ts", "A src/b.ts"] },
     { executedCommands: [{ round: 1, startSeq: 1, endSeq: 2, command: "echo a", isError: true, durationMs: 10 }] },
     { executedCommands: [] },
+    { prompt: "新的启动 prompt" },
   ]) {
     assert.equal(taskRecordsEqual(makeRecord(), makeRecord(patch)), false, `详情字段 ${Object.keys(patch)[0]} 变化应触发更新`);
   }

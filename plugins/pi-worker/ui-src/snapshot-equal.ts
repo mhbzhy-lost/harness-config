@@ -37,6 +37,7 @@ export interface TaskRecordLike extends TaskSummaryLike {
   provider?: string;
   thinking?: string;
   summary?: string | null;
+  prompt?: string;
   stopReason?: string | null;
   exitCode?: number | null;
   options?: readonly string[];
@@ -159,6 +160,7 @@ export function taskRecordsEqual(
     && sameNullableString(left.provider, right.provider)
     && sameNullableString(left.thinking, right.thinking)
     && sameNullableString(left.summary, right.summary)
+    && sameNullableString(left.prompt, right.prompt)
     && sameNullableString(left.stopReason, right.stopReason)
     && (left.exitCode ?? null) === (right.exitCode ?? null)
     && sameStringArray(left.options, right.options)

@@ -184,6 +184,16 @@ export function sanitizeTaskTitle(value: unknown): string | undefined {
   return cleaned.length > MAX_TITLE_CHARS ? `${cleaned.slice(0, MAX_TITLE_CHARS)}…` : cleaned;
 }
 
+/** 落盘 prompt 长度上限：防止超大启动 prompt 撑爆任务文件与监控轮询负载 */
+const MAX_STORED_PROMPT_CHARS = 20000;
+
+/** 启动 prompt 落盘保护：超长截断并标注原始长度，仅用于监控面板展示 */
+export function sanitizeStoredPrompt(raw: string): string {
+  if (typeof raw !== "string") return "";
+  if (raw.length <= MAX_STORED_PROMPT_CHARS) return raw;
+  return `${raw.slice(0, MAX_STORED_PROMPT_CHARS)}\n…（已截断，共 ${raw.length} 字符）`;
+}
+
 /** 从 prompt 提取首条有意义文本行作为默认标题（去除 Markdown/列表/常见任务前缀后截断） */
 export function extractTitleFromPrompt(prompt: string): string | undefined {
   if (typeof prompt !== "string") return undefined;
@@ -1049,6 +1059,7 @@ export class PiWorkerRunner {
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(title ? { title } : {}),
       ...(parentSessionTitle ? { parentSessionTitle } : {}),
+      prompt: sanitizeStoredPrompt(input.prompt),
       sessionDir: paths.sessionDir,
       logPath: paths.logPath,
       eventsPath: paths.eventsPath,

@@ -50,6 +50,26 @@ function makeRecord(store, overrides = {}) {
   };
 }
 
+test("test_prompt_persisted_on_record_but_excluded_from_summaries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-store-prompt-"));
+  try {
+    const store = new TaskStore(dir, { isPidAlive: () => true });
+    const prompt = "实现功能 A 并补齐单测\n" + "x".repeat(5000);
+    const record = makeRecord(store, { prompt });
+    store.save(record);
+    // 落盘持久化：load 读回完整 prompt
+    assert.equal(store.load(record.taskId)?.prompt, prompt);
+    // 列表摘要保持轻量：list() 结果不包含 prompt
+    const summaries = store.list();
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].taskId, record.taskId);
+    assert.equal("prompt" in summaries[0], false);
+    assert.equal(JSON.stringify(summaries).includes("实现功能 A"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("test_save_and_load_enforces_private_permissions_and_dirs", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-worker-store-"));
   try {
@@ -76,6 +96,7 @@ test("test_save_and_load_enforces_private_permissions_and_dirs", () => {
     writeFileSync(taskFile, JSON.stringify(legacy), { mode: 0o600 });
     assert.deepEqual(store.load(record.taskId)?.executedCommands, []);
     assert.equal(store.load(record.taskId)?.steerPath, join(dir, "steers", `${record.taskId}.jsonl`));
+    assert.equal(store.load(record.taskId)?.prompt, undefined, "历史记录无 prompt 字段时应保持缺失");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

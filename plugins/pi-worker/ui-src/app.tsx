@@ -53,6 +53,9 @@ type ExpandControl = {
   onToggle: (key: string) => (e: React.SyntheticEvent<HTMLDetailsElement>) => void;
 };
 
+/** <main> 滚动超过该像素数时显示“回到顶部”按钮 */
+const SCROLL_TOP_THRESHOLD = 120;
+
 interface TaskSummary extends ScopeTaskLike {}
 
 type TaskSessionGroup = ScopeGroupLike;
@@ -64,6 +67,8 @@ interface TaskRecord extends TaskSummary {
   model?: string;
   provider?: string;
   thinking?: string;
+  /** 启动任务时的初始 prompt（历史任务可能缺失） */
+  prompt?: string;
   summary: string | null;
   question: string | null;
   options: string[];
@@ -499,6 +504,7 @@ function MonitorApp() {
   const [steerError, setSteerError] = useState<string | null>(null);
   // 是否处于对话内侧面板：连接就绪前按 fail-closed 视为 true，禁止无作用域全量快照
   const [inConversationSurface, setInConversationSurface] = useState(true);
+  const [showScrollTop, setShowScrollTop] = useState(false);
 
   const appRef = useRef<McpApp | null>(null);
   const offsetRef = useRef(0);
@@ -531,10 +537,35 @@ function MonitorApp() {
     setInConversationSurface(next);
   }, []);
 
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll } = useStickToBottom({
     resize: "instant",
     initial: "instant",
   });
+  const mainElRef = useRef<HTMLElement | null>(null);
+  // 合并 ref：既保留 useStickToBottom 的 scrollRef，又持有 <main> 元素用于 scrollTop 判断与回到顶部
+  const mergedScrollRef = useCallback((el: HTMLElement | null) => {
+    scrollRef(el);
+    mainElRef.current = el;
+  }, [scrollRef]);
+  const showScrollTopRef = useRef(false);
+  const updateShowScrollTop = useCallback(() => {
+    const next = (mainElRef.current?.scrollTop ?? 0) > SCROLL_TOP_THRESHOLD;
+    if (next !== showScrollTopRef.current) {
+      showScrollTopRef.current = next;
+      setShowScrollTop(next);
+    }
+  }, []);
+  const handleMainScroll = useCallback(() => {
+    updateShowScrollTop();
+  }, [updateShowScrollTop]);
+  const scrollToTop = useCallback(() => {
+    stopScroll();
+    mainElRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [stopScroll]);
+  // 切换任务后布局高度变化，同步校正“回到顶部”可见性
+  useEffect(() => {
+    updateShowScrollTop();
+  }, [currentTask?.taskId, updateShowScrollTop]);
 
   const clearPoll = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -1166,7 +1197,7 @@ function MonitorApp() {
       )}
 
       <div className="main-wrap">
-        <main id="main" className="main" ref={scrollRef}>
+        <main id="main" className="main" ref={mergedScrollRef} onScroll={handleMainScroll}>
           <div className="main-content" ref={contentRef}>
             {error && (
               <div className="card callout-error">
@@ -1217,6 +1248,22 @@ function MonitorApp() {
                     最近工具：<code>{currentTask.lastTool ?? "-"}</code> · 活跃：{fmtTime(currentTask.lastActivityAt)}
                   </div>
                 </div>
+
+                {currentTask.prompt && (
+                  <div className="card prompt-card">
+                    <details key={currentTask.taskId} className="prompt-details">
+                      <summary className="prompt-summary">
+                        <span className="ev-caret" aria-hidden="true" />
+                        <span className="prompt-title">启动 Prompt</span>
+                        <span className="prompt-count">{currentTask.prompt.length} 字符</span>
+                        <span className="prompt-preview">{summarizeDetailPreview(currentTask.prompt, 100)}</span>
+                      </summary>
+                      <div className="prompt-body">
+                        <MarkdownView content={currentTask.prompt} onOpenLink={handleOpenLink} />
+                      </div>
+                    </details>
+                  </div>
+                )}
 
                 {currentTask.status === "needs_input" && currentTask.question && (
                   <div className="card callout-question">
@@ -1293,15 +1340,27 @@ function MonitorApp() {
           </div>
         </main>
 
-        {!isAtBottom && currentTask && (
-          <button
-            type="button"
-            className="scroll-bottom-btn"
-            style={isRunning ? { bottom: 88 } : undefined}
-            onClick={() => void scrollToBottom()}
-          >
-            ↓ 回到底部
-          </button>
+        {currentTask && (showScrollTop || !isAtBottom) && (
+          <div className="scroll-fab-group" style={isRunning ? { bottom: 88 } : undefined}>
+            {showScrollTop && (
+              <button
+                type="button"
+                className="scroll-fab-btn scroll-top-btn"
+                onClick={scrollToTop}
+              >
+                ↑ 回到顶部
+              </button>
+            )}
+            {!isAtBottom && (
+              <button
+                type="button"
+                className="scroll-fab-btn scroll-bottom-btn"
+                onClick={() => void scrollToBottom()}
+              >
+                ↓ 回到底部
+              </button>
+            )}
+          </div>
         )}
 
         {isRunning && currentTask && (

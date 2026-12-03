@@ -176,6 +176,9 @@ test("test_mcp_full_lifecycle_validation_and_graceful_shutdown", async () => {
     assert.equal(startRes.result.content.length, 2);
     assert.equal(JSON.parse(startRes.result.content[0].text).taskId, task1.taskId);
     assert.match(startRes.result.content[1].text, /磁盘证据核验提醒/);
+    // 启动 prompt 由主 Agent 自己传入：返回主 Agent 的 start 结果（content 与 structuredContent）均不回显 prompt
+    assert.equal("prompt" in task1, false);
+    assert.equal("prompt" in JSON.parse(startRes.result.content[0].text), false);
     assert.ok(startRes.result.content[1].text.includes(task1.eventsPath));
 
     // 2. reply -> done
@@ -543,6 +546,8 @@ test("test_mcp_progress_notifications_and_agy_app_endpoints", async () => {
     });
     const tid = started.result.structuredContent.taskId;
     assert.equal(started.result.structuredContent.parentSessionId, "conv-harness");
+    // start 结果不向 LLM 回显 prompt；monitor / app_snapshot 面向监控面板，须透出 prompt
+    assert.equal("prompt" in started.result.structuredContent, false);
 
     const monRes = await agyClient.request("tools/call", {
       name: "pi_worker_monitor",
@@ -555,6 +560,7 @@ test("test_mcp_progress_notifications_and_agy_app_endpoints", async () => {
     assert.equal(monRes.result.structuredContent.groups[0].parentSessionId, "conv-harness");
     assert.ok(monRes.result.structuredContent.stream.events.length >= 1);
     assert.equal(monRes.result.content[0].text.includes('"events"'), false);
+    assert.equal(monRes.result.structuredContent.task.prompt, "agy app task");
 
     // 另一父会话作用域内不应串出 conv-harness 的任务
     const otherSessionMon = await agyClient.request("tools/call", {
@@ -574,6 +580,7 @@ test("test_mcp_progress_notifications_and_agy_app_endpoints", async () => {
     assert.equal(snap.result.isError, undefined);
     assert.ok(snap.result.structuredContent.stream.events.length >= 1);
     assert.equal(snap.result.structuredContent.groups.length, 1);
+    assert.equal(snap.result.structuredContent.task.prompt, "agy app task");
     await agyClient.close();
     agyClient = undefined;
 

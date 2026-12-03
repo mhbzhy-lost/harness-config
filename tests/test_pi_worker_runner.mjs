@@ -18,6 +18,7 @@ import {
   extractTitleFromPrompt,
   resolvePiBinary,
   resolveWorkerExtensionArgs,
+  sanitizeStoredPrompt,
   sanitizeTaskTitle,
 } from "../plugins/pi-worker/src/runner.ts";
 import { TaskStore } from "../plugins/pi-worker/src/store.ts";
@@ -315,6 +316,48 @@ test("test_start_needs_input_then_reply_resumes_same_session_via_stdin", async (
       r1.argv[r1.argv.lastIndexOf("--append-system-prompt") + 1],
       r2.argv[r2.argv.lastIndexOf("--append-system-prompt") + 1],
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("test_sanitize_stored_prompt_truncates_over_20000_chars", () => {
+  assert.equal(sanitizeStoredPrompt(""), "");
+  const short = "短 prompt";
+  assert.equal(sanitizeStoredPrompt(short), short);
+  const exact = "a".repeat(20000);
+  assert.equal(sanitizeStoredPrompt(exact), exact);
+  const over = "b".repeat(20001);
+  const truncated = sanitizeStoredPrompt(over);
+  assert.ok(truncated.startsWith("b".repeat(20000)));
+  assert.ok(truncated.endsWith("\n…（已截断，共 20001 字符）"));
+  assert.ok(truncated.length < 20000 + 40);
+});
+
+test("test_start_persists_prompt_on_task_record", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-prompt-"));
+  try {
+    const workDir = join(dir, "repo");
+    mkdirSync(workDir, { recursive: true });
+    const fakePi = createFakePi(dir, join(dir, "invocations.jsonl"));
+    const store = new TaskStore(join(dir, "state"));
+    const runner = new PiWorkerRunner({
+      store,
+      piBinary: fakePi,
+      env: cleanEnv({ FAKE_PI_SCENARIO: "error-exit-zero" }),
+    });
+
+    const prompt = `在 ${workDir} 中修复 lint\n` + "y".repeat(20050);
+    const rec = await runner.start({ cwd: workDir, prompt, waitSeconds: 5 });
+    assert.ok(rec.prompt, "start 返回的记录应包含 prompt");
+    assert.ok(rec.prompt.startsWith("在 " + workDir + " 中修复 lint\n"));
+    assert.ok(rec.prompt.endsWith("…（已截断，共 " + prompt.length + " 字符）"));
+    // 磁盘记录同样持久化截断后的 prompt；列表摘要不含 prompt
+    assert.equal(store.load(rec.taskId)?.prompt, rec.prompt);
+    assert.equal("prompt" in store.list()[0], false);
+    // 子进程仍收到完整原始 prompt（截断仅影响落盘展示）
+    const invocation = JSON.parse(readFileSync(join(dir, "invocations.jsonl"), "utf8").trim().split("\n")[0]);
+    assert.ok(invocation.stdin.includes("y".repeat(20050)));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -347,7 +347,9 @@ function buildEvidenceNotice(record: TaskRecord): string | null {
 
 function taskResult(record: TaskRecord) {
   const notice = buildEvidenceNotice(record);
-  return textResult(record, false, undefined, notice ? [notice] : undefined);
+  // prompt 由主 Agent 自己传入，回显只会重复占用上下文 token；监控面板走 buildMonitorPayload 仍可拿到。
+  const { prompt: _prompt, ...rest } = record;
+  return textResult(rest, false, undefined, notice ? [notice] : undefined);
 }
 
 function optionalString(value: unknown, field: string): string | undefined {
