@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { PROTOCOL_APPEND_PROMPT, appendSteerEntry, readSteerEntries } from "../plugins/pi-worker/src/protocol.ts";
+import {
+  PROTOCOL_APPEND_PROMPT,
+  appendSteerEntry,
+  getSteerCursorPath,
+  readSteerCursor,
+  readSteerEntries,
+  readSteerEntriesFromOffset,
+  writeSteerCursor,
+} from "../plugins/pi-worker/src/protocol.ts";
 import { readFormattedEventsDelta } from "../plugins/pi-worker/src/stream.ts";
 import {
   DEFAULT_EXCLUDE_TOOLS,
@@ -1559,6 +1567,758 @@ test("resolveWorkerExtensionArgs 与 PiWorkerRunner 透传本机 config.json 的
     assert.ok(injectedExts.includes(existingExt));
     assert.ok(!injectedExts.includes(missingExt));
     assert.ok(injectedExts.includes(WORKER_EXTENSION_PATH));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function extractArgValue(argv, flag) {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+}
+
+function createFallbackFakePi(dir, recordFile, planFile) {
+  const scriptPath = join(dir, "fake-pi-fallback.mjs");
+  const script = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  getSteerCursorPath,
+  readSteerCursor,
+  readSteerEntriesFromOffset,
+  writeSteerCursor,
+} from ${JSON.stringify(resolve("plugins/pi-worker/src/protocol.ts"))};
+
+const argv = process.argv.slice(2);
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const stdinText = Buffer.concat(chunks).toString("utf8");
+
+function argVal(flag) {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null;
+}
+
+const sessionDir = argVal("--session-dir");
+const sessionId = argVal("--session-id");
+const provider = argVal("--provider");
+const model = argVal("--model");
+const thinking = argVal("--thinking");
+const steerFile = process.env.PI_WORKER_STEER_FILE;
+const outcomeFile = process.env.PI_WORKER_OUTCOME_FILE;
+
+const priorCount = existsSync(${JSON.stringify(recordFile)})
+  ? readFileSync(${JSON.stringify(recordFile)}, "utf8").trim().split("\\n").filter(Boolean).length
+  : 0;
+const plan = JSON.parse(readFileSync(${JSON.stringify(planFile)}, "utf8"));
+const step = plan[priorCount] ?? { action: "done", summary: "fallback default done" };
+
+const matchingSessionsBefore = sessionDir && sessionId && existsSync(sessionDir)
+  ? readdirSync(sessionDir).filter((n) => n === sessionId + ".jsonl" || n.endsWith("_" + sessionId + ".jsonl"))
+  : [];
+
+if (step.preDelayMs) {
+  await new Promise((r) => setTimeout(r, step.preDelayMs));
+}
+
+let consumedSteers = [];
+if (step.consumeSteer && steerFile) {
+  const cursorPath = getSteerCursorPath(steerFile);
+  const cursor = readSteerCursor(cursorPath);
+  const seen = new Set(cursor.consumedIds);
+  const { entries, nextOffset } = readSteerEntriesFromOffset(steerFile, cursor.offset);
+  for (const e of entries) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    consumedSteers.push(e);
+  }
+  writeSteerCursor(cursorPath, { offset: nextOffset, consumedIds: [...seen] });
+}
+
+appendFileSync(
+  ${JSON.stringify(recordFile)},
+  JSON.stringify({
+    callIndex: priorCount,
+    provider,
+    model,
+    thinking,
+    argv,
+    stdin: stdinText,
+    matchingSessionsBefore,
+    consumedSteers,
+  }) + "\\n",
+  "utf8",
+);
+
+if (step.writeSessionFile && sessionDir && sessionId) {
+  const ts = step.sessionTimestamp ?? "2026-12-04T15-00-00-000Z";
+  writeFileSync(join(sessionDir, ts + "_" + sessionId + ".jsonl"), step.writeSessionFile, "utf8");
+}
+
+if (step.emitToolProgress) {
+  process.stdout.write(JSON.stringify({
+    type: "tool_execution_start",
+    toolCallId: "tc-" + priorCount,
+    toolName: "bash",
+    args: { command: "echo progress" },
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "tool_execution_end",
+    toolCallId: "tc-" + priorCount,
+    toolName: "bash",
+    isError: false,
+    result: { content: [{ type: "text", text: "progress" }] },
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "turn_end" }) + "\\n");
+}
+
+if (step.appendSteerAfterConsume && steerFile) {
+  appendFileSync(steerFile, JSON.stringify(step.appendSteerAfterConsume) + "\\n", "utf8");
+}
+
+if (step.delayMs) {
+  await new Promise((r) => setTimeout(r, step.delayMs));
+}
+
+if (step.action === "error") {
+  if (step.stderr) process.stderr.write(step.stderr + "\\n");
+  if (step.errorMessage) {
+    process.stdout.write(JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: step.errorMessage, content: [] },
+    }) + "\\n");
+  }
+  if (step.writeFailedOutcome && outcomeFile) {
+    writeFileSync(outcomeFile, JSON.stringify({
+      status: "failed",
+      summary: "",
+      question: null,
+      options: [],
+      verifiedCommands: [],
+      stopReason: "error",
+      error: step.errorMessage ?? step.stderr ?? "failed",
+    }), { mode: 0o600 });
+  }
+  process.exit(step.exitCode ?? 1);
+}
+
+if (step.action === "needs_input") {
+  writeFileSync(outcomeFile, JSON.stringify({
+    status: "needs_input",
+    summary: step.summary ?? "需要确认",
+    question: step.question ?? "选哪一项？",
+    options: ["A", "B"],
+    verifiedCommands: [],
+    stopReason: null,
+    error: null,
+  }), { mode: 0o600 });
+  process.exit(0);
+}
+
+if (step.action === "blocked") {
+  writeFileSync(outcomeFile, JSON.stringify({
+    status: "blocked",
+    summary: "缺少外部凭据",
+    question: null,
+    options: [],
+    verifiedCommands: [],
+    stopReason: null,
+    error: "HTTP 401 external service blocked",
+  }), { mode: 0o600 });
+  process.exit(0);
+}
+
+writeFileSync(outcomeFile, JSON.stringify({
+  status: "done",
+  summary: step.summary ?? "完成",
+  question: null,
+  options: [],
+  verifiedCommands: [],
+  stopReason: null,
+  error: null,
+}), { mode: 0o600 });
+process.exit(0);
+`;
+  writeFileSync(scriptPath, script, { mode: 0o755 });
+  chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+test("fallback: 首模型 429 零有效进展自动顺延，清理本任务时间戳 session 并重发原 prompt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-zero-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "m1", thinking: "low" },
+            { provider: "p2", model: "m2", thinking: "medium" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const recordFile = join(dir, "calls.jsonl");
+    const planFile = join(dir, "plan.json");
+    writeFileSync(
+      planFile,
+      JSON.stringify([
+        {
+          action: "error",
+          errorMessage: "HTTP 429 Too Many Requests",
+          writeSessionFile: "{\"type\":\"session\"}\n",
+          writeFailedOutcome: true,
+          exitCode: 1,
+        },
+        { action: "done", summary: "备用模型完成" },
+      ]),
+      "utf8",
+    );
+
+    const store = new TaskStore(stateDir);
+    store.ensureDirs();
+    const otherSessionPath = join(stateDir, "sessions", "2026-12-04T15-00-00-000Z_other-task-id.jsonl");
+    writeFileSync(otherSessionPath, "{\"other\":true}\n", "utf8");
+
+    const fakePi = createFallbackFakePi(dir, recordFile, planFile);
+    const runner = new PiWorkerRunner({ store, piBinary: fakePi, env: cleanEnv() });
+
+    const originalPrompt = "请完整分析仓库架构并汇总";
+    const result = await runner.start({
+      cwd: workDir,
+      tier: "fast",
+      prompt: originalPrompt,
+      waitUntilSettled: true,
+    });
+
+    assert.equal(result.status, "done");
+    assert.equal(result.summary, "备用模型完成");
+    assert.equal(result.provider, "p2");
+    assert.equal(result.model, "m2");
+    assert.equal(result.thinking, "medium");
+    assert.equal(result.modelSelectionSource, "tier");
+    assert.equal(result.modelCandidateIndex, 1);
+    assert.equal(result.fallbackAttempts?.length, 1);
+    assert.equal(result.fallbackAttempts?.[0].category, "quota_or_rate_limit");
+    assert.equal(result.fallbackAttempts?.[0].model, "m1");
+
+    const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(calls.length, 2);
+    assert.deepEqual(
+      { p: calls[0].provider, m: calls[0].model, t: calls[0].thinking },
+      { p: "p1", m: "m1", t: "low" },
+    );
+    assert.deepEqual(
+      { p: calls[1].provider, m: calls[1].model, t: calls[1].thinking },
+      { p: "p2", m: "m2", t: "medium" },
+    );
+    assert.deepEqual(calls[1].matchingSessionsBefore, [], "零进展失败后本任务时间戳 session 须已清理");
+    assert.equal(calls[1].stdin, originalPrompt, "零进展顺延须重发原始 prompt");
+    assert.equal(readFileSync(otherSessionPath, "utf8"), "{\"other\":true}\n", "不得误删其他任务 session");
+
+    const delta = readFormattedEventsDelta(result.eventsPath, 0);
+    const fbEvents = delta.events.filter((e) => e.kind === "fallback");
+    assert.equal(fbEvents.length, 1);
+    assert.match(fbEvents[0].title, /p1\/m1.*→.*p2\/m2/);
+    for (let i = 1; i < delta.events.length; i += 1) {
+      assert.ok(delta.events[i].seq > delta.events[i - 1].seq, "events seq 须严格递增");
+    }
+
+    // 写锁须已释放
+    const lockFiles = readdirSync(join(stateDir, "locks")).filter((n) => n.endsWith(".lock"));
+    assert.deepEqual(lockFiles, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback: 三模型连续顺延（链路错误 -> 鉴权错误 -> 第 3 模型成功）与真实 argv", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-three-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          default: [
+            { provider: "p1", model: "m1", thinking: "low" },
+            { provider: "p2", model: "m2", thinking: "medium" },
+            { provider: "p3", model: "m3", thinking: "high" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const recordFile = join(dir, "calls.jsonl");
+    const planFile = join(dir, "plan.json");
+    writeFileSync(
+      planFile,
+      JSON.stringify([
+        { action: "error", errorMessage: "TypeError: fetch failed (ECONNRESET)", exitCode: 1 },
+        { action: "error", stderr: "HTTP 401 Unauthorized: invalid_api_key", exitCode: 1 },
+        { action: "done", summary: "第三个模型成功" },
+      ]),
+      "utf8",
+    );
+
+    const runner = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dir, recordFile, planFile),
+      env: cleanEnv(),
+    });
+    const res = await runner.start({ cwd: workDir, prompt: "执行任务", waitUntilSettled: true });
+    assert.equal(res.status, "done");
+    assert.equal(res.provider, "p3");
+    assert.equal(res.model, "m3");
+    assert.equal(res.thinking, "high");
+    assert.equal(res.fallbackAttempts?.length, 2);
+    assert.equal(res.fallbackAttempts?.[0].category, "network_or_upstream");
+    assert.equal(res.fallbackAttempts?.[1].category, "auth_or_unavailable");
+
+    const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(calls.map((c) => `${c.provider}/${c.model}/${c.thinking}`), [
+      "p1/m1/low",
+      "p2/m2/medium",
+      "p3/m3/high",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback: 中途已有工具进展保留 session 发续跑 prompt，并保留未消费 steer 且不重放已消费 steer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-progress-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          default: [
+            { provider: "p1", model: "m1", thinking: "medium" },
+            { provider: "p2", model: "m2", thinking: "medium" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const recordFile = join(dir, "calls.jsonl");
+    const planFile = join(dir, "plan.json");
+    writeFileSync(
+      planFile,
+      JSON.stringify([
+        {
+          action: "error",
+          emitToolProgress: true,
+          writeSessionFile: "{\"type\":\"session\",\"progress\":true}\n",
+          consumeSteer: true,
+          appendSteerAfterConsume: { id: "s2", message: "未消费的纠偏指令", createdAt: "t2", source: "agent" },
+          errorMessage: "HTTP 503 Service Unavailable",
+          exitCode: 1,
+        },
+        {
+          action: "done",
+          consumeSteer: true,
+          summary: "接力完成",
+        },
+      ]),
+      "utf8",
+    );
+
+    const store = new TaskStore(stateDir);
+    const runner = new PiWorkerRunner({
+      store,
+      piBinary: createFallbackFakePi(dir, recordFile, planFile),
+      env: cleanEnv(),
+    });
+
+    // 通过 preDelayMs 留出 onTaskCreated 写入 s1 的窗口，避免测试时序抖动
+    writeFileSync(
+      planFile,
+      JSON.stringify([
+        {
+          action: "error",
+          preDelayMs: 120,
+          emitToolProgress: true,
+          writeSessionFile: "{\"type\":\"session\",\"progress\":true}\n",
+          consumeSteer: true,
+          appendSteerAfterConsume: { id: "s2", message: "未消费的纠偏指令", createdAt: "t2", source: "agent" },
+          errorMessage: "HTTP 503 Service Unavailable",
+          exitCode: 1,
+        },
+        {
+          action: "done",
+          consumeSteer: true,
+          summary: "接力完成",
+        },
+      ]),
+      "utf8",
+    );
+
+    const res = await runner.start({
+      cwd: workDir,
+      prompt: "原始长任务说明",
+      waitUntilSettled: true,
+      onTaskCreated: (taskId) => {
+        const paths = store.allocateTaskPaths(taskId);
+        appendSteerEntry(paths.steerPath, { id: "s1", message: "已消费插话", createdAt: "t1", source: "agent" });
+      },
+    });
+
+    assert.equal(res.status, "done");
+    const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].matchingSessionsBefore.length, 1, "有工具进展时必须保留 session 文件");
+    assert.notEqual(calls[1].stdin, "原始长任务说明");
+    assert.match(calls[1].stdin, /继续/);
+    assert.deepEqual(calls[0].consumedSteers.map((s) => s.id), ["s1"]);
+    assert.deepEqual(calls[1].consumedSteers.map((s) => s.id), ["s2"], "m2 仅消费未读的 s2，绝不重放 s1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback: 上下文超限、blocked、needs_input 与显式单 model 绝不顺延", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-no-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "m1", thinking: "low" },
+            { provider: "p2", model: "m2", thinking: "low" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const cases = [
+      {
+        name: "context-overflow",
+        startInput: { tier: "fast", prompt: "ctx overflow" },
+        plan: [{ action: "error", errorMessage: "maximum context length exceeded", exitCode: 1 }],
+        expectStatus: "failed",
+      },
+      {
+        name: "blocked",
+        startInput: { tier: "fast", prompt: "blocked" },
+        plan: [{ action: "blocked" }],
+        expectStatus: "blocked",
+      },
+      {
+        name: "needs-input",
+        startInput: { tier: "fast", prompt: "needs input" },
+        plan: [{ action: "needs_input" }],
+        expectStatus: "needs_input",
+      },
+      {
+        name: "explicit-model",
+        startInput: { tier: "fast", model: "explicit-m", prompt: "explicit 429" },
+        plan: [{ action: "error", errorMessage: "HTTP 429 Too Many Requests", exitCode: 1 }],
+        expectStatus: "failed",
+      },
+    ];
+
+    for (const c of cases) {
+      const caseDir = join(dir, c.name);
+      mkdirSync(caseDir, { recursive: true });
+      const recordFile = join(caseDir, "calls.jsonl");
+      const planFile = join(caseDir, "plan.json");
+      writeFileSync(planFile, JSON.stringify(c.plan), "utf8");
+
+      const runner = new PiWorkerRunner({
+        store: new TaskStore(stateDir),
+        piBinary: createFallbackFakePi(caseDir, recordFile, planFile),
+        env: cleanEnv(),
+      });
+      const res = await runner.start({ cwd: workDir, readOnly: true, waitUntilSettled: true, ...c.startInput });
+      assert.equal(res.status, c.expectStatus, `${c.name} 状态不符`);
+      assert.equal(res.fallbackAttempts?.length ?? 0, 0, `${c.name} 不应发生顺延`);
+      const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(calls.length, 1, `${c.name} 仅应调用 1 次子进程`);
+      if (c.name === "explicit-model") {
+        assert.equal(res.modelSelectionSource, "explicit");
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback: 全部候选耗尽汇总本轮错误；cancel 竞态绝不 spawn 下一候选并释放写锁", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-exhaust-cancel-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          default: [
+            { provider: "p1", model: "m1" },
+            { provider: "p2", model: "m2" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. 全部候选耗尽
+    const r1File = join(dir, "c1.jsonl");
+    const p1File = join(dir, "p1.json");
+    writeFileSync(
+      p1File,
+      JSON.stringify([
+        { action: "error", errorMessage: "HTTP 429 Too Many Requests", exitCode: 1 },
+        { action: "error", errorMessage: "read ECONNRESET", exitCode: 1 },
+      ]),
+      "utf8",
+    );
+    const runner1 = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dir, r1File, p1File),
+      env: cleanEnv(),
+    });
+    const failed = await runner1.start({ cwd: workDir, prompt: "exhaust", waitUntilSettled: true });
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.fallbackAttempts?.length, 2);
+    assert.match(failed.error ?? "", /已顺延尝试 2 个模型均失败/);
+    assert.match(failed.error ?? "", /read ECONNRESET/);
+
+    // 2. cancel 竞态：m1 收到 SIGTERM 后仍输出 429 并退出，验证绝不 spawn m2 且释放锁
+    const cDir = join(dir, "cancel-case");
+    mkdirSync(cDir, { recursive: true });
+    const r2File = join(cDir, "c2.jsonl");
+    const p2File = join(cDir, "p2.json");
+    writeFileSync(
+      p2File,
+      JSON.stringify([
+        { action: "error", delayMs: 2000, errorMessage: "HTTP 429 Too Many Requests", exitCode: 1 },
+        { action: "done", summary: "should never run" },
+      ]),
+      "utf8",
+    );
+    const runner2 = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(cDir, r2File, p2File),
+      env: cleanEnv(),
+    });
+    const started = await runner2.start({ cwd: workDir, prompt: "cancel me", waitSeconds: 0 });
+    const waitStart = Date.now();
+    while (!existsSync(r2File) && Date.now() - waitStart < 3000) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(existsSync(r2File), "m1 须先进入运行态");
+    const cancelled = await runner2.cancel({ taskId: started.taskId });
+    assert.equal(cancelled.task.status, "cancelled");
+    const calls2 = readFileSync(r2File, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(calls2.length, 1, "取消后绝不可 spawn 候选 2");
+    const lockFiles = readdirSync(join(stateDir, "locks")).filter((n) => n.endsWith(".lock"));
+    assert.deepEqual(lockFiles, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback: reply 续跑（沿用已跑通索引 / 全耗尽重启且本轮独立计数 / 单候选重读 vs 显式锁 / provider-only / 换 tier）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-fb-reply-"));
+  try {
+    const stateDir = join(dir, "state");
+    const workDir = join(dir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const configPath = join(stateDir, "config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "m1", thinking: "low" },
+            { provider: "p2", model: "m2", thinking: "low" },
+            { provider: "p3", model: "m3", thinking: "low" },
+          ],
+          heavy: [
+            { provider: "ph1", model: "hm1", thinking: "high" },
+            { provider: "ph2", model: "hm2", thinking: "high" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    // 场景 A：第 1 轮 m1 429 -> m2 needs_input；第 2 轮 reply 直接从 m2 起跑，429 后顺延到 m3
+    const dirA = join(dir, "a");
+    mkdirSync(dirA, { recursive: true });
+    const recA = join(dirA, "calls.jsonl");
+    const planA = join(dirA, "plan.json");
+    writeFileSync(
+      planA,
+      JSON.stringify([
+        { action: "error", errorMessage: "HTTP 429 Too Many Requests", exitCode: 1 },
+        { action: "needs_input", question: "继续？" },
+        { action: "error", errorMessage: "HTTP 429 Too Many Requests", exitCode: 1 },
+        { action: "done", summary: "第 2 轮顺延 m3 成功" },
+      ]),
+      "utf8",
+    );
+    const runnerA = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dirA, recA, planA),
+      env: cleanEnv(),
+    });
+    const rA1 = await runnerA.start({ cwd: workDir, tier: "fast", readOnly: true, prompt: "go A", waitUntilSettled: true });
+    assert.equal(rA1.status, "needs_input");
+    assert.equal(rA1.model, "m2");
+    const rA2 = await runnerA.reply({ taskId: rA1.taskId, reply: "继续", waitUntilSettled: true });
+    assert.equal(rA2.status, "done");
+    assert.equal(rA2.model, "m3");
+    assert.equal(rA2.fallbackAttempts?.length, 2, "跨轮保留 fallbackAttempts");
+    const callsA = readFileSync(recA, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(callsA.map((c) => c.model), ["m1", "m2", "m2", "m3"]);
+
+    // 场景 B：2 候选两轮全部耗尽，第 2 轮从 m1 重启，总历史 4 条但本轮 error 仅统计本轮 2 个模型
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "m1" },
+            { provider: "p2", model: "m2" },
+          ],
+          heavy: [
+            { provider: "ph1", model: "hm1", thinking: "high" },
+            { provider: "ph2", model: "hm2", thinking: "high" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const dirB = join(dir, "b");
+    mkdirSync(dirB, { recursive: true });
+    const recB = join(dirB, "calls.jsonl");
+    const planB = join(dirB, "plan.json");
+    writeFileSync(
+      planB,
+      JSON.stringify([
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "error", errorMessage: "HTTP 503", exitCode: 1 },
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "error", errorMessage: "read ECONNRESET", exitCode: 1 },
+      ]),
+      "utf8",
+    );
+    const runnerB = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dirB, recB, planB),
+      env: cleanEnv(),
+    });
+    const rB1 = await runnerB.start({ cwd: workDir, tier: "fast", readOnly: true, prompt: "go B", waitUntilSettled: true });
+    assert.equal(rB1.status, "failed");
+    const rB2 = await runnerB.reply({ taskId: rB1.taskId, reply: "重试", waitUntilSettled: true });
+    assert.equal(rB2.status, "failed");
+    assert.equal(rB2.fallbackAttempts?.length, 4);
+    assert.match(rB2.error ?? "", /已顺延尝试 2 个模型均失败/, "第 2 轮耗尽汇总必须仅统计本轮尝试数");
+    const callsB = readFileSync(recB, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(callsB.map((c) => c.model), ["m1", "m2", "m1", "m2"]);
+
+    // 场景 C：配置单候选失败后改 config.json 再 reply 生效 vs 显式单模型失败后 reply 仍锁定
+    writeFileSync(configPath, JSON.stringify({ tiers: { fast: [{ provider: "p1", model: "m-old" }] } }), "utf8");
+    const dirC = join(dir, "c");
+    mkdirSync(dirC, { recursive: true });
+    const recC = join(dirC, "calls.jsonl");
+    const planC = join(dirC, "plan.json");
+    writeFileSync(
+      planC,
+      JSON.stringify([
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "done", summary: "新配置成功" },
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "done", summary: "显式锁保持" },
+      ]),
+      "utf8",
+    );
+    const runnerC = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dirC, recC, planC),
+      env: cleanEnv(),
+    });
+    const rC1 = await runnerC.start({ cwd: workDir, tier: "fast", readOnly: true, prompt: "single tier", waitUntilSettled: true });
+    assert.equal(rC1.status, "failed");
+    writeFileSync(configPath, JSON.stringify({ tiers: { fast: [{ provider: "p2", model: "m-new" }] } }), "utf8");
+    const rC2 = await runnerC.reply({ taskId: rC1.taskId, reply: "再用新配置", waitUntilSettled: true });
+    assert.equal(rC2.status, "done");
+    assert.equal(rC2.model, "m-new");
+
+    const rExp1 = await runnerC.start({ cwd: workDir, tier: "fast", model: "explicit-locked", readOnly: true, prompt: "exp", waitUntilSettled: true });
+    assert.equal(rExp1.status, "failed");
+    const rExp2 = await runnerC.reply({ taskId: rExp1.taskId, reply: "继续显式", waitUntilSettled: true });
+    assert.equal(rExp2.status, "done");
+    assert.equal(rExp2.model, "explicit-locked", "显式单模型失败后 reply 不得跳回档位配置");
+
+    // 场景 D（provider-only 兼容）与 场景 E（显式换 tier）
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        tiers: {
+          fast: [{ provider: "p1", model: "m1" }, { provider: "p2", model: "m2" }],
+          heavy: [{ provider: "ph1", model: "hm1", thinking: "high" }, { provider: "ph2", model: "hm2", thinking: "high" }],
+        },
+      }),
+      "utf8",
+    );
+    const dirDE = join(dir, "de");
+    mkdirSync(dirDE, { recursive: true });
+    const recDE = join(dirDE, "calls.jsonl");
+    const planDE = join(dirDE, "plan.json");
+    writeFileSync(
+      planDE,
+      JSON.stringify([
+        { action: "needs_input" },
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "error", errorMessage: "HTTP 429", exitCode: 1 },
+        { action: "done", summary: "heavy backup ok" },
+      ]),
+      "utf8",
+    );
+    const runnerDE = new PiWorkerRunner({
+      store: new TaskStore(stateDir),
+      piBinary: createFallbackFakePi(dirDE, recDE, planDE),
+      env: cleanEnv(),
+    });
+    const rDE1 = await runnerDE.start({ cwd: workDir, tier: "fast", readOnly: true, prompt: "go DE", waitUntilSettled: true });
+    const rDE2 = await runnerDE.reply({ taskId: rDE1.taskId, provider: "p-override", reply: "只换 provider", waitUntilSettled: true });
+    assert.equal(rDE2.status, "failed", "provider-only 锁定单模型，不自动顺延");
+    assert.equal(rDE2.provider, "p-override");
+    assert.equal(rDE2.modelSelectionSource, "explicit");
+    const rDE3 = await runnerDE.reply({ taskId: rDE1.taskId, tier: "heavy", reply: "切 heavy 档位", waitUntilSettled: true });
+    assert.equal(rDE3.status, "done");
+    assert.equal(rDE3.model, "hm2");
+    const callsDE = readFileSync(recDE, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(extractArgValue(callsDE[1].argv, "--provider"), "p-override");
+    assert.equal(extractArgValue(callsDE[1].argv, "--model"), "m1");
+    assert.deepEqual(callsDE.slice(2).map((c) => c.model), ["hm1", "hm2"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

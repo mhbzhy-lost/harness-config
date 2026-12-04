@@ -22,13 +22,23 @@ import {
   appendSteerEntry,
   createLineSplitter,
   extractAssistantMessage,
+  getSteerCursorPath,
   parsePiJsonLine,
   readOutcomeFile,
   truncateTail,
 } from "./protocol.ts";
+import {
+  buildFallbackResumePrompt,
+  classifyFallbackError,
+  dedupeModelProfiles,
+  formatExhaustedFallbackError,
+  formatModelLabel,
+} from "./fallback.ts";
+import type { FallbackAttemptRecord, WorkerModelProfile } from "./fallback.ts";
 import { TaskStore, defaultIsPidAlive, groupTasksByParentSession, validateWorkerTier } from "./store.ts";
 import type {
   ExecutedCommandEvidence,
+  ModelSelectionSource,
   TaskRecord,
   TaskSessionGroup,
   TaskStatus,
@@ -433,6 +443,45 @@ function collectGitChanges(cwd: string): Promise<string[]> {
   });
 }
 
+function isTaskSessionFile(fileName: string, taskId: string): boolean {
+  return fileName === `${taskId}.jsonl` || fileName.endsWith(`_${taskId}.jsonl`);
+}
+
+function cleanupTaskSessionFiles(sessionDir: string, taskId: string): void {
+  try {
+    for (const name of readdirSync(sessionDir)) {
+      if (isTaskSessionFile(name, taskId)) {
+        try { unlinkSync(join(sessionDir, name)); } catch { /* best-effort */ }
+      }
+    }
+  } catch {
+    // best-effort
+  }
+}
+
+function applyProfileToRecord(
+  record: TaskRecord,
+  profile: WorkerModelProfile,
+  candidateIndex: number,
+): void {
+  if (profile.provider) {
+    record.provider = profile.provider;
+  } else {
+    delete record.provider;
+  }
+  if (profile.model) {
+    record.model = profile.model;
+  } else {
+    delete record.model;
+  }
+  if (profile.thinking) {
+    record.thinking = profile.thinking;
+  } else {
+    delete record.thinking;
+  }
+  record.modelCandidateIndex = candidateIndex;
+}
+
 function tightenSessionPermissions(sessionDir: string, taskId: string): void {
   try {
     for (const name of readdirSync(sessionDir)) {
@@ -661,8 +710,15 @@ export class PiWorkerRunner {
     onProgress?: (event: FormattedStreamEvent) => void,
   ): ActiveExecution {
     const piBinary = this.resolveBinary();
-    const args = this.buildArgs(record);
-    const childEnv = this.buildChildEnv(record);
+    const candidates: WorkerModelProfile[] = record.modelCandidates && record.modelCandidates.length > 0
+      ? record.modelCandidates.map((c) => ({ ...c }))
+      : [{
+          ...(record.provider ? { provider: record.provider } : {}),
+          ...(record.model ? { model: record.model } : {}),
+          ...(record.thinking ? { thinking: record.thinking } : {}),
+        }];
+    const startIndex = Math.min(Math.max(0, record.modelCandidateIndex ?? 0), candidates.length - 1);
+    applyProfileToRecord(record, candidates[startIndex], startIndex);
 
     const holdsWriteLock = !record.readOnly;
     if (holdsWriteLock) {
@@ -678,16 +734,18 @@ export class PiWorkerRunner {
       }
     }
 
-    // 获锁后再清理上一轮残留 outcome 文件，避免并发冲突时误删原结果
+    // 获锁后再清理上一轮残留 outcome、steer 队列及其游标文件，避免并发冲突时误删原结果
     try { unlinkSync(record.outcomePath); } catch { /* 文件不存在忽略 */ }
-    // 清理上一轮已失效/残留的 steer 队列，防止旧 steer 误触发新一轮
     try { unlinkSync(record.steerPath); } catch { /* 文件不存在忽略 */ }
+    try { unlinkSync(getSteerCursorPath(record.steerPath)); } catch { /* 文件不存在忽略 */ }
 
-    let child: ChildProcess;
+    const firstArgs = this.buildArgs(record);
+    const firstChildEnv = this.buildChildEnv(record);
+    let firstChild: ChildProcess;
     try {
-      child = spawn(piBinary, args, {
+      firstChild = spawn(piBinary, firstArgs, {
         cwd: record.cwd,
-        env: childEnv,
+        env: firstChildEnv,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -698,8 +756,8 @@ export class PiWorkerRunner {
 
     const now = new Date().toISOString();
     record.status = "running";
-    record.pid = child.pid ?? null;
-    const pidSig = child.pid ? this.store.getProcessSignature(child.pid) : null;
+    record.pid = firstChild.pid ?? null;
+    const pidSig = firstChild.pid ? this.store.getProcessSignature(firstChild.pid) : null;
     if (pidSig) {
       record.pidSignature = pidSig;
     } else {
@@ -721,7 +779,7 @@ export class PiWorkerRunner {
 
       execState = {
         record,
-        child,
+        child: firstChild,
         cancelled: false,
         finalizing: false,
         killTimer: null,
@@ -736,7 +794,7 @@ export class PiWorkerRunner {
       eventsStream = createWriteStream(record.eventsPath, { flags: "a", mode: 0o600 });
       eventsStream.on("error", () => { /* 进度流写入失败不阻塞主流程 */ });
     } catch (err) {
-      signalProcessGroup(child, "SIGKILL");
+      signalProcessGroup(firstChild, "SIGKILL");
       try { logStream?.destroy(); } catch { /* 忽略 */ }
       try { eventsStream?.destroy(); } catch { /* 忽略 */ }
       this.active.delete(record.taskId);
@@ -784,6 +842,13 @@ export class PiWorkerRunner {
       }
     };
 
+    const pushRecentEvent = (evt: TaskRecord["recentEvents"][number]): void => {
+      record.recentEvents.push(evt);
+      if (record.recentEvents.length > MAX_RECENT_EVENTS) {
+        record.recentEvents.splice(0, record.recentEvents.length - MAX_RECENT_EVENTS);
+      }
+    };
+
     execState.emitSteerEvent = async (input) => {
       if (activeEventsStream.destroyed || activeEventsStream.writableEnded) {
         const fallbackEv = appendSteerEvent(record.eventsPath, {
@@ -803,123 +868,77 @@ export class PiWorkerRunner {
       return ev;
     };
 
-    let lastAssistantText = "";
-    let lastStopReason: string | null = null;
-    let lastErrorMessage: string | null = null;
-    let sawRetryFailed = false;
-    let sawAgentAborted = false;
-    let stderrBuf = "";
-    let spawnError: Error | null = null;
+    // 跨候选共享：一旦任一候选产出有效工具调用或非错误回复（或处于第 2+ 轮），后续顺延保留 session 并发送续跑指令
+    let hasMeaningfulProgress = record.roundCount > 1;
+    let didFallbackThisRound = false;
+    let roundFinished = false;
 
-    const lineSplitter = createLineSplitter((line) => {
-      if (!line.trim()) return;
-      activeLogStream.write(`${line}\n`);
-      recordFormattedEvents(eventFormatter.feedRawLine(line));
+    const finishRound = async (input: {
+      exitCode: number | null;
+      signal: NodeJS.Signals | null;
+      spawnError: Error | null;
+      outcome: ReturnType<typeof readOutcomeFile>;
+      lastAssistantText: string;
+      lastStopReason: string | null;
+      lastErrorMessage: string | null;
+      sawRetryFailed: boolean;
+      sawAgentAborted: boolean;
+      stderrBuf: string;
+      overrideError?: string;
+    }): Promise<void> => {
+      if (roundFinished) return;
+      roundFinished = true;
+      execState.finalizing = true;
 
-      const assistant = extractAssistantMessage(line);
-      if (assistant) {
-        if (assistant.text) lastAssistantText = assistant.text;
-        if (assistant.stopReason) lastStopReason = assistant.stopReason;
-        if (assistant.errorMessage) lastErrorMessage = assistant.errorMessage;
-      }
-
-      const evt = parsePiJsonLine(line);
-      if (!evt) return;
-
-      const ts = evt.timestamp;
-      record.lastActivityAt = ts;
-      if (evt.kind === "tool_start" && evt.toolName) record.lastTool = evt.toolName;
-      if (evt.kind === "turn_end") record.turnCount += 1;
-      if (evt.kind === "retry_failed") {
-        sawRetryFailed = true;
-        if (evt.errorMessage) lastErrorMessage = evt.errorMessage;
-      }
-      if (evt.kind === "agent_aborted") sawAgentAborted = true;
-
-      if (evt.kind !== "other") {
-        record.recentEvents.push(evt);
-        if (record.recentEvents.length > MAX_RECENT_EVENTS) {
-          record.recentEvents.splice(0, record.recentEvents.length - MAX_RECENT_EVENTS);
-        }
-      }
-    });
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      lineSplitter.push(chunk);
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrBuf += chunk.toString("utf8");
-      if (stderrBuf.length > MAX_STDERR_CHARS) {
-        stderrBuf = stderrBuf.slice(stderrBuf.length - MAX_STDERR_CHARS);
-      }
-    });
-
-    child.stdin?.on("error", () => {
-      // 子进程提前退出触发 EPIPE 时忽略，由 close/exit 统一处理
-    });
-    try {
-      child.stdin?.end(promptText, "utf8");
-    } catch {
-      // 忽略同步写入错误，由 close/exit 统一处理
-    }
-
-    child.on("error", (err) => {
-      spawnError = err;
-    });
-
-    const finalize = async (exitCode: number | null, signal: NodeJS.Signals | null): Promise<void> => {
       if (execState.killTimer) {
         clearTimeout(execState.killTimer);
         execState.killTimer = null;
       }
 
       try {
-        lineSplitter.flush();
         recordFormattedEvents(eventFormatter.flush());
         await endStreamWithTimeout(activeLogStream, this.streamEndTimeoutMs);
 
         const endedAt = new Date().toISOString();
         record.pid = null;
         delete record.pidSignature;
-        record.exitCode = exitCode;
+        record.exitCode = input.exitCode;
         record.updatedAt = endedAt;
         record.lastActivityAt = endedAt;
-
-        const outcome = readOutcomeFile(record.outcomePath);
 
         if (execState.cancelled) {
           record.status = "cancelled";
           record.error = "cancelled by user";
-        } else if (spawnError) {
+        } else if (input.spawnError) {
           record.status = "failed";
-          record.error = `spawn error: ${spawnError.message}`;
-        } else if (outcome) {
-          record.status = outcome.status;
-          record.summary = outcome.summary || null;
-          record.question = outcome.question;
-          record.options = outcome.options;
-          record.verifiedCommands = outcome.verifiedCommands;
-          record.stopReason = outcome.stopReason ?? lastStopReason;
-          record.error = outcome.error;
-        } else if (exitCode !== 0) {
+          record.error = `spawn error: ${input.spawnError.message}`;
+        } else if (input.outcome) {
+          record.status = input.outcome.status;
+          record.summary = input.outcome.summary || null;
+          record.question = input.outcome.question;
+          record.options = input.outcome.options;
+          record.verifiedCommands = input.outcome.verifiedCommands;
+          record.stopReason = input.outcome.stopReason ?? input.lastStopReason;
+          record.error = input.overrideError ?? input.outcome.error;
+        } else if (input.exitCode !== 0) {
           record.status = "failed";
-          record.stopReason = lastStopReason;
-          const detail = truncateTail(stderrBuf.trim(), 4000);
-          record.error = detail || (signal ? `terminated by ${signal}` : `pi exited with code ${exitCode}`);
+          record.stopReason = input.lastStopReason;
+          const detail = truncateTail(input.stderrBuf.trim(), 4000);
+          record.error = input.overrideError
+            ?? (detail || (input.signal ? `terminated by ${input.signal}` : `pi exited with code ${input.exitCode}`));
         } else if (
-          lastStopReason === "error"
-          || lastStopReason === "aborted"
-          || sawRetryFailed
-          || sawAgentAborted
+          input.lastStopReason === "error"
+          || input.lastStopReason === "aborted"
+          || input.sawRetryFailed
+          || input.sawAgentAborted
         ) {
           record.status = "failed";
-          record.stopReason = lastStopReason;
-          record.error = lastErrorMessage ?? lastStopReason ?? "agent execution failed";
+          record.stopReason = input.lastStopReason;
+          record.error = input.overrideError ?? input.lastErrorMessage ?? input.lastStopReason ?? "agent execution failed";
         } else {
           record.status = "done";
-          record.stopReason = lastStopReason;
-          record.summary = lastAssistantText ? truncateTail(lastAssistantText.trim(), 4000) : "";
+          record.stopReason = input.lastStopReason;
+          record.summary = input.lastAssistantText ? truncateTail(input.lastAssistantText.trim(), 4000) : "";
           record.question = null;
           record.options = [];
           record.verifiedCommands = [];
@@ -952,38 +971,298 @@ export class PiWorkerRunner {
       }
     };
 
-    let finalized = false;
-    let drainGraceTimer: NodeJS.Timeout | null = null;
-    const triggerFinalize = (code: number | null, signal: NodeJS.Signals | null): void => {
-      if (drainGraceTimer) {
-        clearTimeout(drainGraceTimer);
-        drainGraceTimer = null;
+    const attachAttempt = (
+      child: ChildProcess,
+      attemptIndex: number,
+      attemptPrompt: string,
+    ): void => {
+      let lastAssistantText = "";
+      let lastStopReason: string | null = null;
+      let lastErrorMessage: string | null = null;
+      let sawRetryFailed = false;
+      let sawAgentAborted = false;
+      let stderrBuf = "";
+      let spawnError: Error | null = null;
+
+      const lineSplitter = createLineSplitter((line) => {
+        if (!line.trim()) return;
+        activeLogStream.write(`${line}\n`);
+        recordFormattedEvents(eventFormatter.feedRawLine(line));
+
+        const assistant = extractAssistantMessage(line);
+        if (assistant) {
+          if (assistant.text) lastAssistantText = assistant.text;
+          if (assistant.stopReason) lastStopReason = assistant.stopReason;
+          if (assistant.errorMessage) lastErrorMessage = assistant.errorMessage;
+          if (
+            assistant.stopReason !== "error"
+            && assistant.stopReason !== "aborted"
+            && (assistant.text.trim().length > 0 || assistant.stopReason === "toolUse")
+          ) {
+            hasMeaningfulProgress = true;
+          }
+        }
+
+        const evt = parsePiJsonLine(line);
+        if (!evt) return;
+
+        const ts = evt.timestamp;
+        record.lastActivityAt = ts;
+        if (evt.kind === "tool_start" || evt.kind === "tool_end") {
+          hasMeaningfulProgress = true;
+        }
+        if (evt.kind === "tool_start" && evt.toolName) record.lastTool = evt.toolName;
+        if (evt.kind === "turn_end") record.turnCount += 1;
+        if (evt.kind === "retry_failed") {
+          sawRetryFailed = true;
+          if (evt.errorMessage) lastErrorMessage = evt.errorMessage;
+        }
+        if (evt.kind === "agent_aborted") sawAgentAborted = true;
+
+        if (evt.kind !== "other") {
+          pushRecentEvent(evt);
+        }
+      });
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        lineSplitter.push(chunk);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+        if (stderrBuf.length > MAX_STDERR_CHARS) {
+          stderrBuf = stderrBuf.slice(stderrBuf.length - MAX_STDERR_CHARS);
+        }
+      });
+
+      child.stdin?.on("error", () => {
+        // 子进程提前退出触发 EPIPE 时忽略，由 close/exit 统一处理
+      });
+      try {
+        child.stdin?.end(attemptPrompt, "utf8");
+      } catch {
+        // 忽略同步写入错误，由 close/exit 统一处理
       }
-      if (finalized) return;
-      finalized = true;
-      execState.finalizing = true;
-      void finalize(code, signal);
+
+      child.on("error", (err) => {
+        spawnError = err;
+      });
+
+      let attemptClosed = false;
+      let drainGraceTimer: NodeJS.Timeout | null = null;
+
+      const handleAttemptClosed = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+        if (drainGraceTimer) {
+          clearTimeout(drainGraceTimer);
+          drainGraceTimer = null;
+        }
+        if (attemptClosed) return;
+        attemptClosed = true;
+
+        if (execState.killTimer) {
+          clearTimeout(execState.killTimer);
+          execState.killTimer = null;
+        }
+
+        lineSplitter.flush();
+        const outcome = readOutcomeFile(record.outcomePath);
+        const attemptError = outcome?.error
+          ?? lastErrorMessage
+          ?? (stderrBuf.trim() ? truncateTail(stderrBuf.trim(), 4000) : null)
+          ?? (signal ? `terminated by ${signal}` : exitCode !== 0 && exitCode !== null ? `pi exited with code ${exitCode}` : lastStopReason ?? "agent execution failed");
+
+        const classification = classifyFallbackError({
+          cancelled: execState.cancelled,
+          spawnError,
+          outcomeStatus: outcome?.status ?? null,
+          exitCode,
+          signal,
+          stopReason: outcome?.stopReason ?? lastStopReason,
+          errorMessage: outcome?.error ?? lastErrorMessage,
+          stderr: stderrBuf,
+          sawRetryFailed,
+        });
+
+        const currentProfile = candidates[attemptIndex];
+        const hasNextCandidate = attemptIndex + 1 < candidates.length;
+
+        if (classification.shouldFallback && classification.category && hasNextCandidate && !execState.cancelled) {
+          const fallbackTs = new Date().toISOString();
+          const attemptRecord: FallbackAttemptRecord = {
+            attempt: (record.fallbackAttempts?.length ?? 0) + 1,
+            round: record.roundCount,
+            ...(currentProfile.provider ? { provider: currentProfile.provider } : {}),
+            ...(currentProfile.model ? { model: currentProfile.model } : {}),
+            ...(currentProfile.thinking ? { thinking: currentProfile.thinking } : {}),
+            category: classification.category,
+            error: truncateTail(attemptError, 500),
+            timestamp: fallbackTs,
+          };
+          if (!record.fallbackAttempts) record.fallbackAttempts = [];
+          record.fallbackAttempts.push(attemptRecord);
+          didFallbackThisRound = true;
+
+          // 刷新上一候选残留块与未闭合工具追踪；删除失败 outcomePath，保留 steerPath 及其游标
+          recordFormattedEvents(eventFormatter.flush());
+          pendingBashCommands.clear();
+          try { unlinkSync(record.outcomePath); } catch { /* 忽略 */ }
+
+          const nextIndex = attemptIndex + 1;
+          const nextProfile = candidates[nextIndex];
+          const fromLabel = formatModelLabel(currentProfile);
+          const toLabel = formatModelLabel(nextProfile);
+          const totalInRound = candidates.length - startIndex;
+          const attemptNoInRound = attemptIndex - startIndex + 1;
+
+          recordFormattedEvents([
+            eventFormatter.emitFallback({
+              fromModel: fromLabel,
+              toModel: toLabel,
+              category: classification.category,
+              reason: truncateTail(attemptError, 500),
+              attempt: attemptNoInRound,
+              total: totalInRound,
+            }),
+          ]);
+          pushRecentEvent({
+            kind: "fallback",
+            text: `${fromLabel} → ${toLabel}`,
+            errorMessage: truncateTail(attemptError, 500),
+            timestamp: fallbackTs,
+          });
+
+          const nextPrompt = hasMeaningfulProgress
+            ? buildFallbackResumePrompt({
+                fromModel: fromLabel,
+                toModel: toLabel,
+                category: classification.category,
+              })
+            : promptText;
+          if (!hasMeaningfulProgress) {
+            cleanupTaskSessionFiles(record.sessionDir, record.taskId);
+          }
+
+          // 再次检查取消竞态：若切换间隙被取消，绝不 spawn 下一候选
+          if (execState.cancelled) {
+            void finishRound({
+              exitCode,
+              signal,
+              spawnError,
+              outcome,
+              lastAssistantText,
+              lastStopReason,
+              lastErrorMessage,
+              sawRetryFailed,
+              sawAgentAborted,
+              stderrBuf,
+            });
+            return;
+          }
+
+          applyProfileToRecord(record, nextProfile, nextIndex);
+          // 每候选必须重新构造 argv 与 childEnv，绝不复用上一候选模型参数
+          const nextArgs = this.buildArgs(record);
+          const nextChildEnv = this.buildChildEnv(record);
+          let nextChild: ChildProcess;
+          try {
+            nextChild = spawn(piBinary, nextArgs, {
+              cwd: record.cwd,
+              env: nextChildEnv,
+              detached: true,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+          } catch (err) {
+            void finishRound({
+              exitCode: null,
+              signal: null,
+              spawnError: err as Error,
+              outcome: null,
+              lastAssistantText: "",
+              lastStopReason: null,
+              lastErrorMessage: null,
+              sawRetryFailed: false,
+              sawAgentAborted: false,
+              stderrBuf: "",
+            });
+            return;
+          }
+
+          const switchedAt = new Date().toISOString();
+          execState.child = nextChild;
+          record.pid = nextChild.pid ?? null;
+          const nextPidSig = nextChild.pid ? this.store.getProcessSignature(nextChild.pid) : null;
+          if (nextPidSig) {
+            record.pidSignature = nextPidSig;
+          } else {
+            delete record.pidSignature;
+          }
+          record.updatedAt = switchedAt;
+          record.lastActivityAt = switchedAt;
+          try {
+            this.store.save(record);
+          } catch {
+            // 顺延中间态落盘失败不中断恢复，终态会再次落盘
+          }
+
+          attachAttempt(nextChild, nextIndex, nextPrompt);
+          return;
+        }
+
+        // 本轮若经历过顺延且最终候选仍以可顺延错失败（候选耗尽），仅按本轮统计并汇总错误
+        let overrideError: string | undefined;
+        if (didFallbackThisRound && classification.shouldFallback && classification.category && !execState.cancelled) {
+          const finalTs = new Date().toISOString();
+          if (!record.fallbackAttempts) record.fallbackAttempts = [];
+          record.fallbackAttempts.push({
+            attempt: record.fallbackAttempts.length + 1,
+            round: record.roundCount,
+            ...(currentProfile.provider ? { provider: currentProfile.provider } : {}),
+            ...(currentProfile.model ? { model: currentProfile.model } : {}),
+            ...(currentProfile.thinking ? { thinking: currentProfile.thinking } : {}),
+            category: classification.category,
+            error: truncateTail(attemptError, 500),
+            timestamp: finalTs,
+          });
+          const currentRoundAttempts = record.fallbackAttempts.filter((a) => a.round === record.roundCount);
+          overrideError = formatExhaustedFallbackError(currentRoundAttempts, attemptError);
+        }
+
+        void finishRound({
+          exitCode,
+          signal,
+          spawnError,
+          outcome,
+          lastAssistantText,
+          lastStopReason,
+          lastErrorMessage,
+          sawRetryFailed,
+          sawAgentAborted,
+          stderrBuf,
+          ...(overrideError ? { overrideError } : {}),
+        });
+      };
+
+      child.on("exit", (code, signal) => {
+        if (attemptClosed || drainGraceTimer) return;
+        drainGraceTimer = setTimeout(() => {
+          drainGraceTimer = null;
+          if (attemptClosed) return;
+          // 先清杀继承管道的残留孙进程组（防止释锁或切换候选后继续写入工作区），再销毁管道收尾
+          signalProcessGroup(child, "SIGKILL");
+          try { child.stdin?.destroy(); } catch { /* 忽略 */ }
+          try { child.stdout?.destroy(); } catch { /* 忽略 */ }
+          try { child.stderr?.destroy(); } catch { /* 忽略 */ }
+          handleAttemptClosed(code, signal);
+        }, this.pipeDrainGraceMs);
+        drainGraceTimer.unref?.();
+      });
+
+      child.on("close", (code, signal) => {
+        handleAttemptClosed(code, signal);
+      });
     };
 
-    child.on("exit", (code, signal) => {
-      if (finalized || drainGraceTimer) return;
-      drainGraceTimer = setTimeout(() => {
-        drainGraceTimer = null;
-        if (finalized) return;
-        // 先清杀继承管道的残留孙进程组（防止释锁后继续写入工作区），再销毁管道收尾
-        signalProcessGroup(child, "SIGKILL");
-        try { child.stdin?.destroy(); } catch { /* 忽略 */ }
-        try { child.stdout?.destroy(); } catch { /* 忽略 */ }
-        try { child.stderr?.destroy(); } catch { /* 忽略 */ }
-        triggerFinalize(code, signal);
-      }, this.pipeDrainGraceMs);
-      drainGraceTimer.unref?.();
-    });
-
-    child.on("close", (code, signal) => {
-      triggerFinalize(code, signal);
-    });
-
+    attachAttempt(firstChild, startIndex, promptText);
     return execState;
   }
 
@@ -1013,6 +1292,12 @@ export class PiWorkerRunner {
     if (active) {
       return {
         ...active.record,
+        ...(active.record.modelCandidates
+          ? { modelCandidates: active.record.modelCandidates.map((c) => ({ ...c })) }
+          : {}),
+        ...(active.record.fallbackAttempts
+          ? { fallbackAttempts: active.record.fallbackAttempts.map((a) => ({ ...a })) }
+          : {}),
         options: [...active.record.options],
         verifiedCommands: [...active.record.verifiedCommands],
         executedCommands: active.record.executedCommands.map((c) => ({ ...c })),
@@ -1042,10 +1327,26 @@ export class PiWorkerRunner {
       : undefined;
     const title = sanitizeTaskTitle(input.title) ?? extractTitleFromPrompt(input.prompt);
     const parentSessionTitle = sanitizeTaskTitle(input.parentSessionTitle);
-    const profile = this.store.resolveModelProfile(tier, this.baseEnv);
-    const resolvedModel = input.model ?? profile.model;
-    const resolvedProvider = input.model !== undefined ? input.provider : profile.provider;
-    const resolvedThinking = input.thinking ?? profile.thinking;
+
+    let modelSelectionSource: ModelSelectionSource;
+    let modelCandidates: WorkerModelProfile[];
+    if (input.model !== undefined) {
+      modelSelectionSource = "explicit";
+      const tierDefaultThinking = this.store.resolveModelProfile(tier, this.baseEnv).thinking;
+      const explicitThinking = input.thinking ?? tierDefaultThinking;
+      modelCandidates = [{
+        ...(input.provider ? { provider: input.provider } : {}),
+        model: input.model,
+        ...(explicitThinking ? { thinking: explicitThinking } : {}),
+      }];
+    } else {
+      modelSelectionSource = "tier";
+      const profiles = this.store.resolveModelProfiles(tier, this.baseEnv);
+      modelCandidates = input.thinking !== undefined
+        ? dedupeModelProfiles(profiles.map((p) => ({ ...p, thinking: input.thinking })))
+        : profiles;
+    }
+    const primaryProfile = modelCandidates[0] ?? {};
     const waitSeconds = validateWaitSeconds(input.waitSeconds);
     const excludeTools = mergeExcludeTools(input.excludeTools, readOnly);
 
@@ -1069,9 +1370,12 @@ export class PiWorkerRunner {
       pid: null,
       ...(tier ? { tier } : {}),
       ...(readOnly ? { readOnly: true } : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-      ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+      ...(primaryProfile.model ? { model: primaryProfile.model } : {}),
+      ...(primaryProfile.provider ? { provider: primaryProfile.provider } : {}),
+      ...(primaryProfile.thinking ? { thinking: primaryProfile.thinking } : {}),
+      modelSelectionSource,
+      modelCandidates,
+      modelCandidateIndex: 0,
       excludeTools,
       createdAt: now,
       updatedAt: now,
@@ -1113,33 +1417,118 @@ export class PiWorkerRunner {
     }
 
     const nextTier = validateWorkerTier(input.tier);
-    const tierProfile = nextTier ? this.store.resolveModelProfile(nextTier, this.baseEnv) : undefined;
-    const nextModel = input.model ?? tierProfile?.model ?? existing.model;
-    const nextProvider = input.model !== undefined
-      ? (input.provider ?? (input.model.includes("/") ? undefined : existing.provider))
-      : tierProfile
-        ? (input.provider ?? (tierProfile.model !== undefined ? tierProfile.provider : existing.provider))
-        : (input.provider ?? existing.provider);
-    const nextThinking = input.thinking ?? tierProfile?.thinking ?? existing.thinking;
-    if (nextProvider && !nextModel) {
+    const finalTier = nextTier ?? existing.tier;
+
+    let modelSelectionSource: ModelSelectionSource;
+    let modelCandidates: WorkerModelProfile[];
+    let startIndex = 0;
+
+    if (input.model !== undefined) {
+      const resolvedProvider = input.provider ?? (input.model.includes("/") ? undefined : existing.provider);
+      const tierThinking = nextTier ? this.store.resolveModelProfile(nextTier, this.baseEnv).thinking : undefined;
+      const resolvedThinking = input.thinking ?? tierThinking ?? existing.thinking;
+      modelSelectionSource = "explicit";
+      modelCandidates = [{
+        ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+        model: input.model,
+        ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+      }];
+    } else if (input.provider !== undefined && nextTier === undefined) {
+      // 兼容既有 provider-only 切换：必须已有 model，视为显式单模型锁
+      if (!existing.model) {
+        throw new Error("指定 provider 时必须同时指定 model");
+      }
+      const resolvedThinking = input.thinking ?? existing.thinking;
+      modelSelectionSource = "explicit";
+      modelCandidates = [{
+        provider: input.provider,
+        model: existing.model,
+        ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+      }];
+    } else if (nextTier !== undefined) {
+      const tierProfiles = this.store.resolveModelProfiles(nextTier, this.baseEnv);
+      if (input.provider !== undefined) {
+        const targetModel = tierProfiles[0]?.model ?? existing.model;
+        if (!targetModel) {
+          throw new Error("指定 provider 时必须同时指定 model");
+        }
+        const resolvedThinking = input.thinking ?? tierProfiles[0]?.thinking ?? existing.thinking;
+        modelSelectionSource = "explicit";
+        modelCandidates = [{
+          provider: input.provider,
+          model: targetModel,
+          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+        }];
+      } else {
+        modelSelectionSource = "tier";
+        modelCandidates = input.thinking !== undefined
+          ? dedupeModelProfiles(tierProfiles.map((p) => ({ ...p, thinking: input.thinking })))
+          : tierProfiles;
+      }
+    } else {
+      const isExplicitLock = existing.modelSelectionSource === "explicit"
+        || (existing.modelSelectionSource === undefined && existing.tier === undefined);
+      if (existing.status === "failed" && !isExplicitLock) {
+        // 非显式锁任务失败后 reply：从 config.json 重载对应档位完整候选链并从首项重启
+        const freshProfiles = this.store.resolveModelProfiles(existing.tier, this.baseEnv);
+        modelSelectionSource = "tier";
+        modelCandidates = input.thinking !== undefined
+          ? dedupeModelProfiles(freshProfiles.map((p) => ({ ...p, thinking: input.thinking })))
+          : freshProfiles;
+        startIndex = 0;
+      } else if (existing.modelCandidates && existing.modelCandidates.length > 0) {
+        modelSelectionSource = existing.modelSelectionSource ?? (isExplicitLock ? "explicit" : "tier");
+        const existingIdx = Math.min(Math.max(0, existing.modelCandidateIndex ?? 0), existing.modelCandidates.length - 1);
+        if (input.thinking !== undefined) {
+          // 显式覆盖 thinking 时基于剩余候选链去重，保持从当前跑通模型起步
+          modelCandidates = dedupeModelProfiles(
+            existing.modelCandidates.slice(existingIdx).map((p) => ({ ...p, thinking: input.thinking })),
+          );
+          startIndex = 0;
+        } else {
+          modelCandidates = existing.modelCandidates.map((p) => ({ ...p }));
+          startIndex = existingIdx;
+        }
+      } else {
+        modelSelectionSource = existing.modelSelectionSource ?? (isExplicitLock ? "explicit" : "tier");
+        const resolvedThinking = input.thinking ?? existing.thinking;
+        modelCandidates = [{
+          ...(existing.provider ? { provider: existing.provider } : {}),
+          ...(existing.model ? { model: existing.model } : {}),
+          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+        }];
+        startIndex = 0;
+      }
+    }
+
+    const activeProfile = modelCandidates[startIndex] ?? {};
+    if (activeProfile.provider && !activeProfile.model) {
       throw new Error("指定 provider 时必须同时指定 model");
     }
 
-    // 重置上一轮终态字段，避免新轮运行期间 status 读到旧问题/旧摘要
+    // 重置上一轮终态字段，避免新轮运行期间 status 读到旧问题/旧摘要；保留跨轮 fallbackAttempts
     const {
       model: _prevModel,
       provider: _prevProvider,
       thinking: _prevThinking,
       tier: _prevTier,
+      modelSelectionSource: _prevSource,
+      modelCandidates: _prevCandidates,
+      modelCandidateIndex: _prevIndex,
       ...baseExisting
     } = existing;
-    const finalTier = nextTier ?? existing.tier;
     const nextRecord: TaskRecord = {
       ...baseExisting,
       ...(finalTier ? { tier: finalTier } : {}),
-      ...(nextModel ? { model: nextModel } : {}),
-      ...(nextProvider ? { provider: nextProvider } : {}),
-      ...(nextThinking ? { thinking: nextThinking } : {}),
+      ...(activeProfile.model ? { model: activeProfile.model } : {}),
+      ...(activeProfile.provider ? { provider: activeProfile.provider } : {}),
+      ...(activeProfile.thinking ? { thinking: activeProfile.thinking } : {}),
+      modelSelectionSource,
+      modelCandidates,
+      modelCandidateIndex: startIndex,
+      ...(existing.fallbackAttempts
+        ? { fallbackAttempts: existing.fallbackAttempts.map((a) => ({ ...a })) }
+        : {}),
       roundCount: existing.roundCount + 1,
       status: "running",
       summary: null,
