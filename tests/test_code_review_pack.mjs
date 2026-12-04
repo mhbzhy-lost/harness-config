@@ -1,0 +1,545 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { DEFAULT_SLICE_TOKENS, MIN_SLICE_TOKENS, buildPartId, canonicalFileKey, deriveShuffleSeeds, estimateTokens } from "../plugins/code-review/src/types.ts";
+import { loadLedger, submitCandidates } from "../plugins/code-review/src/ledger.ts";
+import { buildInventory, deterministicShuffle, readSlice } from "../plugins/code-review/src/slicer.ts";
+import { analyzeBlastRadius } from "../plugins/code-review/src/blast-radius.ts";
+
+// ---- 测试辅助（测试内直接用 execFileSync 参数数组驱动 git，不经 shell）----
+
+function git(cwd, ...args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function makeTempDir(t, prefix) {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return realpathSync(dir);
+}
+
+/** 独立临时 git 仓库：屏蔽机器全局 hooks，固定提交身份，返回规范（realpath）路径。 */
+function initRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const emptyHooks = join(dir, ".git", "empty-hooks");
+  mkdirSync(emptyHooks, { recursive: true });
+  git(dir, "config", "core.hooksPath", emptyHooks);
+  git(dir, "config", "user.name", "cr-test");
+  git(dir, "config", "user.email", "cr-test@example.com");
+  git(dir, "config", "commit.gpgsign", "false");
+  return realpathSync(dir);
+}
+
+function write(repo, rel, content) {
+  const abs = join(repo, rel);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, content);
+}
+
+function commitAll(repo, message) {
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", message);
+  return git(repo, "rev-parse", "HEAD");
+}
+
+/** 每个测试独占的状态目录（ledger 在调用时读取 CODE_REVIEW_STATE_DIR）。 */
+function useStateDir(t) {
+  const dir = makeTempDir(t, "cr-pack-state-");
+  const previous = process.env.CODE_REVIEW_STATE_DIR;
+  process.env.CODE_REVIEW_STATE_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODE_REVIEW_STATE_DIR;
+    else process.env.CODE_REVIEW_STATE_DIR = previous;
+  });
+  return dir;
+}
+
+function walk(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walk(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function itemOrder(slice) {
+  return slice.items.map((item) => item.partId);
+}
+
+function renderedText(slice) {
+  return slice.items.flatMap((item) => item.blocks.map((block) => block.content)).join("\n");
+}
+
+function ledgerFiles(stateDir) {
+  return readdirSync(stateDir).filter((name) => name.endsWith(".json") && !name.endsWith(".plan.json")).sort();
+}
+
+async function sliceContaining(inventory, relPath) {
+  const summary = inventory.slices.find((slice) => slice.parts.some((part) => part.fileRef.path === relPath));
+  assert.ok(summary, `没有切片包含 ${relPath}`);
+  const slice = await readSlice({ reviewId: inventory.reviewId, sliceId: summary.sliceId });
+  return { summary, slice, items: slice.items.filter((item) => item.fileRef.path === relPath) };
+}
+
+// ---- 1. post-AST token 预算装箱与超大文件 partId 拆分 ----
+
+test("inventory: post-AST token 预算装箱，超大文件拆分为 partId 且每个切片实际输出不超过 maxSliceTokens", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-budget-"));
+  write(repo, "pricing.ts", "export function computeDiscount(price: number): number {\n  return price;\n}\n");
+  write(repo, "util.ts", "export const util = 1;\n");
+  commitAll(repo, "chore: 基线提交");
+
+  // dirty review：签名变更 + 一个 1200 行的新增文件（合法下限 4000 token 预算下必然需要拆分）
+  write(repo, "pricing.ts", "export function computeDiscount(price: number, rate: number): number {\n  return price * rate;\n}\n");
+  write(repo, "util.ts", "export const util = 2;\n");
+  write(repo, "big.ts", `${Array.from({ length: 1200 }, (_, index) => `export const big${index + 1} = ${index + 1};`).join("\n")}\n`);
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS });
+  assert.equal(inventory.maxSliceTokens, MIN_SLICE_TOKENS);
+  assert.equal(inventory.isWorkingTree, true);
+  assert.equal(inventory.baseRef, "HEAD");
+  assert.equal(inventory.repoPath, repo);
+  assert.deepEqual(inventory.relatedRepos, []);
+
+  const byPath = new Map(inventory.files.map((file) => [file.fileRef.path, file]));
+  assert.deepEqual([...byPath.keys()].sort(), ["big.ts", "pricing.ts", "util.ts"]);
+
+  const big = byPath.get("big.ts");
+  assert.ok(big.partIds.length >= 2, `big.ts 应被拆分为多个 partId，实际 ${JSON.stringify(big.partIds)}`);
+  assert.deepEqual(big.partIds, big.partIds.map((_, index) => buildPartId("big.ts", index + 1)));
+  assert.deepEqual(big.partIds.map((id) => /^big\.ts#part(\d+)$/.exec(id)?.[1]), big.partIds.map((_, index) => String(index + 1)));
+  assert.equal(big.status, "untracked");
+  assert.equal(big.lineCount, 1200);
+  assert.equal(big.coverageStatus, "pending");
+  assert.ok(big.riskTags.includes("new_file"));
+
+  const pricing = byPath.get("pricing.ts");
+  assert.deepEqual(pricing.partIds, ["pricing.ts"], "小文件不拆分，partId 即相对路径本身");
+  assert.ok(pricing.riskTags.includes("signature_change"), `pricing.ts 应带 signature_change，实际 ${JSON.stringify(pricing.riskTags)}`);
+  const changed = pricing.changedSymbols.find((symbol) => symbol.name === "computeDiscount");
+  assert.ok(changed?.signatureChanged, "computeDiscount 签名变化应被检测为 signatureChanged");
+  assert.match(changed.oldSignature ?? "", /price: number\)/);
+  assert.match(changed.newSignature ?? "", /rate: number/);
+
+  // coverage：每个非二进制文件的每个 partId 一条独立条目，初始全部 pending
+  const expectedTargets = inventory.files.flatMap((file) => file.partIds).sort();
+  assert.equal(inventory.coverage.total, expectedTargets.length);
+  assert.equal(inventory.coverage.pending, expectedTargets.length);
+  assert.equal(inventory.coverage.pendingTargets.length, expectedTargets.length);
+
+  // 每个切片：readSlice 的 estimatedTokens 字段与按 block 内容重算的实际输出都必须 <= 4000
+  assert.ok(inventory.slices.length >= big.partIds.length, "big.ts 的每个 part 至少需要独立装箱空间");
+  for (const summary of inventory.slices) {
+    const slice = await readSlice({ reviewId: inventory.reviewId, sliceId: summary.sliceId });
+    assert.equal(slice.sliceId, summary.sliceId);
+    assert.equal(slice.format, summary.format);
+    assert.ok(slice.estimatedTokens <= MIN_SLICE_TOKENS, `${summary.sliceId} estimatedTokens=${slice.estimatedTokens}`);
+    assert.ok(estimateTokens(renderedText(slice)) <= MIN_SLICE_TOKENS, `${summary.sliceId} 实际渲染文本超出预算`);
+    assert.equal(slice.truncated, false, "装箱正确时 readSlice 不应触发截断");
+    assert.deepEqual([...slice.coverageTargets].sort(), [summary.sliceId, ...summary.parts.map((part) => part.partId)].sort());
+    assert.ok(summary.estimatedTokens <= MIN_SLICE_TOKENS);
+  }
+
+  // big.ts 的全部 part 都进入切片且在切片间有序；所有 source 块拼起来恰好覆盖 1..1200 行
+  const bigPartsInSlices = inventory.slices.flatMap((slice) => slice.parts.filter((part) => part.fileRef.path === "big.ts").map((part) => part.partId));
+  assert.deepEqual(bigPartsInSlices, big.partIds);
+  const covered = [];
+  for (const summary of inventory.slices) {
+    const slice = await readSlice({ reviewId: inventory.reviewId, sliceId: summary.sliceId });
+    for (const item of slice.items.filter((candidate) => candidate.fileRef.path === "big.ts")) {
+      assert.equal(item.status, "untracked");
+      assert.equal(item.coordinateSpace, "new");
+      assert.equal(item.lineCount, 1200);
+      for (const block of item.blocks.filter((candidate) => candidate.kind === "source")) covered.push([block.startLine, block.endLine]);
+    }
+  }
+  covered.sort((a, b) => a[0] - b[0]);
+  assert.equal(covered[0][0], 1);
+  assert.equal(covered.at(-1)[1], 1200);
+  for (let index = 1; index < covered.length; index += 1) assert.equal(covered[index][0], covered[index - 1][1] + 1, "part 之间行号应连续无重叠");
+
+  // 策略：1200+ 行变更不收缩
+  assert.equal(inventory.recommendedStrategy.autoContracted, false);
+  assert.equal(inventory.recommendedStrategy.passes, 2);
+  assert.deepEqual(inventory.recommendedStrategy.shuffleSeeds, deriveShuffleSeeds(inventory.reviewId, 2));
+  assert.ok(inventory.totalChangedLines >= 1200);
+  assert.equal(inventory.totalEstimatedTokens, inventory.slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0));
+
+  // 台账与 inventory 一致
+  const state = loadLedger(inventory.reviewId);
+  assert.deepEqual(state.files.map((file) => file.fileRef.path).sort(), ["big.ts", "pricing.ts", "util.ts"]);
+  assert.equal(Object.keys(state.repoSnapshots).length, 3);
+  assert.ok(Object.hasOwn(state.repoSnapshots, canonicalFileKey({ repo, path: "big.ts" })));
+
+  // 预算校验：低于下限直接报错
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: 3999 }), /maxSliceTokens/);
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: 48001 }), /maxSliceTokens/);
+});
+
+// ---- 2. deleted / rename / binary 全链路 + audit skeleton/full ----
+
+test("inventory: deleted 使用 old 坐标空间、binary 自动 skipped、rename+修改检测 signatureChanged；audit 支持 skeleton 与 full", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-statuses-"));
+  const oldHelper = [
+    "export function helper(a: number): number {",
+    "  const scaled = a * 2;",
+    "  const offset = 3;",
+    "  const result = scaled + offset;",
+    "  return result;",
+    "}",
+    "",
+    "export function helperTwice(a: number): number {",
+    "  return helper(a) + helper(a);",
+    "}",
+    "",
+    "export const HELPER_VERSION = 1;",
+    "",
+  ].join("\n");
+  const newHelper = oldHelper
+    .replace("helper(a: number)", "helper(a: number, b: number)")
+    .replace("const offset = 3;", "const offset = b;");
+  write(repo, "src/old-name.ts", oldHelper);
+  write(repo, "src/doomed.ts", "export function doomed(): void {\n  // 即将删除\n}\n");
+  write(repo, "src/keep.ts", "export const keep = 1;\n");
+  write(repo, "src/large-unchanged.ts", `${Array.from({ length: 40 }, (_, index) => `export function fn${index + 1}(x: number): number {\n  return x + ${index + 1};\n}\n`).join("\n")}\n`);
+  write(repo, "assets/logo.bin", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+  commitAll(repo, "chore: 基线提交");
+
+  // dirty review：rename + 修改签名、删除、修改已跟踪二进制、新增未跟踪二进制
+  git(repo, "mv", "src/old-name.ts", "src/new-name.ts");
+  write(repo, "src/new-name.ts", newHelper);
+  rmSync(join(repo, "src/doomed.ts"));
+  write(repo, "assets/logo.bin", Buffer.from([0x00, 0x01, 0x02, 0xff]));
+  write(repo, "assets/new.bin", Buffer.from([0x42, 0x4f, 0x00, 0x1b]));
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff" });
+  assert.equal(inventory.maxSliceTokens, DEFAULT_SLICE_TOKENS);
+  const byPath = new Map(inventory.files.map((file) => [file.fileRef.path, file]));
+  assert.deepEqual([...byPath.keys()].sort(), ["assets/logo.bin", "assets/new.bin", "src/doomed.ts", "src/new-name.ts"]);
+
+  // rename + 修改：oldFileRef / oldPath 透传，signatureChanged = true
+  const renamed = byPath.get("src/new-name.ts");
+  assert.equal(renamed.status, "renamed");
+  assert.equal(byPath.has("src/old-name.ts"), false, "rename 的旧路径不应再作为独立文件出现");
+  assert.equal(renamed.oldFileRef?.repo, repo);
+  assert.equal(renamed.oldFileRef?.path, "src/old-name.ts");
+  assert.equal(renamed.oldPath, "src/old-name.ts");
+  assert.equal(renamed.signatureChanged, true);
+  assert.ok(renamed.riskTags.includes("renamed"));
+  assert.ok(renamed.riskTags.includes("signature_change"));
+  const helper = renamed.changedSymbols.find((symbol) => symbol.name === "helper");
+  assert.ok(helper?.signatureChanged);
+  assert.match(helper.oldSignature ?? "", /a: number\)/);
+  assert.match(helper.newSignature ?? "", /b: number/);
+  const renamedSlice = await sliceContaining(inventory, "src/new-name.ts");
+  assert.equal(renamedSlice.items.length, 1);
+  assert.equal(renamedSlice.items[0].coordinateSpace, "new");
+  assert.equal(renamedSlice.items[0].oldFileRef?.path, "src/old-name.ts");
+  assert.equal(renamedSlice.items[0].status, "renamed");
+  const diffBlocks = renamedSlice.items[0].blocks.filter((block) => block.kind === "diff");
+  assert.ok(diffBlocks.some((block) => block.content.includes("-export function helper(a: number): number {")));
+  assert.ok(diffBlocks.some((block) => block.content.includes("+export function helper(a: number, b: number): number {")));
+  assert.ok(renamedSlice.items[0].blocks.some((block) => block.kind === "source" && block.content.includes("const offset = b;")));
+
+  // deleted：old 坐标空间，内容来自 baseRef 旧 blob
+  const deleted = byPath.get("src/doomed.ts");
+  assert.equal(deleted.status, "deleted");
+  assert.equal(deleted.lineCount, 3);
+  assert.equal(deleted.deletedLines, 3);
+  assert.ok(deleted.riskTags.includes("deleted_file"));
+  assert.equal(deleted.coverageStatus, "pending");
+  const deletedSlice = await sliceContaining(inventory, "src/doomed.ts");
+  assert.equal(deletedSlice.items.length, 1);
+  assert.equal(deletedSlice.items[0].coordinateSpace, "old");
+  assert.equal(deletedSlice.items[0].status, "deleted");
+  assert.ok(deletedSlice.items[0].blocks.some((block) => block.kind === "source" && block.content.includes("export function doomed()")));
+
+  // binary：自动 skipped(binary)，不进入任何切片
+  const binaries = inventory.files.filter((file) => file.isBinary);
+  assert.deepEqual(binaries.map((file) => file.fileRef.path).sort(), ["assets/logo.bin", "assets/new.bin"]);
+  for (const binary of binaries) {
+    assert.equal(binary.coverageStatus, "skipped");
+    assert.equal(binary.skipReason, "binary");
+    assert.deepEqual(binary.partIds, [binary.fileRef.path]);
+    assert.ok(binary.riskTags.includes("binary"));
+    assert.deepEqual(binary.changedSymbols, []);
+  }
+  assert.equal(inventory.coverage.skipped, 2);
+  const slicePaths = inventory.slices.flatMap((slice) => slice.parts.map((part) => part.fileRef.path));
+  assert.ok(!slicePaths.includes("assets/logo.bin") && !slicePaths.includes("assets/new.bin"));
+
+  // 提交全部变更后做 audit：枚举全部目标文件，同时包含 diff 叠加层
+  const head = commitAll(repo, "feat: rename/delete/binary");
+  const audit = await buildInventory({ repoPath: repo, mode: "audit", effort: "high" });
+  assert.equal(audit.mode, "audit");
+  assert.equal(audit.isWorkingTree, false);
+  assert.equal(audit.headCommit, head);
+  assert.equal(audit.recommendedStrategy.auditOverlay, true);
+  assert.equal(audit.recommendedStrategy.requireBlastRadius, true);
+  const auditPaths = audit.files.map((file) => file.fileRef.path);
+  for (const path of ["src/keep.ts", "src/new-name.ts", "src/large-unchanged.ts", "src/doomed.ts", "assets/logo.bin", "assets/new.bin"]) {
+    assert.ok(auditPaths.includes(path), `audit 应枚举 ${path}`);
+  }
+  const formats = new Set(audit.slices.map((slice) => slice.format));
+  assert.ok(formats.has("skeleton"), `应存在 skeleton 切片（> 150 行的未变更文件），实际 ${[...formats].join(",")}`);
+  assert.ok(formats.has("diff_ast"), `应存在 diff_ast 切片（HEAD~1..HEAD 的变更文件），实际 ${[...formats].join(",")}`);
+  assert.ok(formats.has("full"), `应存在 full 切片（<= 150 行的未变更文件 / deleted），实际 ${[...formats].join(",")}`);
+
+  const skeletonSummary = audit.slices.find((slice) => slice.format === "skeleton");
+  const skeleton = await readSlice({ reviewId: audit.reviewId, sliceId: skeletonSummary.sliceId, format: "skeleton" });
+  assert.equal(skeleton.format, "skeleton");
+  assert.ok(skeleton.items.length >= 1);
+  const skeletonBlocks = skeleton.items.flatMap((item) => item.blocks);
+  assert.ok(skeletonBlocks.every((block) => ["heading", "skeleton", "note"].includes(block.kind)));
+  assert.ok(skeletonBlocks.some((block) => block.kind === "skeleton" && block.content.includes("fn1(")));
+  assert.ok(skeleton.estimatedTokens <= audit.maxSliceTokens);
+
+  const full = await readSlice({ reviewId: audit.reviewId, sliceId: skeletonSummary.sliceId, format: "full" });
+  assert.equal(full.format, "full");
+  const fullSources = full.items.flatMap((item) => item.blocks.filter((block) => block.kind === "source"));
+  assert.ok(fullSources.length >= 1);
+  assert.equal(fullSources[0].startLine, 1);
+  assert.match(fullSources[0].content.split("\n")[0], /1\s*\|\s*export function fn1\(/);
+  assert.ok(full.estimatedTokens > skeleton.estimatedTokens, "full 格式应比 skeleton 携带更多内容");
+  assert.ok(full.estimatedTokens <= audit.maxSliceTokens);
+});
+
+// ---- 3. shuffleSeed 确定性与快照稳定 ----
+
+test("slice: shuffleSeed 决定 items 顺序且同 seed 可复现；dirty review 的 readSlice 读快照，不受后续工作区编辑影响", async (t) => {
+  const stateDir = useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-shuffle-"));
+  const names = ["alpha", "bravo", "charlie", "delta", "echo"];
+  for (const name of names) write(repo, `${name}.ts`, `export const ${name} = 1;\n`);
+  commitAll(repo, "chore: 基线提交");
+  for (const name of names) write(repo, `${name}.ts`, `export const ${name} = 2;\n`);
+
+  // deterministicShuffle：同 seed 结果一致、是排列、不改输入、不同 seed 顺序不同
+  const base = ["a", "b", "c", "d", "e", "f"];
+  assert.deepEqual(deterministicShuffle(base, 7), deterministicShuffle([...base], 7));
+  assert.notDeepEqual(deterministicShuffle(base, 7), deterministicShuffle(base, 99));
+  assert.deepEqual([...deterministicShuffle(base, 7)].sort(), [...base].sort());
+  assert.deepEqual(deterministicShuffle([], 7), []);
+  assert.deepEqual(deterministicShuffle(["only"], 7), ["only"]);
+  assert.deepEqual(base, ["a", "b", "c", "d", "e", "f"], "shuffle 不得修改入参");
+  assert.throws(() => deterministicShuffle(base, -1), /shuffleSeed/);
+  assert.throws(() => deterministicShuffle(base, 1.5), /shuffleSeed/);
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff" });
+  assert.equal(inventory.slices.length, 1, "5 个小文件应装进同一切片");
+  const sliceId = inventory.slices[0].sliceId;
+  assert.equal(inventory.slices[0].parts.length, 5);
+  assert.equal(inventory.recommendedStrategy.autoContracted, false, "5 个文件超过 SMALL_DIFF_FILES=3，不收缩");
+  assert.equal(inventory.recommendedStrategy.passes, 2);
+
+  const first = await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: 7 });
+  const again = await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: 7 });
+  assert.equal(first.shuffleSeed, 7);
+  assert.equal(first.reviewId, inventory.reviewId);
+  assert.deepEqual(itemOrder(first), itemOrder(again));
+  assert.deepEqual(first, again, "同 seed 重复读取结果完全一致");
+  assert.equal(first.items.length, 5);
+
+  const other = await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: 99 });
+  assert.notDeepEqual(itemOrder(first), itemOrder(other), "不同 seed 应得到不同顺序");
+  assert.deepEqual([...itemOrder(other)].sort(), [...itemOrder(first)].sort(), "不同 seed 只改顺序，不改集合");
+  assert.deepEqual([...itemOrder(first)].sort(), names.map((name) => `${name}.ts`).sort());
+
+  const byDefault = await readSlice({ reviewId: inventory.reviewId, sliceId });
+  assert.equal(byDefault.shuffleSeed, deriveShuffleSeeds(inventory.reviewId, 1)[0]);
+  assert.deepEqual(itemOrder(byDefault), itemOrder(await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: byDefault.shuffleSeed })));
+  assert.equal(byDefault.format, "diff_ast");
+  assert.ok(byDefault.items.every((item) => item.blocks[0].kind === "heading"));
+  assert.ok(byDefault.items.every((item) => item.blocks.some((block) => block.kind === "source" && block.content.includes("= 2;"))));
+
+  await assert.rejects(readSlice({ reviewId: inventory.reviewId, sliceId: "slice-999" }), /slice-999/);
+  await assert.rejects(readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: -5 }), /shuffleSeed/);
+
+  // 快照稳定：改写 / 删除 / 新增工作区文件后，readSlice 输出不变
+  write(repo, "alpha.ts", `${"export const alpha = 999;\n".repeat(50)}`);
+  rmSync(join(repo, "bravo.ts"));
+  write(repo, "charlie.ts", "totally different content\n");
+  write(repo, "latecomer.ts", "export const latecomer = 1;\n");
+  const afterEdit = await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: 7 });
+  assert.deepEqual(afterEdit, first, "工作区后续编辑不得污染已建账的切片");
+
+  // 快照确实落盘、只读，且登记在台账 repoSnapshots 中
+  const snapshotRoot = join(stateDir, `${inventory.reviewId}.snapshot`);
+  const snapshotFiles = walk(snapshotRoot);
+  assert.equal(snapshotFiles.length, 5);
+  for (const file of snapshotFiles) assert.equal(statSync(file).mode & 0o222, 0, `${file} 应为只读`);
+  const state = loadLedger(inventory.reviewId);
+  assert.equal(Object.keys(state.repoSnapshots).length, 5);
+  for (const name of names) {
+    const meta = state.repoSnapshots[canonicalFileKey({ repo, path: `${name}.ts` })];
+    assert.equal(meta?.lineCount, 1);
+    assert.ok(meta?.snapshotPath?.startsWith(snapshotRoot));
+  }
+});
+
+// ---- 4. 跨仓 blast radius：AST 过滤、零命中、repos 守卫、截断 ----
+
+test("blast_radius: 跨仓 rg 命中经 AST 剔除注释/字符串噪声，零命中返回空 callers，未登记 repos 抛错，maxMatchesPerSymbol 截断", async (t) => {
+  useStateDir(t);
+  const repoA = initRepo(makeTempDir(t, "cr-pack-repo-a-"));
+  const repoB = initRepo(makeTempDir(t, "cr-pack-repo-b-"));
+  write(repoA, "pricing.ts", "export function computeDiscount(price: number): number {\n  return price;\n}\n");
+  commitAll(repoA, "chore: repoA 基线");
+  write(repoB, "src/checkout.ts", [
+    "// TODO: 迁移完成后改为 computeDiscount(price, rate)", // 注释噪声
+    'export const label = "computeDiscount(price, rate)";', // 字符串噪声
+    "export function checkout(price: number): number {",
+    "  return computeDiscount(price, 1);", // 真实调用
+    "}",
+    "",
+  ].join("\n"));
+  write(repoB, "AGENTS.md", "# repoB\n");
+  commitAll(repoB, "chore: repoB 基线");
+
+  // repoA：签名变更（dirty）
+  write(repoA, "pricing.ts", "export function computeDiscount(price: number, rate: number): number {\n  return price * rate;\n}\n");
+  const inventory = await buildInventory({ repoPath: repoA, mode: "diff", relatedRepos: [repoB] });
+  assert.deepEqual(inventory.relatedRepos, [repoB]);
+  assert.ok(inventory.contextFiles.some((ref) => ref.repo === repoB && ref.path === "AGENTS.md"), "干净的关联仓应提供上下文文件");
+
+  const result = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"] });
+  assert.equal(result.reviewId, inventory.reviewId);
+  assert.deepEqual(result.reposSearched, [repoA, repoB]);
+  assert.equal(result.astFiltered, true);
+  assert.equal(result.symbols.length, 1);
+  const [symbol] = result.symbols;
+  assert.equal(symbol.name, "computeDiscount");
+  assert.deepEqual(symbol.sourceFile, { repo: repoA, path: "pricing.ts" });
+  assert.equal(symbol.signatureChanged, true);
+  assert.match(symbol.oldSignature ?? "", /price: number\)/);
+  assert.match(symbol.newSignature ?? "", /rate: number/);
+  assert.equal(symbol.totalRawMatches, 4, "repoA 定义 1 处 + repoB 注释/字符串/调用 3 处");
+  assert.ok(symbol.filteredOutNoiseCount >= 2, `应剔除注释与字符串噪声，实际 ${symbol.filteredOutNoiseCount}`);
+  assert.equal(symbol.filteredOutNoiseCount, 2);
+  assert.equal(symbol.truncatedMatches, false);
+  assert.equal(symbol.callers.length, 2);
+  const crossRepoCaller = symbol.callers.find((caller) => caller.fileRef.repo === repoB);
+  assert.deepEqual(crossRepoCaller?.fileRef, { repo: repoB, path: "src/checkout.ts" });
+  assert.equal(crossRepoCaller?.line, 4);
+  assert.match(crossRepoCaller?.enclosingSymbol ?? "", /checkout/);
+  assert.match(crossRepoCaller?.snippet, /computeDiscount\(price, 1\)/);
+  const definition = symbol.callers.find((caller) => caller.fileRef.repo === repoA);
+  assert.equal(definition?.fileRef.path, "pricing.ts");
+  assert.equal(definition?.line, 1);
+
+  // 以 sliceId 为符号来源：从切片内变更符号派生
+  const bySlice = await analyzeBlastRadius({ reviewId: inventory.reviewId, sliceId: inventory.slices[0].sliceId });
+  assert.ok(bySlice.symbols.some((item) => item.name === "computeDiscount" && item.signatureChanged));
+
+  // 零命中：rg 退出码 1 → 空 callers，不抛错
+  const zero = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["noSuchSymbolAnywhere"] });
+  assert.equal(zero.symbols.length, 1);
+  assert.deepEqual(zero.symbols[0].callers, []);
+  assert.equal(zero.symbols[0].totalRawMatches, 0);
+  assert.equal(zero.symbols[0].filteredOutNoiseCount, 0);
+  assert.equal(zero.symbols[0].truncatedMatches, false);
+
+  // repos 守卫：未登记路径（包括 "/"）直接抛错
+  await assert.rejects(analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], repos: ["/"] }), /未登记|越界/);
+  await assert.rejects(analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], repos: [repoA, "/tmp"] }), /未登记|越界/);
+  await assert.rejects(analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], repos: [] }), /repos/);
+  await assert.rejects(analyzeBlastRadius({ reviewId: inventory.reviewId }), /sliceId|symbols/);
+  await assert.rejects(analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], maxMatchesPerSymbol: 0 }), /maxMatchesPerSymbol/);
+
+  // 规范子集：只搜 repoB
+  const onlyB = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], repos: [repoB], includeGitHistory: true });
+  assert.deepEqual(onlyB.reposSearched, [repoB]);
+  assert.equal(onlyB.symbols[0].totalRawMatches, 3);
+  assert.equal(onlyB.symbols[0].callers.length, 1);
+  assert.ok(onlyB.gitHistory);
+  const historyKey = canonicalFileKey({ repo: repoB, path: "src/checkout.ts" });
+  assert.ok(Array.isArray(onlyB.gitHistory[historyKey]) && onlyB.gitHistory[historyKey].length >= 1, "includeGitHistory 应以 canonicalFileKey 为键");
+  assert.match(onlyB.gitHistory[historyKey][0], /^[0-9a-f]{7,}: /);
+
+  // 截断：maxMatchesPerSymbol: 1 → truncatedMatches 且 totalRawMatches 仍准确
+  const truncated = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"], maxMatchesPerSymbol: 1 });
+  assert.equal(truncated.symbols[0].truncatedMatches, true);
+  assert.equal(truncated.symbols[0].totalRawMatches, 4);
+  assert.equal(truncated.symbols[0].callers.length, 1);
+
+  await assert.rejects(analyzeBlastRadius({ reviewId: "r-no-such-review", symbols: ["computeDiscount"] }), /台账|review/);
+});
+
+// ---- 5. 增量复审：sinceReviewId 仅基于 committed review ----
+
+test("inventory: sinceReviewId 以上次 headCommit 为 base、仅含新变更并继承 finding；无新变更返回空清单；dirty review 明确报错", async (t) => {
+  const stateDir = useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-incremental-"));
+  write(repo, "a.ts", "export function alpha(): number {\n  return 1;\n}\n");
+  const commit1 = commitAll(repo, "chore: 第一个提交");
+
+  // 第一次：committed review（根提交 → 对空树 diff）
+  const first = await buildInventory({ repoPath: repo, mode: "diff" });
+  assert.equal(first.isWorkingTree, false);
+  assert.equal(first.headCommit, commit1);
+  assert.deepEqual(first.files.map((file) => file.fileRef.path), ["a.ts"]);
+  const submitted = await submitCandidates(first.reviewId, {
+    passId: "pass-1",
+    findings: [{ file: "a.ts", startLine: 1, endLine: 1, title: "alpha 返回值可疑", category: "logic", severity: "medium", description: "固定返回 1", evidence: "return 1;" }],
+  });
+  assert.equal(submitted.accepted.length, 1);
+  const findingId = submitted.accepted[0].findingId;
+
+  // 第二次：commit 2 之后基于 sinceReviewId 增量复审
+  write(repo, "a.ts", "export function alpha(): number {\n  return 2;\n}\n");
+  write(repo, "b.ts", "export const beta = 1;\n");
+  const commit2 = commitAll(repo, "feat: 第二个提交");
+  const second = await buildInventory({ repoPath: repo, mode: "diff", sinceReviewId: first.reviewId });
+  assert.equal(second.sinceReviewId, first.reviewId);
+  assert.equal(second.baseRef, commit1, "增量复审的 base 必须是上次登记的 headCommit");
+  assert.equal(second.headCommit, commit2);
+  assert.equal(second.isWorkingTree, false);
+  assert.deepEqual(second.files.map((file) => file.fileRef.path), ["a.ts", "b.ts"]);
+  assert.equal(second.coverage.total, 2);
+  assert.equal(second.inheritedFindings?.length, 1);
+  assert.equal(second.inheritedFindings[0].findingId, findingId, "继承保留原 findingId");
+  assert.equal(second.inheritedFindings[0].reviewId, second.reviewId);
+  assert.equal(second.inheritedFindings[0].sourceReviewId, first.reviewId);
+  assert.equal(second.inheritedFindings[0].inheritedStatus, "open");
+  assert.deepEqual(loadLedger(second.reviewId).inheritedFindings, second.inheritedFindings);
+  const secondSlice = await readSlice({ reviewId: second.reviewId, sliceId: second.slices[0].sliceId });
+  assert.ok(secondSlice.items.some((item) => item.fileRef.path === "a.ts" && item.blocks.some((block) => block.content.includes("return 2;"))));
+  assert.equal(loadLedger(second.reviewId).repoHeadCommits[repo], commit2);
+
+  // 第三次：没有新提交 → 空清单（不做 clean 回退），仍继承未解决 finding
+  const third = await buildInventory({ repoPath: repo, mode: "diff", sinceReviewId: second.reviewId });
+  assert.equal(third.baseRef, commit2);
+  assert.equal(third.headCommit, commit2);
+  assert.deepEqual(third.files, []);
+  assert.deepEqual(third.slices, []);
+  assert.deepEqual(third.coverage, { total: 0, scanned: 0, skipped: 0, pending: 0, pendingTargets: [] });
+  assert.equal(third.totalChangedLines, 0);
+  assert.equal(third.totalEstimatedTokens, 0);
+  assert.equal(third.recommendedStrategy.autoContracted, true);
+  assert.equal(third.inheritedFindings?.length, 1);
+  assert.equal(third.inheritedFindings[0].findingId, findingId);
+  assert.equal(third.inheritedFindings[0].sourceReviewId, second.reviewId);
+  assert.deepEqual(third.contextFiles, second.contextFiles);
+  await assert.rejects(readSlice({ reviewId: third.reviewId, sliceId: "slice-1" }), /slice-1/);
+
+  // dirty review 作为 sinceReviewId → 明确报错，且不产生新台账
+  write(repo, "a.ts", "export function alpha(): number {\n  return 3;\n}\n");
+  const dirty = await buildInventory({ repoPath: repo, mode: "diff" });
+  assert.equal(dirty.isWorkingTree, true);
+  assert.equal(dirty.baseRef, "HEAD");
+  const before = ledgerFiles(stateDir);
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", sinceReviewId: dirty.reviewId }), /提交|工作区|dirty/);
+  assert.deepEqual(ledgerFiles(stateDir), before, "被拒绝的增量复审不得落盘新台账");
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", sinceReviewId: "r-missing" }), /台账|r-missing/);
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "nope" }), /mode/);
+  await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", effort: "ultra" }), /effort/);
+});

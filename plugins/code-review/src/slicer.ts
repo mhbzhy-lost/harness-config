@@ -1,0 +1,1080 @@
+/**
+ * `plugins/code-review/src/slicer.ts` — AST 短窗口切片器（Task 5）。
+ *
+ * 职责：
+ * - `buildInventory`：解析评审范围（diff / audit 叠加层）、读取新旧内容并做 AST 分析（变更符号、风险标签、
+ *   hunk → 完整语法单元扩展），把每个文件展开为可独立渲染的原子块，按**实际待输出文本**估算 token 做预算装箱；
+ *   单文件超出 `maxSliceTokens` 时拆分为有序 `partId`（`${path}#part${k}`），每个 partId 在 coverage 中独立登记；
+ * - `readSlice`：按 `shuffleSeed`（Mulberry32 + Fisher-Yates）确定性重排切片条目，从 dirty 快照 / committed git blob
+ *   渲染内容，返回前再次执行 token 上限保护（单块超限截断并标 `truncated: true`）；
+ * - `deterministicShuffle`：可复现洗牌，供多路 Detector 以不同阅读顺序覆盖同一批切片。
+ *
+ * 快照一致性：
+ * - dirty review（`isWorkingTree`）：`buildInventory` 时把每个受审文件的内容经 `saveSnapshotFile` 落为只读快照，
+ *   `readSlice` 只读快照，不受后续工作区编辑影响；
+ * - committed review：从登记的 `headCommit`（deleted 文件为 `baseRef`）blob 读取；
+ * - 切片的渲染计划（hunk 扩展区间、分片、各块行号）落在 `<stateDir>/<reviewId>.plan.json`，与台账同生命周期。
+ *
+ * 约束：仅使用 Node >= 22.18.0 erasable TypeScript；外部进程只经 git.ts 的 `runExecFile`（execFileSync 参数数组）；
+ * 不重复实现 types / ast / git / ledger 已有能力，只做编排。
+ */
+
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+
+import {
+  DEFAULT_MAX_LINES_PER_HUNK,
+  EFFORT_LEVELS,
+  REVIEW_MODES,
+  SLICE_FORMATS,
+  SMALL_FILE_FULL_LINES,
+  buildPartId,
+  canonicalFileKey,
+  canonicalRepoRoot,
+  clampMaxSliceTokens,
+  deriveShuffleSeeds,
+  estimateTokens,
+  planRecommendedStrategy,
+  setupHintFor,
+  type AstMode,
+  type AstRuntimeStatus,
+  type ChangedSymbolInfo,
+  type CoordinateSpace,
+  type CoverageEntry,
+  type DiffHunk,
+  type EffortLevel,
+  type ExpandedRange,
+  type FallbackReason,
+  type FileChangeStatus,
+  type FileRef,
+  type InheritedFinding,
+  type InventoryParams,
+  type InventoryResult,
+  type LedgerState,
+  type RiskTag,
+  type SliceBlock,
+  type SliceBlockKind,
+  type SliceFormat,
+  type SliceItem,
+  type SlicePartRef,
+  type SliceResult,
+  type SliceSummary,
+  type SnapshotFileMeta,
+  type StoredFinding,
+  type SymbolInfo,
+} from "./types.ts";
+import { analyzeChangedSymbols, expandHunksToAstRanges, extractSymbols, getAstRuntimeStatus } from "./ast.ts";
+import {
+  discoverContextFiles,
+  isBinaryBuffer,
+  listAuditFiles,
+  listDiffFiles,
+  parseFileDiffHunks,
+  readFileAtRef,
+  resolveGitRefs,
+  runExecFile,
+  type DiffFileEntry,
+  type GitRefs,
+  type ListOptions,
+} from "./git.ts";
+import { assertValidReviewId, createLedger, getStateDir, loadLedger, readSnapshotFile, saveSnapshotFile, summarizeCoverage } from "./ledger.ts";
+
+// ---------------------------------------------------------------------------
+// 常量与类型
+// ---------------------------------------------------------------------------
+
+/** 装箱时为 heading 预留的 token 上限估计（分组后再按实际 heading 精确校验）。 */
+const HEADING_TOKEN_RESERVE = 64;
+/** 单文件变更行数（added + deleted）达到该值即标 `large_change`（= 两倍 hunk 扩展上限，此时单 hunk 的 AST 扩展必被截断）。 */
+const LARGE_CHANGE_LINES = DEFAULT_MAX_LINES_PER_HUNK * 2;
+const PLAN_SCHEMA_VERSION = 1;
+const RISK_TAG_ORDER: readonly RiskTag[] = ["signature_change", "new_file", "deleted_file", "renamed", "binary", "large_change"];
+
+export interface ReadSliceParams {
+  reviewId: string;
+  sliceId: string;
+  /** 32 位非负整数；缺省为 `deriveShuffleSeeds(reviewId, 1)[0]`。 */
+  shuffleSeed?: number;
+  /** 默认 true：文件 <= SMALL_FILE_FULL_LINES 时以整文件带行号源码替代 hunk 扩展块。 */
+  includeFullFileIfSmall?: boolean;
+  /** 默认使用切片原生格式；"skeleton" / "full" 按需覆盖渲染（在各 part 的行范围内）。 */
+  format?: SliceFormat;
+}
+
+/** `buildInventory` 的 files[] 实际形态：在 InventoryFile 之上透传 rename 旧路径与文件级 signatureChanged。 */
+export interface InventoryFileDetails extends InventoryFile {
+  /** rename（含 rename+修改）的旧路径，与 `oldFileRef.path` 一致。 */
+  oldPath?: string;
+  /** 文件级汇总：任一 changedSymbol 的签名发生变化。 */
+  signatureChanged: boolean;
+}
+
+export interface InventoryDetails extends InventoryResult {
+  files: InventoryFileDetails[];
+}
+
+/** 可独立渲染的最小块：source 块按行从内容渲染，其余块自带完整文本。 */
+interface Atom {
+  kind: SliceBlockKind;
+  /** 所在 coordinateSpace 下的 1-based 闭区间行号。 */
+  startLine: number;
+  endLine: number;
+  text: string;
+  /** 可按行切分的块（source / diff）：text 各行对应的源码行号；缺省表示不可切分。 */
+  lineMap?: number[];
+  signature?: string;
+  truncated?: boolean;
+}
+
+interface PlanBlock {
+  kind: SliceBlockKind;
+  startLine: number;
+  endLine: number;
+  /** diff / skeleton / note / heading 的完整文本；source 块缺省（读取时按行渲染）。 */
+  text?: string;
+  signature?: string;
+  truncated?: boolean;
+}
+
+interface PlanPart {
+  partId: string;
+  sliceId: string;
+  startLine: number;
+  endLine: number;
+  /** heading + 正文块的 token 估算之和（装箱依据）。 */
+  tokens: number;
+  blocks: PlanBlock[];
+}
+
+interface PlanFile {
+  fileRef: FileRef;
+  oldFileRef?: FileRef;
+  status: FileChangeStatus;
+  coordinateSpace: CoordinateSpace;
+  nativeFormat: SliceFormat;
+  astMode: AstMode;
+  fallbackReason?: FallbackReason;
+  lineCount: number;
+  sha256: string;
+  /** 变更文件的 hunk → AST 区间（`includeFullFileIfSmall: false` 时替代整文件块）。 */
+  ranges: ExpandedRange[];
+  /** 原子块已按整文件渲染（文件 <= SMALL_FILE_FULL_LINES 或无 hunk 可扩展）。 */
+  wholeFile: boolean;
+  parts: PlanPart[];
+}
+
+/** 切片渲染计划（`<stateDir>/<reviewId>.plan.json`），readSlice 据此确定性重放。 */
+interface SlicePlan {
+  schemaVersion: typeof PLAN_SCHEMA_VERSION;
+  reviewId: string;
+  repoPath: string;
+  maxSliceTokens: number;
+  files: PlanFile[];
+}
+
+type InventoryEntry = DiffFileEntry & { changed: boolean };
+
+interface FileContents {
+  newContent: string | null;
+  oldContent: string | null;
+  newSha256?: string;
+  oldSha256?: string;
+}
+
+/** 建账阶段的文件视图：PlanFile 之外附带到账字段与渲染所需的临时数据。 */
+interface PreparedFile {
+  plan: PlanFile;
+  entry: InventoryEntry;
+  isBinary: boolean;
+  /** 切片坐标空间下的内容（deleted → 旧内容）。 */
+  content: string | null;
+  changedSymbols: ChangedSymbolInfo[];
+  symbolCount: number;
+  riskTags: RiskTag[];
+  hunks: DiffHunk[];
+  hunkBodies: string[];
+  symbols: SymbolInfo[];
+  atoms: Atom[];
+}
+
+// ---------------------------------------------------------------------------
+// 确定性洗牌：Mulberry32 + Fisher-Yates
+// ---------------------------------------------------------------------------
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function assertShuffleSeed(seed: number): number {
+  if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) {
+    throw new Error(`shuffleSeed 必须是 32 位非负整数: ${seed}`);
+  }
+  return seed >>> 0;
+}
+
+/** 以 seed 确定性地洗牌（返回副本，不修改入参）；同 seed 永远得到同一排列。 */
+export function deterministicShuffle<T>(items: readonly T[], seed: number): T[] {
+  const result = [...items];
+  const random = mulberry32(assertShuffleSeed(seed));
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+function sha256Hex(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function newReviewId(): string {
+  return `r-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+}
+
+function splitLines(text: string): string[] {
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function sortTags(tags: Iterable<RiskTag>): RiskTag[] {
+  const present = new Set(tags);
+  return RISK_TAG_ORDER.filter((tag) => present.has(tag));
+}
+
+function gutterWidth(lineCount: number): number {
+  return String(Math.max(1, lineCount)).length;
+}
+
+/** 带行号前缀渲染 `[from, to]` 闭区间。 */
+function renderNumbered(lines: string[], from: number, to: number, width: number): string {
+  const out: string[] = [];
+  for (let n = from; n <= to && n <= lines.length; n += 1) out.push(`${String(n).padStart(width)}| ${lines[n - 1] ?? ""}`);
+  return out.join("\n");
+}
+
+function headingText(file: Pick<PlanFile, "fileRef" | "status">, partId: string, startLine: number, endLine: number): string {
+  return `### ${basename(file.fileRef.repo)}/${partId} [${file.status}] L${startLine}-L${endLine}`;
+}
+
+function normalizeRelatedRepos(repos: readonly string[] | undefined, repoPath: string): string[] {
+  const out: string[] = [];
+  for (const repo of repos ?? []) {
+    if (typeof repo !== "string" || repo.trim() === "") throw new Error("relatedRepos 含空项");
+    const canonical = canonicalRepoRoot(repo);
+    if (canonical !== repoPath && !out.includes(canonical)) out.push(canonical);
+  }
+  return out;
+}
+
+function intersects(startA: number, endA: number, startB: number, endB: number): boolean {
+  return startA <= endB && startB <= endA;
+}
+
+/** hunk 在新侧的变更行区间（无新侧行时退化为 newStart 单点）。 */
+function hunkNewRange(hunk: DiffHunk): [number, number] {
+  return hunk.newLines === 0 ? [hunk.newStart, hunk.newStart] : [hunk.newStart, hunk.newStart + hunk.newLines - 1];
+}
+
+function atomTokens(atom: Atom): number {
+  return estimateTokens(atom.text);
+}
+
+// ---------------------------------------------------------------------------
+// 原子块构造与预算切分
+// ---------------------------------------------------------------------------
+
+function sourceAtom(lines: string[], from: number, to: number, width: number, signature?: string, truncated?: boolean): Atom {
+  const lineMap: number[] = [];
+  for (let n = from; n <= to; n += 1) lineMap.push(n);
+  return {
+    kind: "source",
+    startLine: from,
+    endLine: Math.max(from, to),
+    text: renderNumbered(lines, from, to, width),
+    lineMap,
+    ...(signature !== undefined ? { signature } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+function textAtom(kind: SliceBlockKind, startLine: number, endLine: number, text: string, signature?: string): Atom {
+  return { kind, startLine, endLine, text, ...(signature !== undefined ? { signature } : {}) };
+}
+
+/** 把 rawDiff 按 `@@` 头切成与 hunks 一一对应的 hunk 正文（含 @@ 行）；数量不一致时返回空以退化为仅源码块。 */
+function splitHunkBodies(rawDiff: string, hunks: DiffHunk[]): string[] {
+  const groups: string[][] = [];
+  for (const line of splitLines(rawDiff)) {
+    if (line.startsWith("@@")) groups.push([line]);
+    else if (groups.length > 0) groups[groups.length - 1].push(line);
+  }
+  return groups.length === hunks.length ? groups.map((group) => group.join("\n")) : [];
+}
+
+/** unified hunk 正文各行的 new 侧行号（`-` 行映射到其所在位置，并夹在 hunk 新侧范围内）。 */
+function diffLineMap(body: string, hunk: DiffHunk): number[] {
+  const first = hunk.newStart;
+  const last = Math.max(first, hunkNewRange(hunk)[1]);
+  let newLine = first;
+  return splitLines(body).map((line) => {
+    if (line.startsWith("+") || line.startsWith(" ")) {
+      const mapped = Math.min(Math.max(newLine, first), last);
+      newLine += 1;
+      return mapped;
+    }
+    return Math.min(Math.max(newLine, first), last);
+  });
+}
+
+/** 超出预算的可切分原子块按行切成若干块（每块 <= budget；单行本身超限时独立成块，交由 readSlice 上限保护截断）。 */
+function chunkAtom(atom: Atom, budget: number): Atom[] {
+  if (estimateTokens(atom.text) <= budget || !atom.lineMap) return [atom];
+  const textLines = atom.text.split("\n");
+  const chunks: Atom[] = [];
+  let currentLines: string[] = [];
+  let currentMap: number[] = [];
+  let currentTokens = 0;
+  const flush = () => {
+    if (currentLines.length === 0) return;
+    const startLine = currentMap[0];
+    chunks.push({ ...atom, startLine, endLine: Math.max(startLine, currentMap[currentMap.length - 1]), text: currentLines.join("\n"), lineMap: currentMap });
+    currentLines = [];
+    currentMap = [];
+    currentTokens = 0;
+  };
+  for (let index = 0; index < textLines.length; index += 1) {
+    const tokens = estimateTokens(textLines[index]);
+    if (currentLines.length > 0 && currentTokens + tokens > budget) flush();
+    currentLines.push(textLines[index]);
+    currentMap.push(atom.lineMap[index]);
+    currentTokens += tokens;
+  }
+  flush();
+  return chunks;
+}
+
+/** source 块只存行号（读取时按内容渲染），其余块落完整文本。 */
+function toPlanBlock(atom: Atom): PlanBlock {
+  const common = { kind: atom.kind, startLine: atom.startLine, endLine: atom.endLine };
+  const extras = {
+    ...(atom.signature !== undefined ? { signature: atom.signature } : {}),
+    ...(atom.truncated ? { truncated: true } : {}),
+  };
+  return atom.kind === "source" ? { ...common, ...extras } : { ...common, text: atom.text, ...extras };
+}
+
+// ---------------------------------------------------------------------------
+// buildInventory：范围收集与内容读取
+// ---------------------------------------------------------------------------
+
+/** 收集评审范围内的文件：diff 文件 + （audit 模式）磁盘上其余未变更文件（status 记为 "modified"、0/0 行）。 */
+function collectEntries(repoPath: string, refs: GitRefs, mode: InventoryParams["mode"], listOptions: ListOptions): InventoryEntry[] {
+  const entries: InventoryEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of listDiffFiles(repoPath, refs, listOptions)) {
+    seen.add(entry.path);
+    entries.push({ ...entry, changed: true });
+  }
+  if (mode === "audit") {
+    for (const file of listAuditFiles(repoPath, listOptions)) {
+      if (seen.has(file.path)) continue;
+      entries.push({ path: file.path, status: "modified", addedLines: 0, deletedLines: 0, isBinary: file.isBinary, changed: false });
+    }
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+  return entries;
+}
+
+/** 读取新旧两侧内容：dirty 读磁盘 / HEAD blob，committed 读 headCommit / baseRef blob；任一侧含 NUL 即按 binary 处理。 */
+function loadFileContents(repoPath: string, refs: GitRefs, entry: InventoryEntry): FileContents & { isBinary: boolean } {
+  if (entry.isBinary) return { newContent: null, oldContent: null, isBinary: true };
+  const newBuffer = readFileAtRef(repoPath, entry.path, refs.isWorkingTree ? null : refs.headCommit);
+  const oldBuffer = entry.changed ? readFileAtRef(repoPath, entry.oldPath ?? entry.path, refs.baseRef) : null;
+  if ((newBuffer !== null && isBinaryBuffer(newBuffer)) || (oldBuffer !== null && isBinaryBuffer(oldBuffer))) {
+    return { newContent: null, oldContent: null, isBinary: true };
+  }
+  const newContent = newBuffer?.toString("utf8") ?? null;
+  const oldContent = oldBuffer?.toString("utf8") ?? null;
+  return {
+    newContent,
+    oldContent,
+    isBinary: false,
+    ...(newContent !== null ? { newSha256: sha256Hex(newContent) } : {}),
+    ...(oldContent !== null ? { oldSha256: sha256Hex(oldContent) } : {}),
+  };
+}
+
+async function prepareFile(
+  repoPath: string,
+  refs: GitRefs,
+  entry: InventoryEntry,
+  contents: FileContents & { isBinary: boolean },
+  astRuntimeStatus: AstRuntimeStatus,
+): Promise<PreparedFile> {
+  const fileRef: FileRef = { repo: repoPath, path: entry.path };
+  const oldFileRef = entry.oldPath !== undefined ? { repo: repoPath, path: entry.oldPath } : undefined;
+  const deleted = entry.changed && entry.status === "deleted";
+  const coordinateSpace: CoordinateSpace = deleted ? "old" : "new";
+  const riskTags: RiskTag[] = [];
+  if (entry.status === "added" || entry.status === "untracked") riskTags.push("new_file");
+  if (deleted) riskTags.push("deleted_file");
+  if (entry.status === "renamed") riskTags.push("renamed");
+  if (entry.addedLines + entry.deletedLines >= LARGE_CHANGE_LINES) riskTags.push("large_change");
+
+  if (contents.isBinary) {
+    const blob = readFileAtRef(repoPath, entry.path, refs.isWorkingTree ? null : refs.headCommit);
+    const runtime = { astMode: astRuntimeStatus.astMode, ...(astRuntimeStatus.fallbackReason ? { fallbackReason: astRuntimeStatus.fallbackReason } : {}) };
+    return {
+      plan: {
+        fileRef,
+        ...(oldFileRef ? { oldFileRef } : {}),
+        status: entry.status,
+        coordinateSpace,
+        nativeFormat: "full",
+        ...runtime,
+        lineCount: 0,
+        sha256: blob ? sha256Hex(blob) : "",
+        ranges: [],
+        wholeFile: false,
+        parts: [],
+      },
+      entry,
+      isBinary: true,
+      content: null,
+      changedSymbols: [],
+      symbolCount: 0,
+      riskTags: sortTags([...riskTags, "binary"]),
+      hunks: [],
+      hunkBodies: [],
+      symbols: [],
+      atoms: [],
+    };
+  }
+
+  const content = deleted ? contents.oldContent : contents.newContent;
+  if (content === null) {
+    throw new Error(`无法读取文件内容: ${canonicalFileKey(fileRef)}（${deleted ? "baseRef 旧 blob 缺失" : "head / 工作区内容缺失"}）`);
+  }
+  const lineCount = splitLines(content).length;
+  const path = entry.path;
+
+  const changed = entry.changed
+    ? await analyzeChangedSymbols(path, contents.oldContent, deleted ? null : contents.newContent, [])
+    : { astMode: astRuntimeStatus.astMode, ...(astRuntimeStatus.fallbackReason ? { fallbackReason: astRuntimeStatus.fallbackReason } : {}), changedSymbols: [] };
+  const changedSymbols = changed.changedSymbols;
+  if (changedSymbols.some((symbol) => symbol.signatureChanged)) riskTags.push("signature_change");
+
+  // 变更文件：hunk → 完整 AST 节点扩展（added / untracked / deleted 直接输出整文件，无需 hunk）
+  const needsHunks = entry.changed && !deleted && entry.status !== "added" && entry.status !== "untracked";
+  let hunks: DiffHunk[] = [];
+  let hunkBodies: string[] = [];
+  let ranges: ExpandedRange[] = [];
+  if (needsHunks) {
+    const parsed = parseFileDiffHunks(repoPath, entry, refs);
+    hunks = parsed.hunks;
+    hunkBodies = splitHunkBodies(parsed.rawDiff, hunks);
+    if (hunks.length > 0) ranges = (await expandHunksToAstRanges(path, content, hunks)).ranges;
+  }
+
+  const small = lineCount <= SMALL_FILE_FULL_LINES;
+  // added / untracked / deleted 的 changedSymbols 已枚举全部符号，无需再解析一遍；未变更文件与带 hunk 的变更文件需要完整符号表
+  const needsSymbols = !entry.changed || hunks.length > 0;
+  const symbols = needsSymbols ? (await extractSymbols(path, content)).symbols : [];
+  const symbolCount = needsSymbols ? symbols.length : changedSymbols.length;
+
+  let nativeFormat: SliceFormat;
+  let wholeFile: boolean;
+  if (hunks.length > 0) {
+    // 修改 / rename+修改：diff hunk + AST 扩展块；小文件直接以整文件源码替代扩展块
+    nativeFormat = "diff_ast";
+    wholeFile = small;
+  } else if (!entry.changed || entry.status === "renamed") {
+    // 未变更文件 / 纯 rename：小文件整文件，大文件签名级摘要
+    nativeFormat = small ? "full" : "skeleton";
+    wholeFile = small;
+  } else {
+    // added / untracked / deleted：全部内容都是审查对象，整文件输出
+    nativeFormat = "full";
+    wholeFile = true;
+  }
+
+  return {
+    plan: {
+      fileRef,
+      ...(oldFileRef ? { oldFileRef } : {}),
+      status: entry.status,
+      coordinateSpace,
+      nativeFormat,
+      astMode: changed.astMode,
+      ...(changed.fallbackReason ? { fallbackReason: changed.fallbackReason } : {}),
+      lineCount,
+      sha256: deleted ? contents.oldSha256 ?? "" : contents.newSha256 ?? "",
+      ranges,
+      wholeFile,
+      parts: [],
+    },
+    entry,
+    isBinary: false,
+    content,
+    changedSymbols,
+    symbolCount,
+    riskTags: sortTags(riskTags),
+    hunks,
+    hunkBodies,
+    symbols,
+    atoms: [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// buildInventory：原子块、分片与装箱
+// ---------------------------------------------------------------------------
+
+/** 按文件原生格式生成原子块：说明性 note → diff hunk + AST 扩展源码 / 整文件 / 签名级骨架。 */
+function buildAtoms(file: PreparedFile): Atom[] {
+  const { plan } = file;
+  const atoms: Atom[] = [];
+  const lines = splitLines(file.content ?? "");
+  const width = gutterWidth(plan.lineCount);
+  const whole = () => sourceAtom(lines, 1, plan.lineCount, width);
+
+  if (plan.status === "deleted") atoms.push(textAtom("note", 1, plan.lineCount, `文件已删除：以下为 baseRef 旧内容（old 坐标空间，共 ${plan.lineCount} 行）`));
+  if (plan.oldFileRef) atoms.push(textAtom("note", 1, plan.lineCount, `renamed from ${plan.oldFileRef.path}`));
+  if (!file.entry.changed) atoms.push(textAtom("note", 1, plan.lineCount, "audit 叠加层：未变更文件，仅输出整文件 / 签名级摘要"));
+  if (plan.fallbackReason) {
+    const hint = setupHintFor(plan.fallbackReason);
+    atoms.push(textAtom("note", 1, plan.lineCount, `AST 降级（${plan.fallbackReason}）${hint ? `：${hint}` : ""}`));
+  }
+
+  if (plan.nativeFormat === "full") {
+    atoms.push(whole());
+    return atoms;
+  }
+
+  if (plan.nativeFormat === "skeleton") {
+    if (file.symbols.length === 0) atoms.push(textAtom("note", 1, plan.lineCount, `无可提取的符号（${plan.fallbackReason ?? `astMode=${plan.astMode}`}）`));
+    for (const symbol of file.symbols) {
+      atoms.push(textAtom("skeleton", symbol.startLine, symbol.endLine, `L${symbol.startLine}-L${symbol.endLine} ${symbol.signature}`));
+    }
+    return atoms;
+  }
+
+  // diff_ast：按 hunk 顺序输出 diff 块，并紧跟其覆盖的 AST 扩展块；未与任何 hunk 相交的扩展块最后补齐
+  const emitted = new Set<number>();
+  const emitRangesFor = (hunk: DiffHunk) => {
+    const [start, end] = hunkNewRange(hunk);
+    plan.ranges.forEach((range, index) => {
+      if (emitted.has(index) || !intersects(range.startLine, range.endLine, start, end)) return;
+      emitted.add(index);
+      atoms.push(sourceAtom(lines, range.startLine, range.endLine, width, range.signature, range.truncated));
+    });
+  };
+  file.hunks.forEach((hunk, index) => {
+    const body = file.hunkBodies[index];
+    if (body !== undefined) {
+      const lineMap = diffLineMap(body, hunk);
+      const startLine = Math.min(...lineMap);
+      atoms.push({ kind: "diff", startLine, endLine: Math.max(startLine, lineMap[lineMap.length - 1]), text: body, lineMap });
+    }
+    emitRangesFor(hunk);
+  });
+  plan.ranges.forEach((range, index) => {
+    if (emitted.has(index)) return;
+    emitted.add(index);
+    atoms.push(sourceAtom(lines, range.startLine, range.endLine, width, range.signature, range.truncated));
+  });
+  if (plan.wholeFile) atoms.push(whole());
+  return atoms;
+}
+
+/**
+ * 单文件分片：原子块先按 `partBudget` 切成行有界的块，再贪心分组为有序 part；
+ * 分组后用实际 heading 精确校验，超出 `maxSliceTokens` 时把末尾块让给下一个 part。多于一个 part 时编号为 `${path}#part${k}`。
+ */
+function buildParts(file: PreparedFile, partBudget: number, maxSliceTokens: number): PlanPart[] {
+  const chunks = file.atoms.flatMap((atom) => chunkAtom(atom, partBudget));
+  const groups: Atom[][] = [];
+  let current: Atom[] = [];
+  let currentTokens = 0;
+  for (const chunk of chunks) {
+    const tokens = atomTokens(chunk);
+    if (current.length > 0 && currentTokens + tokens > partBudget) {
+      groups.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(chunk);
+    currentTokens += tokens;
+  }
+  if (current.length > 0 || groups.length === 0) groups.push(current);
+
+  const headingFor = (index: number, group: readonly Atom[]): { text: string; tokens: number; startLine: number; endLine: number } => {
+    // partId 形态取决于最终分组数：拆分循环内按当前分组数估算，最终 map 时再按最终分组数精确重算
+    const partId = groups.length > 1 ? buildPartId(file.plan.fileRef.path, index + 1) : file.plan.fileRef.path;
+    const startLine = Math.min(...group.map((atom) => atom.startLine));
+    const endLine = Math.max(...group.map((atom) => atom.endLine));
+    const text = headingText(file.plan, partId, startLine, endLine);
+    return { text, tokens: estimateTokens(text), startLine, endLine };
+  };
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index];
+    while (group.length > 1 && headingFor(index, group).tokens + group.reduce((sum, atom) => sum + atomTokens(atom), 0) > maxSliceTokens) {
+      const moved = group.pop() as Atom;
+      groups[index + 1] = [moved, ...(groups[index + 1] ?? [])];
+    }
+  }
+
+  const multi = groups.length > 1;
+  return groups.map((group, index) => {
+    const partId = multi ? buildPartId(file.plan.fileRef.path, index + 1) : file.plan.fileRef.path;
+    const { text, tokens, startLine, endLine } = headingFor(index, group);
+    const heading: PlanBlock = { kind: "heading", startLine, endLine, text };
+    return { partId, sliceId: "", startLine, endLine, tokens: tokens + group.reduce((sum, atom) => sum + atomTokens(atom), 0), blocks: [heading, ...group.map(toPlanBlock)] };
+  });
+}
+
+interface SliceBin {
+  format: SliceFormat;
+  parts: PlanPart[];
+  owners: PreparedFile[];
+  tokens: number;
+  riskTags: RiskTag[];
+  truncated: boolean;
+}
+
+/** 跨文件 first-fit 装箱（按原生格式分组）：part 按文件顺序进入首个有余量的切片，同文件 part 的切片序单调不减。 */
+function packSlices(files: readonly PreparedFile[], maxSliceTokens: number): SliceSummary[] {
+  const bins: SliceBin[] = [];
+  for (const file of files) {
+    for (const part of file.plan.parts) {
+      let bin = bins.find((candidate) => candidate.format === file.plan.nativeFormat && candidate.tokens + part.tokens <= maxSliceTokens);
+      if (!bin) {
+        bin = { format: file.plan.nativeFormat, parts: [], owners: [], tokens: 0, riskTags: [], truncated: false };
+        bins.push(bin);
+      }
+      bin.parts.push(part);
+      bin.owners.push(file);
+      bin.tokens += part.tokens;
+      for (const tag of file.riskTags) if (!bin.riskTags.includes(tag)) bin.riskTags.push(tag);
+      if (part.blocks.some((block) => block.truncated)) bin.truncated = true;
+    }
+  }
+  return bins.map((bin, index) => {
+    const sliceId = `slice-${index + 1}`;
+    const parts: SlicePartRef[] = [];
+    let lineCount = 0;
+    bin.parts.forEach((part, partIndex) => {
+      part.sliceId = sliceId;
+      parts.push({ sliceId, fileRef: bin.owners[partIndex].plan.fileRef, partId: part.partId });
+      lineCount += part.endLine - part.startLine + 1;
+    });
+    return { sliceId, parts, format: bin.format, estimatedTokens: bin.tokens, lineCount, riskTags: sortTags(bin.riskTags), truncated: bin.truncated };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// buildInventory：继承、上下文与计划落盘
+// ---------------------------------------------------------------------------
+
+function inheritFindings(previous: LedgerState, reviewId: string): InheritedFinding[] {
+  const inherited: InheritedFinding[] = [];
+  const seen = new Set<string>();
+  const carry = (finding: StoredFinding) => {
+    if (seen.has(finding.findingId)) return;
+    seen.add(finding.findingId);
+    inherited.push({ ...finding, reviewId, sourceReviewId: previous.reviewId, inheritedStatus: "open" });
+  };
+  for (const finding of previous.findings) if (finding.verificationStatus !== "rejected_false_positive") carry(finding);
+  for (const item of previous.inheritedFindings) {
+    if (item.inheritedStatus !== "open") continue;
+    const { sourceReviewId: _source, inheritedStatus: _status, resolutionReason: _reason, ...base } = item;
+    carry(base as StoredFinding);
+  }
+  return inherited;
+}
+
+/** 关联仓仅在全部变更已提交（或非 git 目录）时才提供上下文文件，避免把未提交的约束文本当作基线。 */
+function isCleanOrNonGit(repo: string): boolean {
+  const result = runExecFile("git", ["status", "--porcelain", "--untracked-files=normal", "--", "."], repo, { allowExitCodes: [0, 128] });
+  return result.exitCode !== 0 || result.stdout.length === 0;
+}
+
+function recordRepoHeadCommits(repoPath: string, refs: GitRefs, relatedRepos: readonly string[]): Record<string, string> {
+  const heads: Record<string, string> = { [repoPath]: refs.headCommit };
+  for (const repo of relatedRepos) {
+    const result = runExecFile("git", ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], repo, { allowExitCodes: [0, 1, 128] });
+    const sha = result.stdout.trim();
+    if (result.exitCode === 0 && /^[0-9a-f]{40}$/.test(sha)) heads[repo] = sha;
+  }
+  return heads;
+}
+
+function planPath(reviewId: string): string {
+  return join(getStateDir(), `${reviewId}.plan.json`);
+}
+
+function savePlan(plan: SlicePlan): void {
+  const target = planPath(plan.reviewId);
+  mkdirSync(getStateDir(), { recursive: true });
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(plan)}\n`, { mode: 0o600 });
+  renameSync(tmp, target);
+}
+
+function loadPlan(reviewId: string): SlicePlan {
+  const path = planPath(reviewId);
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`切片计划不存在: ${path}（请重新执行 code_review_inventory）`);
+    throw error;
+  }
+  let plan: SlicePlan;
+  try {
+    plan = JSON.parse(raw) as SlicePlan;
+  } catch (error) {
+    throw new Error(`切片计划损坏（JSON 解析失败）: ${path}: ${(error as Error).message}`);
+  }
+  if (!plan || plan.schemaVersion !== PLAN_SCHEMA_VERSION || plan.reviewId !== reviewId || !Array.isArray(plan.files)) {
+    throw new Error(`切片计划损坏或版本不支持: ${path}`);
+  }
+  return plan;
+}
+
+/**
+ * 建账与切片：解析评审范围 → 读取内容（dirty 落只读快照 / committed 读 blob）→ AST 分析 → 原子块 → 预算装箱 → 台账。
+ * - `sinceReviewId` 仅接受 committed review；无新变更时返回空清单（`files: []`, `slices: []`, `coverage.total === 0`），不做 clean 回退，
+ *   并把上次未解决（非 rejected_false_positive）的 finding 与仍 open 的继承 finding 继承到 `inheritedFindings`；
+ * - binary 文件直接记 `coverageStatus: "skipped", skipReason: "binary"`，绝不进入 AST 或切片。
+ */
+export async function buildInventory(params: InventoryParams): Promise<InventoryDetails> {
+  if (!params || typeof params !== "object") throw new Error("buildInventory 入参不能为空");
+  if (!REVIEW_MODES.includes(params.mode)) throw new Error(`mode 非法: ${String(params.mode)}（仅允许 ${REVIEW_MODES.join(" / ")}）`);
+  const effort: EffortLevel = params.effort ?? "medium";
+  if (!EFFORT_LEVELS.includes(effort)) throw new Error(`effort 非法: ${String(effort)}（仅允许 ${EFFORT_LEVELS.join(" / ")}）`);
+  const maxSliceTokens = clampMaxSliceTokens(params.maxSliceTokens);
+  const repoPath = canonicalRepoRoot(params.repoPath);
+  const relatedRepos = normalizeRelatedRepos(params.relatedRepos, repoPath);
+  const listOptions: ListOptions = { includePaths: params.includePaths, excludeGlobs: params.excludeGlobs };
+
+  let sinceCommit: string | undefined;
+  let previous: LedgerState | undefined;
+  if (params.sinceReviewId !== undefined) {
+    previous = loadLedger(assertValidReviewId(params.sinceReviewId));
+    if (previous.isWorkingTree) {
+      throw new Error(
+        `sinceReviewId 指向的是 dirty（工作区）审查 ${previous.reviewId}：增量复审仅支持已提交的审查，请先提交变更或发起新审查（旧 reviewId 作废）`,
+      );
+    }
+    if (previous.repoPath !== repoPath) {
+      throw new Error(`sinceReviewId ${previous.reviewId} 所属仓库 ${previous.repoPath} 与 repoPath ${repoPath} 不一致`);
+    }
+    sinceCommit = previous.headCommit;
+  }
+
+  const reviewId = newReviewId();
+  const inherited = previous ? inheritFindings(previous, reviewId) : [];
+  const astRuntimeStatus = await getAstRuntimeStatus();
+  const refs = resolveGitRefs(repoPath, { base: params.base, head: params.head, sinceCommit });
+  const partBudget = maxSliceTokens - HEADING_TOKEN_RESERVE;
+
+  const prepared: PreparedFile[] = [];
+  const repoSnapshots: Record<string, SnapshotFileMeta> = {};
+  for (const entry of collectEntries(repoPath, refs, params.mode, listOptions)) {
+    const contents = loadFileContents(repoPath, refs, entry);
+    const file = await prepareFile(repoPath, refs, entry, contents, astRuntimeStatus);
+    if (!file.isBinary) {
+      if (refs.isWorkingTree) {
+        // dirty review：新旧内容均落只读快照，readSlice / ledger 校验一律对照快照
+        repoSnapshots[canonicalFileKey(file.plan.fileRef)] = saveSnapshotFile(reviewId, file.plan.fileRef, file.content ?? "");
+        if (file.plan.oldFileRef && contents.oldContent !== null) {
+          repoSnapshots[canonicalFileKey(file.plan.oldFileRef)] = saveSnapshotFile(reviewId, file.plan.oldFileRef, contents.oldContent);
+        }
+      }
+      file.atoms = buildAtoms(file);
+      file.plan.parts = buildParts(file, partBudget, maxSliceTokens);
+    }
+    prepared.push(file);
+  }
+
+  const textFiles = prepared.filter((file) => !file.isBinary);
+  const slices = packSlices(textFiles, maxSliceTokens);
+
+  const files: InventoryFileDetails[] = prepared.map((file) => ({
+    fileRef: file.plan.fileRef,
+    ...(file.plan.oldFileRef ? { oldFileRef: file.plan.oldFileRef, oldPath: file.plan.oldFileRef.path } : {}),
+    status: file.entry.status,
+    addedLines: file.entry.addedLines,
+    deletedLines: file.entry.deletedLines,
+    isBinary: file.isBinary,
+    lineCount: file.plan.lineCount,
+    ...(file.plan.sha256 ? { sha256: file.plan.sha256 } : {}),
+    astMode: file.plan.astMode,
+    ...(file.plan.fallbackReason ? { fallbackReason: file.plan.fallbackReason } : {}),
+    riskTags: file.riskTags,
+    changedSymbols: file.changedSymbols,
+    symbolCount: file.symbolCount,
+    partIds: file.isBinary ? [file.plan.fileRef.path] : file.plan.parts.map((part) => part.partId),
+    coverageStatus: file.isBinary ? "skipped" : "pending",
+    ...(file.isBinary ? { skipReason: "binary" } : {}),
+    signatureChanged: file.changedSymbols.some((symbol) => symbol.signatureChanged),
+  }));
+
+  const coverage: CoverageEntry[] = [];
+  for (const file of prepared) {
+    if (file.isBinary) {
+      coverage.push({ target: file.plan.fileRef.path, repo: file.plan.fileRef.repo, kind: "file", status: "skipped", reason: "binary" });
+      continue;
+    }
+    for (const part of file.plan.parts) coverage.push({ target: part.partId, repo: file.plan.fileRef.repo, kind: "part", status: "pending" });
+  }
+
+  const plan: SlicePlan = { schemaVersion: PLAN_SCHEMA_VERSION, reviewId, repoPath, maxSliceTokens, files: textFiles.map((file) => file.plan) };
+  const totalChangedLines = textFiles.reduce((sum, file) => sum + file.entry.addedLines + file.entry.deletedLines, 0);
+  const sinceReviewId = params.sinceReviewId;
+
+  savePlan(plan);
+  let state: LedgerState;
+  try {
+    state = createLedger({
+      reviewId,
+      mode: params.mode,
+      effort,
+      repoPath,
+      relatedRepos,
+      baseRef: refs.baseRef,
+      headCommit: refs.headCommit,
+      isWorkingTree: refs.isWorkingTree,
+      ...(sinceReviewId !== undefined ? { sinceReviewId } : {}),
+      maxSliceTokens,
+      repoHeadCommits: recordRepoHeadCommits(repoPath, refs, relatedRepos),
+      repoSnapshots,
+      files,
+      slices,
+      coverage,
+      inheritedFindings: inherited,
+    });
+  } catch (error) {
+    rmSync(planPath(reviewId), { force: true });
+    throw error;
+  }
+
+  return {
+    reviewId,
+    mode: params.mode,
+    effort,
+    repoPath,
+    relatedRepos,
+    baseRef: refs.baseRef,
+    headCommit: refs.headCommit,
+    isWorkingTree: refs.isWorkingTree,
+    ...(sinceReviewId !== undefined ? { sinceReviewId } : {}),
+    maxSliceTokens,
+    astRuntimeStatus,
+    contextFiles: discoverContextFiles([repoPath, ...relatedRepos.filter((repo) => isCleanOrNonGit(repo))]),
+    files,
+    slices,
+    coverage: summarizeCoverage(state.coverage),
+    ...(inherited.length > 0 ? { inheritedFindings: inherited } : {}),
+    recommendedStrategy: planRecommendedStrategy({ mode: params.mode, effort, reviewId, totalChangedLines, changedFileCount: textFiles.length }),
+    totalChangedLines,
+    totalEstimatedTokens: slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// readSlice
+// ---------------------------------------------------------------------------
+
+interface RenderOptions {
+  format: SliceFormat;
+  native: boolean;
+  includeFullFileIfSmall: boolean;
+  budget: number;
+}
+
+/** dirty 读只读快照、committed 读登记 blob（deleted 为 baseRef），并对照 plan 记录的 SHA-256 防漂移。 */
+function readPlanContent(state: LedgerState, file: PlanFile, cache: Map<string, string>): string {
+  const key = canonicalFileKey(file.fileRef);
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  let content: string | null;
+  if (state.isWorkingTree) {
+    content = readSnapshotFile(state.reviewId, file.fileRef);
+  } else {
+    const ref = file.coordinateSpace === "old" ? state.baseRef : (state.repoHeadCommits[file.fileRef.repo] ?? state.headCommit);
+    content = readFileAtRef(file.fileRef.repo, file.fileRef.path, ref)?.toString("utf8") ?? null;
+  }
+  if (content === null) {
+    throw new Error(`无法读取切片内容: ${key}（${state.isWorkingTree ? "只读快照缺失" : "git blob 缺失"}），请重新执行 code_review_inventory`);
+  }
+  const digest = sha256Hex(content);
+  if (file.sha256 && digest !== file.sha256) {
+    throw new Error(`切片内容哈希不一致（${digest.slice(0, 8)} ≠ ${file.sha256.slice(0, 8)}）: ${key}，审查基准已漂移，请重新执行 code_review_inventory`);
+  }
+  cache.set(key, content);
+  return content;
+}
+
+function clipRanges(ranges: readonly ExpandedRange[], startLine: number, endLine: number): ExpandedRange[] {
+  return ranges
+    .filter((range) => intersects(range.startLine, range.endLine, startLine, endLine))
+    .map((range) => ({ ...range, startLine: Math.max(range.startLine, startLine), endLine: Math.min(range.endLine, endLine) }));
+}
+
+async function renderItem(state: LedgerState, file: PlanFile, part: PlanPart, options: RenderOptions, cache: Map<string, string>): Promise<SliceItem> {
+  const content = readPlanContent(state, file, cache);
+  const lines = splitLines(content);
+  const width = gutterWidth(file.lineCount);
+  const atoms: Atom[] = [];
+  let astMode = file.astMode;
+  let fallbackReason = file.fallbackReason;
+
+  if (options.native) {
+    const replaceWholeFile = file.wholeFile && !options.includeFullFileIfSmall && file.ranges.length > 0;
+    for (const block of part.blocks) {
+      if (block.kind === "heading") continue;
+      if (block.kind === "source") {
+        if (replaceWholeFile) continue;
+        atoms.push(sourceAtom(lines, block.startLine, block.endLine, width, block.signature, block.truncated));
+      } else {
+        atoms.push(textAtom(block.kind, block.startLine, block.endLine, block.text ?? "", block.signature));
+      }
+    }
+    if (replaceWholeFile) {
+      for (const range of clipRanges(file.ranges, part.startLine, part.endLine)) {
+        atoms.push(sourceAtom(lines, range.startLine, range.endLine, width, range.signature, range.truncated));
+      }
+    }
+  } else if (options.format === "skeleton") {
+    const extracted = await extractSymbols(file.fileRef.path, content);
+    astMode = extracted.astMode;
+    fallbackReason = extracted.fallbackReason;
+    const symbols = extracted.symbols.filter((symbol) => intersects(symbol.startLine, symbol.endLine, part.startLine, part.endLine));
+    if (symbols.length === 0) atoms.push(textAtom("note", part.startLine, part.endLine, `无可提取的符号（${fallbackReason ?? `astMode=${astMode}`}）`));
+    for (const symbol of symbols) atoms.push(textAtom("skeleton", symbol.startLine, symbol.endLine, `L${symbol.startLine}-L${symbol.endLine} ${symbol.signature}`));
+  } else {
+    atoms.push(sourceAtom(lines, part.startLine, part.endLine, width));
+  }
+
+  const chunks = atoms.flatMap((atom) => chunkAtom(atom, options.budget));
+  const blocks: SliceBlock[] = [
+    { kind: "heading", startLine: part.startLine, endLine: part.endLine, content: headingText(file, part.partId, part.startLine, part.endLine) },
+    ...chunks.map((atom) => ({
+      kind: atom.kind,
+      startLine: atom.startLine,
+      endLine: atom.endLine,
+      content: atom.text,
+      ...(atom.truncated ? { truncated: true } : {}),
+      ...(atom.signature !== undefined ? { signature: atom.signature } : {}),
+    })),
+  ];
+  return {
+    fileRef: file.fileRef,
+    ...(file.oldFileRef ? { oldFileRef: file.oldFileRef } : {}),
+    partId: part.partId,
+    coordinateSpace: file.coordinateSpace,
+    status: file.status,
+    astMode,
+    ...(fallbackReason ? { fallbackReason } : {}),
+    lineCount: file.lineCount,
+    truncated: blocks.some((block) => block.truncated),
+    blocks,
+  };
+}
+
+/** 返回前的 token 上限保护：按顺序累计，超出预算的块按行截断并标 truncated，其后块全部丢弃。 */
+function applyTokenCap(items: SliceItem[], budget: number): { items: SliceItem[]; truncated: boolean } {
+  let used = 0;
+  let truncated = false;
+  let exhausted = false;
+  const output = items.map((item) => {
+    const blocks: SliceBlock[] = [];
+    for (const block of item.blocks) {
+      if (exhausted) {
+        truncated = true;
+        continue;
+      }
+      const tokens = estimateTokens(block.content);
+      if (used + tokens <= budget) {
+        blocks.push(block);
+        used += tokens;
+        continue;
+      }
+      const lines = block.content.split("\n");
+      const room = budget - used;
+      let low = 0;
+      let high = lines.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (estimateTokens(lines.slice(0, mid).join("\n")) <= room) low = mid;
+        else high = mid - 1;
+      }
+      if (low > 0) {
+        const content = lines.slice(0, low).join("\n");
+        blocks.push({ ...block, content, truncated: true });
+        used += estimateTokens(content);
+      }
+      truncated = true;
+      exhausted = true;
+    }
+    return { ...item, blocks, truncated: item.truncated || blocks.length < item.blocks.length || blocks.some((block) => block.truncated) };
+  });
+  return { items: output, truncated };
+}
+
+/**
+ * 读取切片：按 shuffleSeed 确定性重排条目并渲染内容（dirty 读快照、committed 读登记 blob）。
+ * `format` 缺省为切片原生格式；显式 "skeleton" / "full" 在各 part 的行范围内覆盖渲染。
+ */
+export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
+  if (!params || typeof params !== "object") throw new Error("readSlice 入参不能为空");
+  const reviewId = assertValidReviewId(params.reviewId);
+  if (typeof params.sliceId !== "string" || params.sliceId.trim() === "") throw new Error("sliceId 不能为空");
+  const requested = params.format ?? "diff_ast";
+  if (!SLICE_FORMATS.includes(requested)) throw new Error(`format 非法: ${String(params.format)}（仅允许 ${SLICE_FORMATS.join(" / ")}）`);
+  const includeFullFileIfSmall = params.includeFullFileIfSmall !== false;
+
+  const state = loadLedger(reviewId);
+  const summary = state.slices.find((slice) => slice.sliceId === params.sliceId);
+  if (!summary) throw new Error(`sliceId 不存在: ${params.sliceId}（review ${reviewId} 共 ${state.slices.length} 个切片）`);
+  const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
+  const format: SliceFormat = requested === "diff_ast" ? summary.format : requested;
+  const plan = loadPlan(reviewId);
+  const planFiles = new Map(plan.files.map((file) => [canonicalFileKey(file.fileRef), file]));
+  const cache = new Map<string, string>();
+  const options: RenderOptions = { format, native: format === summary.format, includeFullFileIfSmall, budget: state.maxSliceTokens };
+
+  const items: SliceItem[] = [];
+  for (const partRef of summary.parts) {
+    const file = planFiles.get(canonicalFileKey(partRef.fileRef));
+    const part = file?.parts.find((candidate) => candidate.partId === partRef.partId);
+    if (!file || !part) throw new Error(`切片计划缺少 ${canonicalFileKey(partRef.fileRef)} ${partRef.partId}，请重新执行 code_review_inventory`);
+    items.push(await renderItem(state, file, part, options, cache));
+  }
+
+  const capped = applyTokenCap(deterministicShuffle(items, seed), state.maxSliceTokens);
+  return {
+    reviewId,
+    sliceId: summary.sliceId,
+    format,
+    shuffleSeed: seed,
+    estimatedTokens: capped.items.reduce((sum, item) => sum + item.blocks.reduce((inner, block) => inner + estimateTokens(block.content), 0), 0),
+    truncated: capped.truncated,
+    items: capped.items,
+    coverageTargets: [summary.sliceId, ...summary.parts.map((part) => part.partId)],
+  };
+}
