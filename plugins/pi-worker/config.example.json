@@ -1,19 +1,52 @@
 {
-  "default": {
-    "provider": "example-provider",
-    "model": "example-default-model",
-    "thinking": "medium"
-  },
-  "tiers": {
-    "fast": {
-      "provider": "example-provider",
-      "model": "example-fast-model",
-      "thinking": "low"
+  "default": [
+    {
+      "provider": "example-provider-primary",
+      "model": "example-default-model",
+      "thinking": "medium"
     },
-    "heavy": {
-      "provider": "example-provider",
-      "model": "example-heavy-model",
-      "thinking": "high"
+    {
+      "provider": "example-provider-backup",
+      "model": "example-default-backup-model",
+      "thinking": "medium"
     }
+  ],
+  "tiers": {
+    "fast": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-fast-model",
+        "thinking": "low"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-fast-backup-model",
+        "thinking": "low"
+      }
+    ],
+    "default": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-default-model",
+        "thinking": "medium"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-default-backup-model",
+        "thinking": "medium"
+      }
+    ],
+    "heavy": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-heavy-model",
+        "thinking": "high"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-heavy-backup-model",
+        "thinking": "high"
+      }
+    ]
   }
 }

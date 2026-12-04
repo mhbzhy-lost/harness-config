@@ -52,38 +52,78 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 路由表与调用侧**只使用抽象档位**（`fast` / `default` / `heavy`），不在仓内规则或模板里写死具体模型 ID；抽象档位到实际 `provider` / `model` / `thinking` 的映射统一放在独立本机配置文件中维护：
 
 - **配置文件路径**：`~/.pi/agent/pi-worker/config.json`（受 `PI_WORKER_STATE_DIR` / `PI_CODING_AGENT_DIR` 覆盖，不提交入库；结构模板见 `plugins/pi-worker/config.example.json`）。
-- **配置结构示例**：
+- **配置结构示例**（支持有序模型列表自动顺延，同时 100% 向后兼容旧单对象写法）：
 
 ```json
 {
-  "default": {
-    "provider": "example-provider",
-    "model": "example-default-model",
-    "thinking": "medium"
-  },
-  "tiers": {
-    "fast": {
-      "provider": "example-provider",
-      "model": "example-fast-model",
-      "thinking": "low"
+  "default": [
+    {
+      "provider": "example-provider-primary",
+      "model": "example-default-model",
+      "thinking": "medium"
     },
-    "heavy": {
-      "provider": "example-provider",
-      "model": "example-heavy-model",
-      "thinking": "high"
+    {
+      "provider": "example-provider-backup",
+      "model": "example-default-backup-model",
+      "thinking": "medium"
     }
+  ],
+  "tiers": {
+    "fast": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-fast-model",
+        "thinking": "low"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-fast-backup-model",
+        "thinking": "low"
+      }
+    ],
+    "default": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-default-model",
+        "thinking": "medium"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-default-backup-model",
+        "thinking": "medium"
+      }
+    ],
+    "heavy": [
+      {
+        "provider": "example-provider-primary",
+        "model": "example-heavy-model",
+        "thinking": "high"
+      },
+      {
+        "provider": "example-provider-backup",
+        "model": "example-heavy-backup-model",
+        "thinking": "high"
+      }
+    ]
   }
 }
 ```
 
 - **解析优先级**（从高到低）：
-  1. **显式入参**：本次 `pi_worker_start` / `pi_worker_reply` 传入的 `provider`、`model`、`thinking`（注意：仅显式传 `model` 而不传 `provider` 时，不会混用下层默认或档位里的 `provider`）；
-  2. **抽象档位映射（`tier`）**：按 `PI_WORKER_TIER_<TIER>_{PROVIDER,MODEL,THINKING}` 环境变量覆盖 `config.json` 中对应的 `tiers.<tier>`；
-  3. **默认配置（`default`）**：按 `PI_WORKER_DEFAULT_{PROVIDER,MODEL,THINKING}` 环境变量覆盖 `config.json` 中的 `default`（兼容顶层直接写 `provider`/`model`/`thinking` 的扁平写法）；
+  1. **显式入参**：本次 `pi_worker_start` / `pi_worker_reply` 传入的 `provider`、`model`、`thinking`（显式指定 `model` 时锁定该单模型，不跨模型顺延；仅显式传 `model` 而不传 `provider` 时，不会混用下层默认或档位里的 `provider`）；
+  2. **抽象档位映射（`tier`）**：按 `PI_WORKER_TIER_<TIER>_{PROVIDER,MODEL,THINKING}`（支持 `FAST` / `DEFAULT` / `HEAVY`）环境变量覆盖 `config.json` 中对应的 `tiers.<tier>`（仅设 `THINKING` 覆盖整条候选链，设 `MODEL` 替换首项并保留后续备用项去重）；
+  3. **默认配置（`default`）**：按 `PI_WORKER_DEFAULT_{PROVIDER,MODEL,THINKING}` 环境变量覆盖 `config.json` 中的 `default`（兼容顶层直接写 `provider`/`model`/`thinking` 的扁平写法与数组写法）；
   4. **Pi 自身默认模型**：以上均未配置时，沿用本机 Pi 默认设置。
 - **缺省回退与校验**：
-  - 若本机未配置 `tiers.fast` 或 `tiers.heavy`，调用对应 `tier` 时**自动回退到 `default`**（新机器零报错）；若某档位仅配置了 `thinking` 而未配 `model`，则继承 `default` 的模型并应用该档位的思考级别。
-  - 任何层级指定了 `provider` 时必须同时指定 `model`；`thinking` 须为合法档位（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）。
+  - 若本机未配置 `tiers.fast` 或 `tiers.heavy`，调用对应 `tier` 时**自动继承 `default` 完整候选链**（新机器零报错）；若某档位仅以单对象配置了 `thinking` 而未配 `model`，则继承 `default` 候选链并应用该档位的思考级别。
+  - 数组不能为空且数组每项必须指定 `model`；任何层级指定了 `provider` 时必须同时指定 `model`；`thinking` 须为合法档位（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）；重复的 `(provider, model, thinking)` 自动保序去重。
+- **自动顺延（Fallback）策略**：
+  - **起点与范围**：每个新任务严格从对应档位列表的首个模型开始（无跨任务冷却状态）。当子进程遇到以下三类错误时，在同一 `taskId` 内保持 `running` 与工作区写锁不释放，自动顺延到列表下一个候选模型：
+    1. **额度/限流**（`quota_or_rate_limit`）：HTTP 429/529、quota、rate limit、overloaded、余额/额度不足、限流等；
+    2. **链路/上游服务异常**（`network_or_upstream`）：断网、连接重置/超时、`fetch failed`、HTTP 500/502/503/504、Pi 内置重试耗尽等；
+    3. **鉴权/模型不可用**（`auth_or_unavailable`）：HTTP 401/403、API key 缺失/无效、Model/Provider not found 等。
+  - **绝不顺延**：用户取消、任意进程信号终止、`spawnError`、业务终态（`done`/`needs_input`/`blocked`）、上下文超限（`context_length_exceeded`/HTTP 413 等）以及显式单模型锁均不顺延。
+  - **上下文接力与可观测性**：首轮零有效进展失败时精准清理本任务空/失败 session 并重发原始 prompt；已有工具调用或有效回复进展时保留同 `--session-id` 换新模型并发送续跑提示无缝接力（同时经 `${steerPath}.cursor` 保留未消费插话且不重放已消费插话）。顺延轨迹记录在 `TaskRecord.fallbackAttempts`、回执核验提醒与 `events.jsonl`（`kind: "fallback"`，监控面板以 🔀 事件与 `fallback ×N` 标签展示）。
 
 ## 标准派单模板（`prompt` 必须包含 4 要素）
 
@@ -113,4 +153,4 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
    - 先检查主会话上下文是否已有明确答案（如用户早前拍板的取舍）；**能自答就直接 `pi_worker_reply` 秒答续跑**（在几分钟内续跑可命中 Pi 的前缀缓存，省成本且不打扰用户）；
    - 若确实属于需要人类拍板的产品/架构歧义，向用户简明呈现 `question` 与 `options`，拿到答复后再 `pi_worker_reply` 续跑。
 3. **收到 `status: "done"` 后核验交付**：主会话必须按上方“磁盘证据核验”核对 `executedCommands`、`eventsPath`、`gitChanges`/diff 与关键 `file:line`，必要时再以 `tier: "heavy"` + `readOnly: true` 对最终 diff 发起独立代码审查。
-4. **收到 `status: "blocked"` 或 `"failed"`**：先查看 `error`、`stopReason`、`executedCommands` 与 `eventsPath`，补充条件（或按需在 `pi_worker_reply` 切换 `tier`/模型）后续跑，或改由主会话接手处理。
+4. **收到 `status: "blocked"` 或 `"failed"`**：先查看 `error`、`stopReason`、`fallbackAttempts`、`executedCommands` 与 `eventsPath`；非显式锁任务失败后直接 `pi_worker_reply`（不传新 `model`/`tier`）会重新读取当前 `config.json` 并从该档位首个模型重试，也可显式切换 `tier`/模型续跑或改由主会话接手处理。
