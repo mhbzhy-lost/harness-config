@@ -880,7 +880,16 @@ test("test_fallback_event_icon_snapshot_equal_timeline_interrupt_and_bundle", ()
   const fullItems = reduceTimelineItems(events, true);
   let incState = createTimelineState();
   incState = appendTimelineEvents(incState, events.slice(0, 1));
+  const beforeFallbackState = incState;
+  const beforeFallbackTool = beforeFallbackState.items[0];
   incState = appendTimelineEvents(incState, events.slice(1, 2));
+  assert.equal(
+    beforeFallbackState.items[0].status,
+    "running",
+    "fallback 增量归约绝不可原地修改输入 TimelineState",
+  );
+  assert.strictEqual(beforeFallbackState.items[0], beforeFallbackTool);
+  assert.notStrictEqual(incState.items, beforeFallbackState.items);
   incState = appendTimelineEvents(incState, events.slice(2));
   const incItems = finalizeTimelineRunningState(incState, true).items;
   assert.deepEqual(incItems, fullItems);

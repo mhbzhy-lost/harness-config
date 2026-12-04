@@ -448,11 +448,11 @@ export function appendTimelineEvents(
     closeOpenThinking();
     closeOpenAssistant();
     if (ev.kind === "fallback") {
-      // fallback 标志上一个候选模型子进程已结束：收口该候选尚未结束的 running 工具卡为 interrupted
+      // fallback 标志上一个候选模型子进程已结束：通过写时复制收口尚未结束的 running 工具卡为 interrupted，不修改输入 state
       for (let j = 0; j < next.items.length; j += 1) {
         const cur = next.items[j];
         if (cur.type === "tool" && cur.status === "running") {
-          next.items[j] = {
+          writableItems()[j] = {
             ...cur,
             status: "interrupted",
             endedAt: ev.timestamp,

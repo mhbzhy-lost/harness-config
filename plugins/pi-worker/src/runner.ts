@@ -1140,6 +1140,8 @@ export class PiWorkerRunner {
             : promptText;
           if (!hasMeaningfulProgress) {
             cleanupTaskSessionFiles(record.sessionDir, record.taskId);
+            // 零进展删 session 从头重跑时同步重置 steer 游标，防止 m1 失败前已扫过但尚未落入 session 的插话永久丢失
+            try { unlinkSync(getSteerCursorPath(record.steerPath)); } catch { /* 忽略 */ }
           }
 
           // 再次检查取消竞态：若切换间隙被取消，绝不 spawn 下一候选

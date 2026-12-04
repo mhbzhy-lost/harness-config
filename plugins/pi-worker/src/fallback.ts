@@ -41,13 +41,16 @@ export interface FallbackClassification {
 }
 
 const CONTEXT_OVERFLOW_RE =
-  /context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|prompt is too long|input is too long|request too large|token limit exceeded|context window|exceeds(?: the)? context|payload too large|(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b413\b|\b413\s+(?:payload|request entity) too large/i;
+  /context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|prompt is too long|input is too long|request too large|(?:context|input[\s_-]?token|prompt[\s_-]?token|token)[\s_-]?limit[\s_-]?(?:exceeded|reached)|max(?:imum)?[\s_-]?(?:input[\s_-]?)?tokens?[\s_-]?(?:exceeded|reached|limit)|context window|exceeds(?: the)? context|payload too large|(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b413\b|\b413\s+(?:payload|request entity) too large/i;
 
 const QUOTA_OR_RATE_LIMIT_RE =
-  /(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b429\b|\b429\s+(?:too many|rate|quota|resource|error)|too many requests|rate[\s_-]?limit|insufficient[\s_-]?(?:quota|balance|credit|funds)|credit balance|billing|(?:usage|spending|plan|monthly|daily|weekly|hourly)[\s_-]?limit|exceeded your current quota|quota|resource_exhausted|\bexhausted\b|overloaded(?:_error)?|(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b529\b|\b529\s+(?:overloaded|error)|server is busy|too busy|at capacity|\bcapacity\b|throttl(?:ed|ing)|limit reached|(?:(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b402\b|\b402\s+payment)[^\n]{0,80}(?:payment|quota|credit|billing|balance|insufficient)|额度|配额|限流|余额不足|并发超限/i;
+  /(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b429\b|\b429\s+(?:too many|rate|quota|resource|error)|too many requests|rate[\s_-]?limit|insufficient[\s_-]?(?:quota|balance|credit|funds)|credit balance|billing|(?:usage|spending|plan|monthly|daily|weekly|hourly)[\s_-]?limit|exceeded your current quota|quota|resource_exhausted|\bexhausted\b|overloaded(?:_error)?|(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b529\b|\b529\s+(?:overloaded|error)|server is busy|too busy|at capacity|\bcapacity\b|throttl(?:ed|ing)|(?:rate|quota|usage|spending|plan|monthly|daily|weekly|hourly|request|credit)[\s_-]?limit[\s_-]?reached|(?:(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b402\b|\b402\s+payment)[^\n]{0,80}(?:payment|quota|credit|billing|balance|insufficient)|额度|配额|限流|余额不足|并发超限/i;
 
 const NETWORK_OR_UPSTREAM_RE =
   /fetch failed|\bconnection error\b|connect(?:ion)?[\s_-]?(?:refused|reset|closed|timed?[\s_-]?out|aborted|dropped|terminated|failed)|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EPROTO|ERR_TLS|CERT_[A-Z0-9_]+|UNABLE_TO_VERIFY_LEAF_SIGNATURE|socket hang up|network[\s_-]?(?:error|timeout|unreachable)|request[\s_-]?timed?[\s_-]?out|stream[\s_-]?(?:closed|ended|aborted|error|timeout)|UND_ERR_[A-Z0-9_]+|upstream[\s_-]?(?:error|timeout|unavailable|failed|reset)|proxy[\s_-]?error|(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b50[0234]\b|\b50[0234]\s+(?:internal server error|bad gateway|service unavailable|gateway time-?out|error)|internal server error|bad gateway|service unavailable|gateway time-?out/i;
+
+const LOCAL_FS_PERMISSION_RE =
+  /\b(?:EACCES|EPERM)\b|(?:open|mkdir|unlink|chmod|stat|lstat|scandir|read|write|rename|spawn|exec)[^\n]{0,40}permission denied/i;
 
 const AUTH_OR_UNAVAILABLE_RE =
   /(?:status(?:\s*code)?|http(?:\/\d(?:\.\d)?)?|error|code)[^0-9\n]{0,16}\b40[13]\b|\b40[13]\s+(?:unauthorized|forbidden|authentication|permission|access)|\bunauthorized\b|authentication[\s_-]?(?:failed|error)|invalid[\s_-]?api[\s_-]?key|api[\s_-]?key[\s_-]?(?:missing|invalid|expired|not found|required)|no api key|missing (?:api key|credentials|auth)|token expired|invalid[\s_-]?token|permission[\s_-]?denied|access[\s_-]?denied|account[\s_-]?(?:suspended|disabled|banned)|model[\s_-]?not[\s_-]?found|unknown model|invalid model|model [^\n]{0,60} not (?:found|available|supported|exist)|no model matching|provider[\s_-]?not[\s_-]?found|unknown provider|model is deprecated|model unavailable|not available in your region|unsupported_country_region_territory/i;
@@ -97,7 +100,7 @@ export function classifyFallbackError(input: ClassifyFallbackInput): FallbackCla
     return { shouldFallback: true, category: "network_or_upstream", reason: "matched_network_or_upstream" };
   }
 
-  if (combined && AUTH_OR_UNAVAILABLE_RE.test(combined)) {
+  if (combined && !LOCAL_FS_PERMISSION_RE.test(combined) && AUTH_OR_UNAVAILABLE_RE.test(combined)) {
     return { shouldFallback: true, category: "auth_or_unavailable", reason: "matched_auth_or_unavailable" };
   }
 

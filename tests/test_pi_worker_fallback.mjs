@@ -110,6 +110,8 @@ test("classifyFallbackError: 上下文超限优先拦截，绝不误判为 quota
     { errorMessage: "This model's maximum context length is 128000 tokens. However, your messages resulted in 150000 tokens." },
     { errorMessage: "context_length_exceeded: prompt exceeds context window" },
     { errorMessage: "token limit exceeded for this request" },
+    { errorMessage: "Context limit reached" },
+    { errorMessage: "Input token limit reached" },
     { errorMessage: "HTTP 413 Payload Too Large" },
     { errorMessage: "input is too long for requested model", sawRetryFailed: true },
     { errorMessage: "prompt is too long: 210000 tokens > 200000 maximum" },
@@ -128,6 +130,8 @@ test("classifyFallbackError: 无关行号/耗时数字与普通业务错误不�
     { errorMessage: "Command failed after 429ms with non-zero exit code" },
     { stderr: "AssertionError at tests/foo.mjs line 401: expected true" },
     { stderr: "Unknown CLI option --bad-flag" },
+    { stderr: "Error: EACCES: permission denied, open '/etc/shadow'" },
+    { stderr: "EPERM: operation not permitted, unlink '/tmp/locked'" },
     { errorMessage: "HTTP 400 Bad Request: invalid parameter temperature" },
     { outcomeStatus: null, exitCode: 0, stopReason: "stop", errorMessage: null, stderr: "" },
   ];

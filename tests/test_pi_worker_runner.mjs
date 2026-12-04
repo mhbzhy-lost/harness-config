@@ -1987,6 +1987,52 @@ test("fallback: 中途已有工具进展保留 session 发续跑 prompt，并保
     assert.match(calls[1].stdin, /继续/);
     assert.deepEqual(calls[0].consumedSteers.map((s) => s.id), ["s1"]);
     assert.deepEqual(calls[1].consumedSteers.map((s) => s.id), ["s2"], "m2 仅消费未读的 s2，绝不重放 s1");
+
+    // 补充回归：首轮零进展顺延（删 session 重发原 prompt）时，m1 已扫过的 steer 游标须重置，防止该 steer 永久丢失
+    const zeroDir = join(dir, "zero-progress-steer");
+    mkdirSync(zeroDir, { recursive: true });
+    const zeroRec = join(zeroDir, "calls.jsonl");
+    const zeroPlan = join(zeroDir, "plan.json");
+    writeFileSync(
+      zeroPlan,
+      JSON.stringify([
+        {
+          action: "error",
+          preDelayMs: 120,
+          writeSessionFile: "{\"type\":\"session\",\"empty\":true}\n",
+          consumeSteer: true,
+          errorMessage: "HTTP 429 Too Many Requests",
+          exitCode: 1,
+        },
+        {
+          action: "done",
+          consumeSteer: true,
+          summary: "零进展重置游标后收到 steer",
+        },
+      ]),
+      "utf8",
+    );
+    const zeroRunner = new PiWorkerRunner({
+      store,
+      piBinary: createFallbackFakePi(zeroDir, zeroRec, zeroPlan),
+      env: cleanEnv(),
+    });
+    const zeroRes = await zeroRunner.start({
+      cwd: workDir,
+      readOnly: true,
+      prompt: "零进展原任务",
+      waitUntilSettled: true,
+      onTaskCreated: (taskId) => {
+        const paths = store.allocateTaskPaths(taskId);
+        appendSteerEntry(paths.steerPath, { id: "zs1", message: "零进展期间的纠偏", createdAt: "t1", source: "agent" });
+      },
+    });
+    assert.equal(zeroRes.status, "done");
+    const zeroCalls = readFileSync(zeroRec, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(zeroCalls.length, 2);
+    assert.equal(zeroCalls[1].stdin, "零进展原任务");
+    assert.deepEqual(zeroCalls[0].consumedSteers.map((s) => s.id), ["zs1"]);
+    assert.deepEqual(zeroCalls[1].consumedSteers.map((s) => s.id), ["zs1"], "零进展删 session 后须重放本轮已发 steer，避免永久丢失");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
