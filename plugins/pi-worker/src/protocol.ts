@@ -35,6 +35,7 @@ export type StreamEventKind =
   | "turn_end"
   | "compact"
   | "retry_failed"
+  | "fallback"
   | "agent_aborted"
   | "other";
 
@@ -231,6 +232,57 @@ export interface SteerQueueEntry {
   message: string;
   createdAt: string;
   source?: "agent" | "app";
+}
+
+export interface SteerCursor {
+  offset: number;
+  consumedIds: string[];
+}
+
+export function getSteerCursorPath(steerPath: string): string {
+  return `${steerPath}.cursor`;
+}
+
+export function readSteerCursor(cursorPath: string): SteerCursor {
+  let raw: string;
+  try {
+    raw = readFileSync(cursorPath, "utf8");
+  } catch {
+    return { offset: 0, consumedIds: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<SteerCursor>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { offset: 0, consumedIds: [] };
+    }
+    const offset = typeof parsed.offset === "number" && Number.isFinite(parsed.offset) && parsed.offset >= 0
+      ? Math.trunc(parsed.offset)
+      : 0;
+    const consumedIds = Array.isArray(parsed.consumedIds)
+      ? parsed.consumedIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    return { offset, consumedIds };
+  } catch {
+    return { offset: 0, consumedIds: [] };
+  }
+}
+
+export function writeSteerCursor(cursorPath: string, cursor: SteerCursor): void {
+  const dir = dirname(cursorPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const normalized: SteerCursor = {
+    offset: Number.isFinite(cursor.offset) && cursor.offset >= 0 ? Math.trunc(cursor.offset) : 0,
+    consumedIds: cursor.consumedIds.filter((id) => typeof id === "string" && id.length > 0),
+  };
+  const tmpPath = join(dir, `.steer-cursor-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(normalized)}\n`, { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, cursorPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* 清理临时文件失败忽略 */ }
+    throw err;
+  }
 }
 
 /**

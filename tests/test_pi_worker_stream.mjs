@@ -282,3 +282,29 @@ test("test_stream_cli_outputs_formatted_lines_and_json", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("test_emit_fallback_and_format_terminal_line", () => {
+  const formatter = createEventFormatter({
+    round: 2,
+    now: () => Date.parse("2026-12-04T15:30:00.000Z"),
+  });
+  const ev = formatter.emitFallback({
+    fromModel: "p1/m1 (thinking=low)",
+    toModel: "p2/m2 (thinking=low)",
+    category: "quota_or_rate_limit",
+    reason: "HTTP 429 Too Many Requests",
+    attempt: 1,
+    total: 3,
+  });
+  assert.equal(ev.seq, 1);
+  assert.equal(ev.round, 2);
+  assert.equal(ev.kind, "fallback");
+  assert.match(ev.title, /1\/3/);
+  assert.match(ev.title, /p1\/m1 \(thinking=low\) → p2\/m2 \(thinking=low\)/);
+  assert.match(ev.detail ?? "", /\[quota_or_rate_limit\]/);
+  assert.match(ev.detail ?? "", /HTTP 429 Too Many Requests/);
+
+  const line = formatTerminalLine(ev);
+  assert.match(line, /🔀/);
+  assert.match(line, /p1\/m1 \(thinking=low\) → p2\/m2 \(thinking=low\)/);
+});

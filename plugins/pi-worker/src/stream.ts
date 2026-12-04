@@ -23,6 +23,7 @@ export type FormattedEventKind =
   | "turn_end"
   | "compact"
   | "retry_failed"
+  | "fallback"
   | "aborted"
   | "steer"
   | "status";
@@ -164,10 +165,20 @@ function parseJsonLine(rawLine: string): Record<string, unknown> | null {
   }
 }
 
+export interface EmitFallbackInput {
+  fromModel: string;
+  toModel: string;
+  category: string;
+  reason: string;
+  attempt: number;
+  total: number;
+}
+
 export function createEventFormatter(options: EventFormatterOptions = {}): {
   feedRawLine(rawLine: string): FormattedStreamEvent[];
   emitStatus(status: string, detail?: string): FormattedStreamEvent;
   emitSteer(message: string, source?: "agent" | "app", timestamp?: string): FormattedStreamEvent;
+  emitFallback(input: EmitFallbackInput): FormattedStreamEvent;
   flush(): FormattedStreamEvent[];
 } {
   const thinkingThrottleMs = options.thinkingThrottleMs ?? DEFAULT_THINKING_THROTTLE_MS;
@@ -432,6 +443,16 @@ export function createEventFormatter(options: EventFormatterOptions = {}): {
       return createSteerEvent({ seq, round, message, source, timestamp });
     },
 
+    emitFallback(input: EmitFallbackInput): FormattedStreamEvent {
+      const cleanedReason = input.reason.trim();
+      const detail = cleanedReason ? `[${input.category}] ${cleanedReason}` : `[${input.category}]`;
+      return emit({
+        kind: "fallback",
+        title: `模型顺延 (${input.attempt}/${input.total}): ${input.fromModel} → ${input.toModel}`,
+        detail,
+      });
+    },
+
     flush(): FormattedStreamEvent[] {
       const out: FormattedStreamEvent[] = [];
       const pendingThinking = flushThinking(true);
@@ -477,6 +498,10 @@ export function formatTerminalLine(ev: FormattedStreamEvent): string {
   if (ev.kind === "steer") {
     const preview = ev.detail ? `: ${truncateHead(ev.detail.replace(/\s+/g, " "), 120)}` : "";
     return `${prefix} 🧭 ${ev.title}${preview}`;
+  }
+  if (ev.kind === "fallback") {
+    const detail = ev.detail ? `: ${truncateHead(ev.detail.replace(/\s+/g, " "), 160)}` : "";
+    return `${prefix} 🔀 ${ev.title}${detail}`;
   }
   if (ev.kind === "retry_failed") return `${prefix} ⚠ ${ev.title}${ev.detail ? `: ${truncateHead(ev.detail.replace(/\s+/g, " "), 160)}` : ""}`;
   if (ev.kind === "status") return `${prefix} ● ${ev.title}${ev.detail ? ` — ${truncateHead(ev.detail.replace(/\s+/g, " "), 160)}` : ""}`;

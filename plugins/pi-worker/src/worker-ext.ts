@@ -1,8 +1,11 @@
 import {
   extractTextFromContent,
+  getSteerCursorPath,
+  readSteerCursor,
   readSteerEntriesFromOffset,
   truncateTail,
   writeOutcomeFile,
+  writeSteerCursor,
 } from "./protocol.ts";
 import type { WorkerOutcome } from "./protocol.ts";
 
@@ -91,12 +94,26 @@ export function registerPiWorkerExtension(
   const { outcomeFile } = options;
   const setExitCode = options.setExitCode ?? ((code: number) => { process.exitCode = code; });
   const steerFile = options.steerFile?.trim() || undefined;
+  const steerCursorFile = steerFile ? getSteerCursorPath(steerFile) : undefined;
   let terminalWritten = false;
   let abortOnTurnEnd = false;
   let forcedErrorExitCode = false;
   let steerTimer: NodeJS.Timeout | null = null;
-  let steerOffset = 0;
-  const consumedSteerIds = new Set<string>();
+  const initialCursor = steerCursorFile ? readSteerCursor(steerCursorFile) : { offset: 0, consumedIds: [] };
+  let steerOffset = initialCursor.offset;
+  const consumedSteerIds = new Set<string>(initialCursor.consumedIds);
+
+  const persistSteerCursor = (): void => {
+    if (!steerCursorFile) return;
+    try {
+      writeSteerCursor(steerCursorFile, {
+        offset: steerOffset,
+        consumedIds: [...consumedSteerIds],
+      });
+    } catch {
+      // 游标写入失败不阻塞主流程
+    }
+  };
 
   const clearSteerTimer = (): void => {
     if (steerTimer) {
@@ -107,11 +124,13 @@ export function registerPiWorkerExtension(
 
   /**
    * 消费未读 steer 队列条目：按字节偏移增量读取并按 id 去重保证每条至多注入一次；
+   * 每次游标前进或消费新条目后原子落盘游标，防止同轮 fallback 换进程重放已消费插话；
    * 已写终态（worker_finish / worker_ask_parent / worker_report_blocked）后不再注入。
    * 返回本次是否注入了新消息。
    */
   const consumeSteers = (): boolean => {
     if (!steerFile || terminalWritten || !pi.sendUserMessage) return false;
+    const prevOffset = steerOffset;
     const { entries, nextOffset } = readSteerEntriesFromOffset(steerFile, steerOffset);
     steerOffset = nextOffset;
     let injected = false;
@@ -125,6 +144,9 @@ export function registerPiWorkerExtension(
       } catch {
         // 同步注入异常忽略
       }
+    }
+    if (injected || steerOffset !== prevOffset) {
+      persistSteerCursor();
     }
     return injected;
   };

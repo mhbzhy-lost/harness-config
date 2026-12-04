@@ -471,3 +471,32 @@ test("test_before_agent_start_sanitizes_pi_docs_and_keeps_tools_and_skills", asy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("test_steer_cursor_persists_across_candidate_restarts_without_replay", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-ext-steer-cursor-"));
+  try {
+    const outcomeFile = join(dir, "outcome.json");
+    const steerFile = join(dir, "steer.jsonl");
+    const ctx = { abort: () => {} };
+
+    // 候选 1 消费 s1 后退出
+    appendSteerEntry(steerFile, { id: "s1", message: "第一条插话", createdAt: "t1", source: "agent" });
+    const pi1 = createMockPi({ withSendUserMessage: true });
+    registerPiWorkerExtension(pi1, { outcomeFile, steerFile, steerPollMs: 60_000, setExitCode: () => {} });
+    await pi1.emit("tool_execution_end", { type: "tool_execution_end" }, ctx);
+    assert.deepEqual(pi1.sentMessages, [{ text: "第一条插话", options: { deliverAs: "steer" } }]);
+    await pi1.emit("agent_settled", { type: "agent_settled" }, ctx);
+
+    // 顺延间隙新写入 s2，然后启动全新的候选 2 实例
+    appendSteerEntry(steerFile, { id: "s2", message: "第二条未消费插话", createdAt: "t2", source: "app" });
+    const pi2 = createMockPi({ withSendUserMessage: true });
+    registerPiWorkerExtension(pi2, { outcomeFile, steerFile, steerPollMs: 60_000, setExitCode: () => {} });
+    await pi2.emit("tool_execution_end", { type: "tool_execution_end" }, ctx);
+
+    // 候选 2 绝不重放 s1，仅消费 s2
+    assert.deepEqual(pi2.sentMessages, [{ text: "第二条未消费插话", options: { deliverAs: "steer" } }]);
+    await pi2.emit("agent_settled", { type: "agent_settled" }, ctx);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
