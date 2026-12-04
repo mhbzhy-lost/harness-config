@@ -1,12 +1,57 @@
 /**
- * code-review MCP server（stdio）— Task 1 最小合法占位。
+ * `plugins/code-review/src/server.ts` — code-review MCP server（stdio）。
  *
- * 仅完成启动期 Node 版本校验并导出 server 元数据；完整的 JSON-RPC 2.0 循环
- * （initialize / notifications/initialized / ping / tools/list / tools/call）在 Task 7 接线。
- * 全部 .ts 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
+ * 协议：换行分隔的 JSON-RPC 2.0，零框架依赖（与 plugins/deepseek-search/src/server.ts 同范式），实现
+ * `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`（外加空的 `resources/list`、`prompts/list`）。
+ * 工具面精确 4 个：code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger，
+ * 分别编排 slicer.buildInventory / slicer.readSlice / blast-radius.analyzeBlastRadius / ledger 的四个动作。
+ *
+ * 严格入参：`tools/list` 暴露的 inputSchema 与 `tools/call` 分发前的运行时校验共用同一份 schema（validateAgainstSchema），
+ * 缺失必填（含按 action 的条件必填）、未知枚举、越界数值、类型错误、未知属性（顶层与嵌套）、未知工具名一律返回
+ * `{ content: [{ type: "text", text }], structuredContent: { error }, isError: true }`；业务模块抛出的错误同样转为结构化
+ * isError 结果。协议层错误（非法 JSON / 非法请求 / 未知方法）按 JSON-RPC 2.0 返回 -32700 / -32600 / -32601。进程不因任何请求退出。
+ *
+ * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列、stdout 刷写完毕后以 0 退出。
+ * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
+ * 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
  */
 
-import { assertSupportedNodeVersion } from "./types.ts";
+import {
+  DEFAULT_MAX_MATCHES_PER_SYMBOL,
+  DEFAULT_SLICE_TOKENS,
+  EFFORT_LEVELS,
+  FINDING_SEVERITIES,
+  INHERITED_RESOLUTION_STATUSES,
+  LEDGER_ACTIONS,
+  MAX_MATCHES_PER_SYMBOL,
+  MAX_SLICE_TOKENS,
+  MIN_MATCHES_PER_SYMBOL,
+  MIN_SLICE_TOKENS,
+  REVIEW_MODES,
+  SLICE_FORMATS,
+  VOTE_LENSES,
+  VOTE_VERDICTS,
+  assertSupportedNodeVersion,
+  type CandidateFindingInput,
+  type DecisiveLocationInput,
+  type FindingSeverity,
+  type InheritedResolutionStatus,
+  type InventoryParams,
+  type VoteLens,
+  type VoteVerdict,
+} from "./types.ts";
+import { buildInventory, readSlice, type ReadSliceParams } from "./slicer.ts";
+import { analyzeBlastRadius, type BlastRadiusParams } from "./blast-radius.ts";
+import {
+  markCoverage,
+  recordVote,
+  renderReport,
+  submitCandidates,
+  type InheritedResolutionInput,
+  type MarkCoverageEntry,
+} from "./ledger.ts";
+
+assertSupportedNodeVersion();
 
 export const SERVER_NAME = "code-review";
 export const SERVER_VERSION = "1.0.0";
@@ -17,6 +62,738 @@ export const TOOL_NAMES = [
   "code_review_ledger",
 ] as const;
 
-assertSupportedNodeVersion();
+type ToolName = (typeof TOOL_NAMES)[number];
 
-// 直接执行（node ./src/server.ts）时静默退出；由宿主经 stdio 拉起后的协议循环在 Task 7 接入。
+/** 服务端支持的 MCP 协议版本（新 → 旧）；initialize 时按客户端提议协商。 */
+const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/** 与 ledger 的 reviewId 规则一致（ledger 仍是最终裁决者，此处只用于 schema 自描述与早期拒绝）。 */
+const REVIEW_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$";
+
+// ---------------------------------------------------------------------------
+// 类型
+// ---------------------------------------------------------------------------
+
+type JsonSchema = { readonly [key: string]: unknown };
+
+interface ToolAnnotations {
+  title: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+interface ToolDefinition {
+  name: ToolName;
+  description: string;
+  inputSchema: JsonSchema;
+  annotations: ToolAnnotations;
+}
+
+interface TextContent {
+  type: "text";
+  text: string;
+}
+
+interface ToolResult {
+  content: TextContent[];
+  structuredContent: unknown;
+  isError?: boolean;
+}
+
+type ToolErrorCode = "INVALID_REQUEST" | "UNKNOWN_TOOL" | "INVALID_ARGUMENT" | "TOOL_ERROR";
+
+interface SchemaIssue {
+  /** 出错字段路径，如 `findings[0].startLine`；根级问题为空串。 */
+  path: string;
+  message: string;
+}
+
+interface ToolErrorBody {
+  code: ToolErrorCode;
+  message: string;
+  tool?: string;
+  /** 仅 INVALID_ARGUMENT：逐条列出全部校验问题。 */
+  details?: SchemaIssue[];
+}
+
+// ---------------------------------------------------------------------------
+// 工具 schema（tools/list 与运行时校验共用）
+// ---------------------------------------------------------------------------
+
+const str = (description: string): JsonSchema => ({ type: "string", minLength: 1, description });
+const strArray = (description: string, itemDescription: string): JsonSchema => ({
+  type: "array",
+  items: str(itemDescription),
+  description,
+});
+const reviewIdSchema = (description: string): JsonSchema => ({ type: "string", pattern: REVIEW_ID_PATTERN, description });
+const requiredWhen = (action: string, required: string[]): JsonSchema => ({
+  if: { required: ["action"], properties: { action: { const: action } } },
+  then: { required },
+});
+
+const FINDING_INPUT_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    repo: str("所属仓库绝对路径；单仓或该相对路径在已登记仓库中唯一时可省略"),
+    file: str("仓库相对路径（POSIX 分隔符，禁止绝对路径与 ../）"),
+    startLine: { type: "integer", minimum: 1, description: "起始行（1-based 闭区间；按 headCommit blob 或 dirty 快照校验）" },
+    endLine: { type: "integer", minimum: 1, description: "结束行（含），缺省等于 startLine；不得超过文件行数" },
+    title: str("一句话标题（同文件 + 同类别 + 相邻行 + 标题相近的候选会被确定性合并）"),
+    category: str("类别，如 correctness / security / performance / style"),
+    severity: { type: "string", enum: FINDING_SEVERITIES, description: "严重度" },
+    description: str("失败场景描述（什么输入 / 状态下会出错、后果是什么）"),
+    evidence: str("引用的源码片段与 file:line"),
+    suggestedFix: str("修复建议"),
+  },
+  required: ["file", "startLine", "title", "category", "severity", "description", "evidence"],
+  additionalProperties: false,
+};
+
+const COVERAGE_ENTRY_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    target: str("sliceId / partId（`path#partN`）/ 已登记文件相对路径"),
+    repo: str("多仓存在同名相对路径时必须给出以消歧"),
+    status: { type: "string", enum: ["scanned", "skipped"], description: "scanned = 已审查；skipped 必须给出 reason" },
+    reason: str("skipped 的原因（binary / generated / unsupported_language 等，不得为空）"),
+  },
+  required: ["target", "status"],
+  additionalProperties: false,
+};
+
+const DECISIVE_LOCATION_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    repo: str("所属仓库绝对路径；单仓或路径唯一时可省略"),
+    file: str("仓库相对路径"),
+    line: { type: "integer", minimum: 1, description: "决定性代码所在行（1-based，按 headCommit blob 或 dirty 快照校验）" },
+  },
+  required: ["file", "line"],
+  additionalProperties: false,
+};
+
+const INHERITED_RESOLUTION_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    findingId: str("inheritedFindings[] 中的 findingId"),
+    status: { type: "string", enum: INHERITED_RESOLUTION_STATUSES, description: "resolved / still_present / dismissed" },
+    reason: str("结论依据"),
+  },
+  required: ["findingId", "status"],
+  additionalProperties: false,
+};
+
+const TOOLS: readonly ToolDefinition[] = [
+  {
+    name: "code_review_inventory",
+    description: [
+      "建账与切片（审查流程第一步）：解析评审范围、读取新旧内容做 AST 分析（变更符号、风险标签、hunk 扩展），按 token 预算装箱为切片并落盘台账。",
+      "默认基准：工作区 dirty → 对 HEAD 的工作区差异 + 未跟踪文件（isWorkingTree: true）；工作区干净 → HEAD~1..HEAD；显式 base/head 或 sinceReviewId 可覆盖。",
+      "返回 reviewId（后续三个工具都用它）、files[]、slices[]（sliceId / parts / estimatedTokens）、coverage、contextFiles、inheritedFindings?、recommendedStrategy（passes / shuffleSeeds / requireBlastRadius，派单直接照此执行）。",
+    ].join("\n"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoPath: str("主仓路径（内部 realpath 规范化）"),
+        mode: { type: "string", enum: REVIEW_MODES, description: '"diff"：增量差异审查；"audit"：全量模块审计叠加层' },
+        relatedRepos: strArray("关联仓路径数组，用于跨仓影响面搜索（code_review_blast_radius 的 repos 只能从中选取）", "仓库绝对路径"),
+        base: str("显式基准 ref；给了就不再做「脏工作区 → 上一提交」回退"),
+        head: str("显式终点 ref，缺省 HEAD"),
+        sinceReviewId: reviewIdSchema("增量复审：以上次 committed review 的 headCommit 为基准，并继承其未解决 finding（dirty review 不可用）"),
+        includePaths: strArray("范围过滤：仅包含这些目录 / 文件（相对仓库根或绝对路径）", "目录或文件路径"),
+        excludeGlobs: strArray("范围过滤：追加排除的 glob", "glob 模式"),
+        maxSliceTokens: {
+          type: "integer",
+          minimum: MIN_SLICE_TOKENS,
+          maximum: MAX_SLICE_TOKENS,
+          description: `单个切片的 token 预算，${MIN_SLICE_TOKENS}..${MAX_SLICE_TOKENS}，默认 ${DEFAULT_SLICE_TOKENS}`,
+        },
+        effort: {
+          type: "string",
+          enum: EFFORT_LEVELS,
+          description: "审查投入档位，决定 recommendedStrategy.passes（low=1 / medium=2 / high=2 / max=3）与是否必跑 blast_radius，默认 medium",
+        },
+      },
+      required: ["repoPath", "mode"],
+      additionalProperties: false,
+    },
+    annotations: { title: "建账与切片", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "code_review_slice",
+    description: [
+      "读取切片内容（Detector 阅读用）：按 shuffleSeed 确定性重排条目并渲染（dirty 读快照、committed 读登记 blob），行号均为 1-based 闭区间；deleted 文件为 old 坐标空间。",
+      "format：diff_ast（默认，hunk 扩展到完整语法节点）/ skeleton（签名级摘要）/ full（整文件）；文件 ≤ 150 行时默认附完整带行号源码。",
+      "返回 estimatedTokens、truncated、items[]（fileRef / partId / blocks[]）与 coverageTargets[]（可直接喂给 code_review_ledger 的 mark_coverage）。",
+    ].join("\n"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        reviewId: reviewIdSchema("code_review_inventory 返回的 reviewId"),
+        sliceId: str("inventory.slices[] 中的 sliceId"),
+        shuffleSeed: { type: "integer", minimum: 0, maximum: 0xffffffff, description: "32 位非负整数，传本路 recommendedStrategy.shuffleSeeds[i]；缺省按 reviewId 派生" },
+        includeFullFileIfSmall: { type: "boolean", description: "默认 true：文件 ≤ 150 行时附完整带行号源码" },
+        format: { type: "string", enum: SLICE_FORMATS, description: '渲染格式："diff_ast"（默认）/ "skeleton" / "full"' },
+      },
+      required: ["reviewId", "sliceId"],
+      additionalProperties: false,
+    },
+    annotations: { title: "读取切片", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "code_review_blast_radius",
+    description: [
+      "跨仓影响面：对变更符号在已登记仓库（repoPath + relatedRepos）内做整词搜索，经 AST 过滤注释 / 字符串噪声后返回调用方 callers[]（fileRef / line / enclosingSymbol / snippet）。",
+      "riskTags 含 signature_change / deleted_file / renamed 的文件其变更符号必查；0 命中返回空 callers，不是错误。astFiltered: false 表示退化为纯文本匹配。",
+    ].join("\n"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        reviewId: reviewIdSchema("code_review_inventory 返回的 reviewId"),
+        sliceId: str("按该切片内的变更符号派生待查符号（与 symbols 至少提供一个，可同时给）"),
+        symbols: { type: "array", items: str("符号名（精确、整词匹配）"), minItems: 1, description: "符号名数组（与 sliceId 至少提供一个）" },
+        repos: { type: "array", items: str("仓库绝对路径"), minItems: 1, description: "只搜索这些仓库；必须是 [repoPath, ...relatedRepos] 的子集，缺省搜索全部" },
+        maxMatchesPerSymbol: {
+          type: "integer",
+          minimum: MIN_MATCHES_PER_SYMBOL,
+          maximum: MAX_MATCHES_PER_SYMBOL,
+          description: `每个符号最多返回的命中数，${MIN_MATCHES_PER_SYMBOL}..${MAX_MATCHES_PER_SYMBOL}，默认 ${DEFAULT_MAX_MATCHES_PER_SYMBOL}`,
+        },
+        includeGitHistory: { type: "boolean", description: "附带命中文件的 gitHistory（键为 `${repo}:${path}`）" },
+      },
+      required: ["reviewId"],
+      anyOf: [{ required: ["sliceId"] }, { required: ["symbols"] }],
+      additionalProperties: false,
+    },
+    annotations: { title: "跨仓影响面", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "code_review_ledger",
+    description: [
+      "审查台账（按 action 分派，per-review 跨进程排他锁，所有结论只认台账）：",
+      "mark_coverage：把 sliceId / partId / 文件标为 scanned 或 skipped（skipped 必须给 reason），返回 coverage 汇总；",
+      "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并；",
+      "record_vote：Verifier 三透镜（REACHABILITY / IMPACT / DEFENSES）投票 TRUE_POSITIVE / FALSE_POSITIVE，decisiveLocation 必须亲自核对；同 (findingId, lens) 只保留最新票；",
+      "render_report：由代码计票出报告（verified / unverified / 单投票者警告 / INCOMPLETE_COVERAGE），返回 revisionStamp 与 markdown，同状态重复渲染产物一致。",
+    ].join("\n"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: LEDGER_ACTIONS, description: "台账动作" },
+        reviewId: reviewIdSchema("code_review_inventory 返回的 reviewId"),
+        // mark_coverage
+        entries: { type: "array", items: COVERAGE_ENTRY_SCHEMA, description: "mark_coverage：要标记的 coverage 条目" },
+        // submit_candidates
+        passId: str("submit_candidates：检测路标识（如 p1-pi-worker），同 passId 重提幂等"),
+        reviewerModel: str("submit_candidates：检测模型名（记录到 reportedByPasses / reviewerModels）"),
+        findings: { type: "array", items: FINDING_INPUT_SCHEMA, description: "submit_candidates：候选 finding 数组" },
+        // record_vote
+        findingId: str("record_vote：要投票的 findingId"),
+        lens: { type: "string", enum: VOTE_LENSES, description: "record_vote：透镜 REACHABILITY / IMPACT / DEFENSES" },
+        verdict: { type: "string", enum: VOTE_VERDICTS, description: "record_vote：TRUE_POSITIVE / FALSE_POSITIVE" },
+        decisiveLocation: { ...DECISIVE_LOCATION_SCHEMA, description: "record_vote：验证者亲自核对过的决定性代码位置" },
+        rationale: str("record_vote：一句话依据"),
+        voterId: str("record_vote：投票者标识，须不同于所有 Detector 的 passId；同一 voterId 投满多透镜会触发 singleVoterWarnings"),
+        // render_report
+        requireVerification: { type: "boolean", description: "render_report：默认 true，被否决的 finding 不进入列表仅计数" },
+        minSeverity: { type: "string", enum: FINDING_SEVERITIES, description: "render_report：低于该严重度的 finding 不进入报告（默认 info）" },
+        markResolvedInherited: {
+          type: "array",
+          items: INHERITED_RESOLUTION_SCHEMA,
+          description: "render_report：对 inheritedFindings 的处理结论，渲染时原子写入台账",
+        },
+      },
+      required: ["action", "reviewId"],
+      allOf: [
+        requiredWhen("mark_coverage", ["entries"]),
+        requiredWhen("submit_candidates", ["passId", "findings"]),
+        requiredWhen("record_vote", ["findingId", "lens", "verdict", "decisiveLocation", "rationale"]),
+      ],
+      additionalProperties: false,
+    },
+    annotations: { title: "审查台账", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+];
+
+const INSTRUCTIONS = [
+  "code-review：跨仓通用代码审查，底层四工具 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger，完整流程见 code-review 技能。",
+  "顺序：① code_review_inventory 建账，记下 reviewId，按返回的 recommendedStrategy（passes / shuffleSeeds）派单；② 各路只读 Detector 用 code_review_slice（各路传自己的 shuffleSeed）与 code_review_blast_radius 深挖，再 code_review_ledger(submit_candidates / mark_coverage) 写回同一 reviewId；③ 另一组独立 Verifier 用 code_review_ledger(record_vote) 投三透镜，decisiveLocation 必须亲自核对；④ code_review_ledger(render_report) 收口。",
+  "所有结论只认台账，不认子代理自述；coverage 仍有 pending 时报告会标 INCOMPLETE_COVERAGE，不得宣称完整。",
+  "入参不合法或业务失败会返回 isError: true 与 structuredContent.error（code / message / details），按提示修正后重试即可，服务不会因此退出。",
+].join("\n");
+
+// ---------------------------------------------------------------------------
+// 通用 JSON Schema 子集校验（与 TOOLS[].inputSchema 共用）
+// ---------------------------------------------------------------------------
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+function matchesJsonType(value: unknown, type: string): boolean {
+  switch (type) {
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return isPlainObject(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "null":
+      return value === null;
+    default:
+      return typeof value === type;
+  }
+}
+
+function formatValue(value: unknown): string {
+  const text = JSON.stringify(value) ?? String(value);
+  return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+}
+
+function joinPath(path: string, key: string): string {
+  return path === "" ? key : `${path}.${key}`;
+}
+
+/** 把 `if: { properties: { action: { const } } }` 形态的条件渲染为「action=record_vote 时」这样的说明。 */
+function describeCondition(condition: JsonSchema): string {
+  const properties = isPlainObject(condition.properties) ? condition.properties : {};
+  const parts: string[] = [];
+  for (const [key, sub] of Object.entries(properties)) {
+    if (isPlainObject(sub) && "const" in sub) parts.push(`${key}=${typeof sub.const === "string" ? sub.const : formatValue(sub.const)}`);
+  }
+  return parts.length > 0 ? `${parts.join(" 且 ")} 时` : "";
+}
+
+/**
+ * 递归校验并收集全部问题（不 fail-fast，便于模型一次改完）。支持的 schema 关键字：
+ * type / enum / const / minimum / maximum / minLength / pattern / minItems / maxItems / items / properties / required /
+ * additionalProperties / anyOf / allOf / if-then-else。
+ */
+function validateAgainstSchema(value: unknown, schema: JsonSchema, path: string, issues: SchemaIssue[], note = ""): void {
+  if (Array.isArray(schema.anyOf)) {
+    const branches = schema.anyOf as JsonSchema[];
+    const matched = branches.some((branch) => {
+      const probe: SchemaIssue[] = [];
+      validateAgainstSchema(value, branch, path, probe, note);
+      return probe.length === 0;
+    });
+    if (!matched) {
+      const singleKeys = branches.map((branch) => (Array.isArray(branch.required) && branch.required.length === 1 ? String(branch.required[0]) : null));
+      issues.push({
+        path,
+        message: singleKeys.every((key) => key !== null) ? `${singleKeys.join(" 或 ")} 至少提供一个` : "不满足任一分支条件（anyOf）",
+      });
+    }
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const sub of schema.allOf as JsonSchema[]) validateAgainstSchema(value, sub, path, issues, note);
+  }
+  if (isPlainObject(schema.if)) {
+    const probe: SchemaIssue[] = [];
+    validateAgainstSchema(value, schema.if, path, probe, note);
+    if (probe.length === 0) {
+      if (isPlainObject(schema.then)) validateAgainstSchema(value, schema.then, path, issues, describeCondition(schema.if));
+    } else if (isPlainObject(schema.else)) {
+      validateAgainstSchema(value, schema.else, path, issues, note);
+    }
+  }
+  if ("const" in schema && value !== schema.const) {
+    issues.push({ path, message: `${note}必须为 ${formatValue(schema.const)}（实际 ${formatValue(value)}）` });
+  }
+  if (Array.isArray(schema.enum)) {
+    const allowed = schema.enum as unknown[];
+    if (!allowed.includes(value)) {
+      issues.push({ path, message: `${note}非法枚举值 ${formatValue(value)}（允许: ${allowed.map((item) => String(item)).join(" / ")}）` });
+    }
+  }
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? (schema.type as unknown[]).map(String) : [String(schema.type)];
+    if (!types.some((type) => matchesJsonType(value, type))) {
+      issues.push({ path, message: `${note}类型错误：期望 ${types.join(" | ")}，实际 ${jsonTypeOf(value)}` });
+      return;
+    }
+  }
+  if (typeof value === "number") {
+    const minimum = typeof schema.minimum === "number" ? schema.minimum : undefined;
+    const maximum = typeof schema.maximum === "number" ? schema.maximum : undefined;
+    if (minimum !== undefined && value < minimum) {
+      issues.push({ path, message: `${note}越界：必须${maximum !== undefined ? `在 ${minimum}..${maximum} 范围内` : ` >= ${minimum}`}（实际 ${value}）` });
+    } else if (maximum !== undefined && value > maximum) {
+      issues.push({ path, message: `${note}越界：必须${minimum !== undefined ? `在 ${minimum}..${maximum} 范围内` : ` <= ${maximum}`}（实际 ${value}）` });
+    }
+  }
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && [...value].length < schema.minLength) {
+      issues.push({ path, message: `${note}长度不足：minLength ${schema.minLength}，实际 ${[...value].length}` });
+    }
+    if (typeof schema.pattern === "string" && !new RegExp(schema.pattern, "u").test(value)) {
+      issues.push({ path, message: `${note}格式不合法：需匹配 ${schema.pattern}（实际 ${formatValue(value)}）` });
+    }
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      issues.push({ path, message: `${note}数组至少 ${schema.minItems} 项（实际 ${value.length}）` });
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      issues.push({ path, message: `${note}数组最多 ${schema.maxItems} 项（实际 ${value.length}）` });
+    }
+    if (isPlainObject(schema.items)) {
+      value.forEach((item, index) => validateAgainstSchema(item, schema.items as JsonSchema, `${path}[${index}]`, issues, note));
+    }
+  }
+  if (isPlainObject(value)) {
+    const properties = isPlainObject(schema.properties) ? schema.properties : {};
+    const required = Array.isArray(schema.required) ? (schema.required as unknown[]).map(String) : [];
+    for (const key of required) {
+      if (!Object.hasOwn(value, key)) issues.push({ path: joinPath(path, key), message: `${note}缺少必填字段` });
+    }
+    for (const [key, sub] of Object.entries(properties)) {
+      if (Object.hasOwn(value, key)) validateAgainstSchema(value[key], sub as JsonSchema, joinPath(path, key), issues, note);
+    }
+    const additional = schema.additionalProperties;
+    for (const key of Object.keys(value)) {
+      if (Object.hasOwn(properties, key)) continue;
+      if (additional === false) {
+        issues.push({ path: joinPath(path, key), message: `${note}未知属性（additionalProperties: false，仅允许: ${Object.keys(properties).join(" / ")}）` });
+      } else if (isPlainObject(additional)) {
+        validateAgainstSchema(value[key], additional, joinPath(path, key), issues, note);
+      }
+    }
+  }
+}
+
+function validateArguments(args: Record<string, unknown>, schema: JsonSchema): SchemaIssue[] {
+  const issues: SchemaIssue[] = [];
+  validateAgainstSchema(args, schema, "", issues);
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// 工具分发
+// ---------------------------------------------------------------------------
+
+function okResult(data: unknown): ToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
+}
+
+function errorResult(body: ToolErrorBody): ToolResult {
+  return { content: [{ type: "text", text: body.message }], structuredContent: { error: body }, isError: true };
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
+async function dispatchLedger(args: Record<string, unknown>): Promise<unknown> {
+  const reviewId = args.reviewId as string;
+  const action = args.action as string;
+  switch (action) {
+    case "mark_coverage":
+      return { action, ...(await markCoverage(reviewId, args.entries as MarkCoverageEntry[])) };
+    case "submit_candidates":
+      return {
+        action,
+        ...(await submitCandidates(reviewId, {
+          passId: args.passId as string,
+          ...(args.reviewerModel !== undefined ? { reviewerModel: args.reviewerModel as string } : {}),
+          findings: args.findings as CandidateFindingInput[],
+        })),
+      };
+    case "record_vote":
+      return {
+        action,
+        ...(await recordVote(reviewId, {
+          findingId: args.findingId as string,
+          lens: args.lens as VoteLens,
+          verdict: args.verdict as VoteVerdict,
+          decisiveLocation: args.decisiveLocation as DecisiveLocationInput,
+          rationale: args.rationale as string,
+          ...(args.voterId !== undefined ? { voterId: args.voterId as string } : {}),
+        })),
+      };
+    case "render_report":
+      return {
+        action,
+        ...(await renderReport(reviewId, {
+          ...(args.requireVerification !== undefined ? { requireVerification: args.requireVerification as boolean } : {}),
+          ...(args.minSeverity !== undefined ? { minSeverity: args.minSeverity as FindingSeverity } : {}),
+          ...(args.markResolvedInherited !== undefined
+            ? { markResolvedInherited: args.markResolvedInherited as Array<{ findingId: string; status: InheritedResolutionStatus; reason?: string }> }
+            : {}),
+        })),
+      };
+    default:
+      throw new Error(`未实现的台账动作: ${String(action)}`);
+  }
+}
+
+/** 入参已通过 schema 校验后的业务分发；任何抛出都由 callTool 转为 TOOL_ERROR。 */
+async function dispatchTool(name: ToolName, args: Record<string, unknown>): Promise<unknown> {
+  switch (name) {
+    case "code_review_inventory":
+      return buildInventory(args as unknown as InventoryParams);
+    case "code_review_slice":
+      return readSlice(args as unknown as ReadSliceParams);
+    case "code_review_blast_radius":
+      return analyzeBlastRadius(args as unknown as BlastRadiusParams);
+    case "code_review_ledger":
+      return dispatchLedger(args);
+    default:
+      throw new Error(`未实现的工具: ${String(name)}`);
+  }
+}
+
+async function callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+  const tool = TOOLS.find((candidate) => candidate.name === name);
+  if (!tool) {
+    return errorResult({ code: "UNKNOWN_TOOL", tool: name, message: `未知工具 "${name}"，本服务仅提供：${TOOL_NAMES.join(" / ")}` });
+  }
+  const details = validateArguments(args, tool.inputSchema);
+  if (details.length > 0) {
+    // 文本与 structuredContent.error.message 一致：逐条列出全部问题，便于模型一次改完
+    const message = [
+      `${tool.name} 入参校验失败（共 ${details.length} 处）：`,
+      ...details.map((issue) => `- ${issue.path === "" ? "(arguments)" : issue.path}: ${issue.message}`),
+    ].join("\n");
+    return errorResult({ code: "INVALID_ARGUMENT", tool: tool.name, message, details });
+  }
+  try {
+    return okResult(await dispatchTool(tool.name, args));
+  } catch (error) {
+    return errorResult({ code: "TOOL_ERROR", tool: tool.name, message: `${tool.name} 执行失败：${describeError(error)}` });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 编解码
+// ---------------------------------------------------------------------------
+
+const PARSE_ERROR = -32700;
+const INVALID_REQUEST = -32600;
+const METHOD_NOT_FOUND = -32601;
+const INTERNAL_ERROR = -32603;
+
+class RpcError extends Error {
+  code: number;
+  /** 无法从请求中取得合法 id 时为 null；通知（无 id）不会走到错误路径。 */
+  replyId: string | number | null;
+
+  constructor(code: number, message: string, replyId: string | number | null) {
+    super(message);
+    this.name = "RpcError";
+    this.code = code;
+    this.replyId = replyId;
+  }
+}
+
+function isRequestId(id: unknown): id is string | number | null {
+  return typeof id === "string" || id === null || (typeof id === "number" && Number.isFinite(id));
+}
+
+function initializeResult(params: unknown): unknown {
+  const requested = isPlainObject(params) && typeof params.protocolVersion === "string" ? params.protocolVersion : undefined;
+  const protocolVersion = requested !== undefined && SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_PROTOCOL_VERSIONS[0];
+  return {
+    protocolVersion,
+    capabilities: { tools: { listChanged: false } },
+    serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+    instructions: INSTRUCTIONS,
+  };
+}
+
+async function callToolFromParams(params: unknown): Promise<ToolResult> {
+  if (!isPlainObject(params)) {
+    return errorResult({ code: "INVALID_REQUEST", message: "tools/call 的 params 必须是对象且包含 name（工具名）" });
+  }
+  const name = params.name;
+  if (typeof name !== "string" || name === "") {
+    return errorResult({ code: "INVALID_REQUEST", message: "tools/call 缺少工具名（params.name 必须是非空字符串）" });
+  }
+  const raw = params.arguments;
+  if (raw !== undefined && raw !== null && !isPlainObject(raw)) {
+    return errorResult({ code: "INVALID_REQUEST", tool: name, message: `tools/call 的 arguments 必须是对象（实际 ${jsonTypeOf(raw)}）` });
+  }
+  return callTool(name, (raw ?? {}) as Record<string, unknown>);
+}
+
+/** 处理一条已解析的消息：返回响应对象；通知（无 id）返回 null。协议层错误以 RpcError 抛出。 */
+async function handleRequest(message: unknown): Promise<unknown | null> {
+  if (!isPlainObject(message)) {
+    throw new RpcError(INVALID_REQUEST, "Invalid Request：请求必须是 JSON-RPC 2.0 对象（不支持批量数组）", null);
+  }
+  const hasId = Object.hasOwn(message, "id");
+  const id = message.id;
+  let replyId: string | number | null = null;
+  if (hasId) {
+    if (!isRequestId(id)) throw new RpcError(INVALID_REQUEST, "Invalid Request：id 必须是字符串、数字或 null", null);
+    replyId = id;
+  }
+  if (message.jsonrpc !== "2.0") {
+    throw new RpcError(INVALID_REQUEST, `Invalid Request：jsonrpc 必须为 "2.0"（实际 ${formatValue(message.jsonrpc)}）`, replyId);
+  }
+  const method = message.method;
+  if (typeof method !== "string" || method === "") {
+    throw new RpcError(INVALID_REQUEST, "Invalid Request：缺少 method 字符串", replyId);
+  }
+  const params = message.params;
+  if (params !== undefined && !isPlainObject(params) && !Array.isArray(params)) {
+    throw new RpcError(INVALID_REQUEST, `Invalid Request：params 必须是对象或数组（实际 ${jsonTypeOf(params)}）`, replyId);
+  }
+  if (!hasId) return null;
+
+  switch (method) {
+    case "initialize":
+      return initializeResult(params);
+    case "ping":
+      return {};
+    case "tools/list":
+      return { tools: TOOLS };
+    case "tools/call":
+      return callToolFromParams(params);
+    case "resources/list":
+      return { resources: [] };
+    case "prompts/list":
+      return { prompts: [] };
+    default:
+      throw new RpcError(METHOD_NOT_FOUND, `Method not found: ${method}`, replyId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// stdio 主循环
+// ---------------------------------------------------------------------------
+
+let queue: Promise<void> = Promise.resolve();
+let inputEnded = false;
+let pendingWrites = 0;
+
+function logStderr(text: string): void {
+  try {
+    process.stderr.write(`[code-review] ${text}\n`);
+  } catch {
+    // stderr 不可用时静默：诊断信息不能反过来拖垮协议
+  }
+}
+
+function maybeExit(): void {
+  if (inputEnded && pendingWrites === 0) process.exit(0);
+}
+
+function send(payload: unknown): void {
+  let line: string;
+  try {
+    line = `${JSON.stringify(payload)}\n`;
+  } catch (error) {
+    logStderr(`响应序列化失败: ${describeError(error)}`);
+    line = `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: isPlainObject(payload) ? payload.id : null,
+      error: { code: INTERNAL_ERROR, message: `响应序列化失败: ${describeError(error)}` },
+    })}\n`;
+  }
+  pendingWrites += 1;
+  process.stdout.write(line, () => {
+    pendingWrites -= 1;
+    maybeExit();
+  });
+}
+
+function sendError(replyId: string | number | null, code: number, message: string): void {
+  send({ jsonrpc: "2.0", id: replyId, error: { code, message } });
+}
+
+async function processLine(line: string): Promise<void> {
+  let message: unknown;
+  try {
+    message = JSON.parse(line);
+  } catch (error) {
+    sendError(null, PARSE_ERROR, `Parse error：不是合法 JSON（${describeError(error).slice(0, 200)}）`);
+    return;
+  }
+  let response: unknown | null;
+  try {
+    response = await handleRequest(message);
+  } catch (error) {
+    if (error instanceof RpcError) {
+      sendError(error.replyId, error.code, error.message);
+    } else {
+      // handleRequest 内部的意外异常：记录到 stderr，并以 -32603 回应，进程继续
+      logStderr(`处理请求时发生未预期异常: ${error instanceof Error ? error.stack ?? error.message : describeError(error)}`);
+      const replyId = isPlainObject(message) && isRequestId(message.id) ? message.id : null;
+      sendError(replyId, INTERNAL_ERROR, `Internal error: ${describeError(error)}`);
+    }
+    return;
+  }
+  if (response !== null) send({ jsonrpc: "2.0", id: (message as { id: string | number | null }).id, result: response });
+}
+
+function enqueue(line: string): void {
+  queue = queue.then(() => processLine(line)).catch((error: unknown) => {
+    // processLine 自身不应抛出；这里只是兜底，保证队列继续运转
+    logStderr(`请求处理队列异常: ${error instanceof Error ? error.stack ?? error.message : describeError(error)}`);
+  });
+}
+
+function startStdioLoop(): void {
+  process.stdin.setEncoding("utf8");
+  let buffer = "";
+  process.stdin.on("data", (chunk: string) => {
+    buffer += chunk;
+    let index = buffer.indexOf("\n");
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      index = buffer.indexOf("\n");
+      if (line !== "") enqueue(line);
+    }
+  });
+  const finish = (): void => {
+    inputEnded = true;
+    // 排空队列后，最后一个 stdout 写回调（或此处）负责退出
+    queue.then(() => maybeExit(), () => maybeExit());
+  };
+  process.stdin.on("end", finish);
+  process.stdin.on("error", (error) => {
+    logStderr(`stdin 读取失败，按结束处理: ${describeError(error)}`);
+    finish();
+  });
+  process.stdout.on("error", (error) => {
+    logStderr(`stdout 写入失败: ${describeError(error)}`);
+  });
+  // 业务模块均在请求路径内自行处理错误；这里的兜底只记录、不退出，避免单个异常让宿主失去全部工具
+  process.on("uncaughtException", (error) => {
+    logStderr(`未捕获异常（进程继续运行）: ${error instanceof Error ? error.stack ?? error.message : describeError(error)}`);
+  });
+  process.on("unhandledRejection", (reason) => {
+    logStderr(`未处理的 Promise 拒绝（进程继续运行）: ${reason instanceof Error ? reason.stack ?? reason.message : describeError(reason)}`);
+  });
+}
+
+// 启动期自检：工具定义与 TOOL_NAMES 一一对应，且每个 inputSchema 都是严格对象 schema
+for (const name of TOOL_NAMES) {
+  const tool = TOOLS.find((candidate) => candidate.name === name);
+  if (!tool || tool.inputSchema.type !== "object" || tool.inputSchema.additionalProperties !== false) {
+    throw new Error(`server 自检失败：工具 ${name} 缺少定义或 inputSchema 不是严格对象 schema`);
+  }
+}
+if (TOOLS.length !== TOOL_NAMES.length) {
+  throw new Error(`server 自检失败：工具定义数量 ${TOOLS.length} 与 TOOL_NAMES ${TOOL_NAMES.length} 不一致`);
+}
+
+startStdioLoop();
