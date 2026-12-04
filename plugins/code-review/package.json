@@ -1,0 +1,19 @@
+{
+  "name": "code-review",
+  "version": "1.0.0",
+  "private": true,
+  "description": "跨仓通用代码审查 MCP server：web-tree-sitter WASM AST 短窗口切片 + 确定性审查台账与三透镜验证",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "setup": "bash scripts/setup.sh",
+    "selfcheck": "node src/types.ts"
+  },
+  "dependencies": {
+    "web-tree-sitter": "0.24.2",
+    "tree-sitter-wasms": "0.1.13"
+  }
+}

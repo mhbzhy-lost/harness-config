@@ -124,7 +124,7 @@ class QwenRoutingConfigTest(unittest.TestCase):
                 (ROOT / "qwen/agents/test-runner.md").resolve(),
             )
 
-            for name in ("deepseek-search", "home-connect", "playwright"):
+            for name in ("code-review", "deepseek-search", "home-connect", "playwright"):
                 link = ext_dir / name
                 self.assertTrue(link.is_symlink(), msg=f"缺少插件软链: {link}")
                 self.assertEqual(link.resolve(), (ROOT / "plugins" / name).resolve())

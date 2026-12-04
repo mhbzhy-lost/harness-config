@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "code-review",
+  "version": "1.0.0",
+  "description": "跨仓通用代码审查：web-tree-sitter WASM AST 短窗口切片 + 确定性审查台账与三透镜对抗验证，暴露 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger 四个 MCP 工具",
+  "license": "MIT",
+  "keywords": [
+    "code-review",
+    "ast",
+    "tree-sitter",
+    "diff",
+    "audit",
+    "mcp"
+  ]
+}
