@@ -1,0 +1,910 @@
+/**
+ * tests/test_code_review_ledger.mjs — Task 4：并发安全审查台账、三透镜裁判状态机与报告渲染器测试。
+ *
+ * 覆盖 Review Focus #3 & #4：
+ * - 跨仓同名相对路径（repoA / repoB 均含 src/index.ts）在去重 / 投票 / 覆盖率上严格隔离，`../` 与软链逃逸被拒绝；
+ * - committed review 按 pinned headCommit 的 git blob 校验行号（deleted 文件走 baseRef 旧路径），
+ *   dirty review 按已保存快照校验，工作区后续修改不影响；
+ * - 去重正反例（同文件 + 同 category + 行距 <= 5 + 标题 Jaccard >= 0.4）与同 passId 幂等；
+ * - 0/1/2/3 票完备状态机（2 票封顶 medium、3/3 high、tp < 2 rejected_false_positive）与单投票者提示；
+ * - `skipped` 无 reason 报错、`pending > 0` 标 INCOMPLETE_COVERAGE、revisionStamp 确定性；
+ * - 6 路真实子进程 + 进程内并发 submitCandidates / recordVote 零丢更新、无 ENOENT rename、陈旧锁回收。
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import * as ledger from "../plugins/code-review/src/ledger.ts";
+import { canonicalFileKey, DEFAULT_SLICE_TOKENS, EMPTY_TREE_HASH } from "../plugins/code-review/src/types.ts";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const LEDGER_URL = pathToFileURL(join(ROOT, "plugins", "code-review", "src", "ledger.ts")).href;
+
+// ---------------------------------------------------------------------------
+// fixtures
+// ---------------------------------------------------------------------------
+
+function runGit(cwd, args) {
+  return execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+}
+
+function writeFileAt(path, content) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+function initGitRepo(dir, files) {
+  for (const [rel, content] of Object.entries(files)) writeFileAt(join(dir, rel), content);
+  runGit(dir, ["init", "-q"]);
+  runGit(dir, ["add", "-A"]);
+  runGit(dir, ["commit", "-q", "-m", "init"]);
+  return runGit(dir, ["rev-parse", "HEAD"]);
+}
+
+function sourceLines(count, prefix) {
+  return Array.from({ length: count }, (_, index) => `export const ${prefix}${index + 1} = ${index + 1};`).join("\n") + "\n";
+}
+
+function listDir(dir) {
+  return readdirSync(dir, { recursive: true }).map(String).sort();
+}
+
+function makeInit(reviewId, repoPath, overrides = {}) {
+  const headCommit = overrides.headCommit ?? "HEAD";
+  return {
+    reviewId,
+    mode: "diff",
+    effort: "medium",
+    repoPath,
+    relatedRepos: [],
+    baseRef: EMPTY_TREE_HASH,
+    headCommit,
+    isWorkingTree: false,
+    maxSliceTokens: DEFAULT_SLICE_TOKENS,
+    repoHeadCommits: { [repoPath]: headCommit },
+    repoSnapshots: {},
+    files: [],
+    slices: [],
+    coverage: [],
+    inheritedFindings: [],
+    ...overrides,
+  };
+}
+
+function invFile(fileRef, status, lineCount, extra = {}) {
+  return {
+    fileRef,
+    status,
+    addedLines: 0,
+    deletedLines: 0,
+    isBinary: false,
+    lineCount,
+    astMode: "fallback",
+    riskTags: [],
+    changedSymbols: [],
+    symbolCount: 0,
+    partIds: [fileRef.path],
+    coverageStatus: "pending",
+    autoContracted: false,
+    ...extra,
+  };
+}
+
+function candidate(file, startLine, extra = {}) {
+  return {
+    file,
+    startLine,
+    endLine: startLine,
+    title: `Finding at ${file}:${startLine}`,
+    category: "logic",
+    severity: "medium",
+    description: `desc ${startLine}`,
+    evidence: `evidence ${startLine}`,
+    ...extra,
+  };
+}
+
+function vote(findingId, lens, verdict, voterId, line = 1) {
+  return {
+    findingId,
+    lens,
+    verdict,
+    decisiveLocation: { file: "src/a.ts", line },
+    rationale: `${lens} says ${verdict}`,
+    voterId,
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+async function withStateDir(fn) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "cr-ledger-")));
+  const stateDir = join(base, "state");
+  const previous = process.env.CODE_REVIEW_STATE_DIR;
+  process.env.CODE_REVIEW_STATE_DIR = stateDir;
+  try {
+    return await fn({ base, stateDir });
+  } finally {
+    if (previous === undefined) delete process.env.CODE_REVIEW_STATE_DIR;
+    else process.env.CODE_REVIEW_STATE_DIR = previous;
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. 跨仓同名路径隔离与软链逃逸阻断
+// ---------------------------------------------------------------------------
+
+test("test_cross_repo_same_relative_path_isolation_and_symlink_blocking", async () =>
+  withStateDir(async ({ base, stateDir }) => {
+    assert.equal(ledger.getStateDir(), stateDir, "CODE_REVIEW_STATE_DIR 必须覆盖默认状态目录");
+
+    const repoA = join(base, "repoA");
+    const repoB = join(base, "repoB");
+    const outside = join(base, "outside");
+    const headA = initGitRepo(repoA, { "src/index.ts": sourceLines(10, "a") });
+    const headB = initGitRepo(repoB, { "src/index.ts": sourceLines(40, "b") });
+    mkdirSync(outside);
+    writeFileSync(join(outside, "secret.ts"), sourceLines(100, "s"));
+    symlinkSync(join(outside, "secret.ts"), join(repoA, "escape.ts"));
+    symlinkSync(outside, join(repoA, "escape-dir"));
+
+    const reviewId = "review-xrepo";
+    const init = makeInit(reviewId, repoA, {
+      headCommit: headA,
+      relatedRepos: [repoB],
+      repoHeadCommits: { [repoA]: headA, [repoB]: headB },
+      coverage: [
+        { target: "src/index.ts", repo: repoA, kind: "file", status: "pending" },
+        { target: "src/index.ts", repo: repoB, kind: "file", status: "pending" },
+      ],
+    });
+    const state = ledger.createLedger(init);
+    assert.equal(state.schemaVersion, 1);
+    assert.equal(state.revision, 0);
+    assert.deepEqual(state.relatedRepos, [repoB]);
+    assert.deepEqual(state.findings, []);
+    assert.ok(existsSync(join(stateDir, `${reviewId}.json`)), "台账必须落在状态目录");
+
+    const repoListingBefore = [listDir(repoA), listDir(repoB)];
+    const result = await ledger.submitCandidates(reviewId, {
+      passId: "p1",
+      findings: [
+        candidate("src/index.ts", 3), // 0：多仓同名且未指定 repo → 歧义拒绝
+        candidate("src/index.ts", 30, { repo: repoB }), // 1：repoB 有 40 行 → 接受
+        candidate("src/index.ts", 30, { repo: repoA }), // 2：repoA 仅 10 行 → 行号越界
+        candidate("../outside/secret.ts", 3), // 3：../ 穿越
+        candidate("escape.ts", 3, { repo: repoA }), // 4：文件软链逃逸
+        candidate("escape-dir/secret.ts", 3, { repo: repoA }), // 5：目录软链逃逸
+        candidate(join(outside, "secret.ts"), 3), // 6：绝对路径指向仓外
+        candidate("secret.ts", 3, { repo: outside }), // 7：未登记仓库
+      ],
+    });
+    assert.equal(result.accepted.length, 1);
+    assert.deepEqual(result.merged, []);
+    const reasons = Object.fromEntries(result.rejected.map((entry) => [entry.index, entry.reason]));
+    assert.deepEqual(Object.keys(reasons).map(Number).sort(), [0, 2, 3, 4, 5, 6, 7]);
+    assert.match(reasons[0], /显式指定 repo/);
+    assert.match(reasons[2], /行号越界/);
+    assert.match(reasons[3], /\.\.|穿越/);
+    assert.match(reasons[4], /越界/);
+    assert.match(reasons[5], /越界/);
+    assert.match(reasons[6], /越界/);
+    assert.match(reasons[7], /未登记/);
+    assert.equal(result.accepted[0].fileRef.repo, repoB);
+    assert.equal(result.accepted[0].fileRef.path, "src/index.ts");
+    assert.deepEqual([listDir(repoA), listDir(repoB)], repoListingBefore, "绝不向被审仓库写入任何文件");
+    assert.equal(ledger.loadLedger(reviewId).rejectedSubmissions.length, 7, "非法项必须进 rejectedSubmissions");
+
+    // 同名相对路径 + 同标题 + 同 category：跨仓绝不合并
+    const isolated = await ledger.submitCandidates(reviewId, {
+      passId: "p2",
+      findings: [
+        candidate("src/index.ts", 3, { repo: repoA, title: "Shared title", category: "security" }),
+        candidate("src/index.ts", 3, { repo: repoB, title: "Shared title", category: "security" }),
+      ],
+    });
+    assert.equal(isolated.accepted.length, 2);
+    assert.deepEqual(isolated.merged, []);
+    const [findingA, findingB] = isolated.accepted;
+    assert.notEqual(findingA.findingId, findingB.findingId);
+    assert.notEqual(canonicalFileKey(findingA.fileRef), canonicalFileKey(findingB.fileRef));
+
+    // 投票：歧义相对路径拒绝；repoA 行号按 repoA 校验；repoB 投票不影响 repoA finding
+    const ambiguousVote = { ...vote(findingB.findingId, "REACHABILITY", "TRUE_POSITIVE", "v0", 35), decisiveLocation: { file: "src/index.ts", line: 35 } };
+    await assert.rejects(ledger.recordVote(reviewId, ambiguousVote), /显式指定 repo/);
+    await assert.rejects(
+      ledger.recordVote(reviewId, { ...vote(findingA.findingId, "REACHABILITY", "TRUE_POSITIVE", "v1", 35), decisiveLocation: { repo: repoA, file: "src/index.ts", line: 35 } }),
+      /行号/,
+    );
+    const voted = await ledger.recordVote(reviewId, {
+      ...vote(findingB.findingId, "REACHABILITY", "TRUE_POSITIVE", "v2", 35),
+      decisiveLocation: { repo: repoB, file: "src/index.ts", line: 35 },
+    });
+    assert.equal(voted.votes.REACHABILITY.decisiveLocation.fileRef.repo, repoB);
+    assert.equal(voted.votes.REACHABILITY.decisiveLocation.line, 35);
+    assert.equal(ledger.loadLedger(reviewId).findings.find((f) => f.findingId === findingA.findingId).votes.REACHABILITY, undefined);
+
+    // 覆盖率：多仓同名 target 必须显式 repo
+    await assert.rejects(ledger.markCoverage(reviewId, [{ target: "src/index.ts", status: "scanned" }]), /歧义|显式指定 repo/);
+    const coverage = await ledger.markCoverage(reviewId, [{ target: "src/index.ts", repo: repoB, status: "scanned" }]);
+    assert.deepEqual([coverage.summary.total, coverage.summary.scanned, coverage.summary.pending], [2, 1, 1]);
+
+    // reviewId 严格校验：禁止状态目录穿越
+    assert.throws(() => ledger.createLedger({ ...init, reviewId: "../evil" }), /reviewId/);
+    assert.throws(() => ledger.createLedger({ ...init, reviewId: "a/b" }), /reviewId/);
+    assert.throws(() => ledger.loadLedger("../../etc/passwd"), /reviewId/);
+    assert.throws(() => ledger.getSnapshotPath("..", { repo: repoA, path: "src/index.ts" }), /reviewId/);
+    assert.throws(() => ledger.getSnapshotPath("ok-review", { repo: repoA, path: "../escape.ts" }), /\.\.|穿越/);
+    await assert.rejects(ledger.submitCandidates("a/b", { passId: "p", findings: [] }), /reviewId/);
+    await assert.rejects(ledger.recordVote("..", vote("F-x", "IMPACT", "TRUE_POSITIVE", "v")), /reviewId/);
+    assert.equal(existsSync(join(base, "evil.json")), false, "不得在状态目录之外产生文件");
+    assert.deepEqual(readdirSync(base).sort(), ["outside", "repoA", "repoB", "state"]);
+
+    // 已有台账不可被覆盖；原始台账（无 finding / revision 0）允许重建；不存在的台账给出明确错误
+    assert.throws(() => ledger.createLedger(init), /已存在/);
+    const pristineInit = makeInit("review-pristine", repoA, { headCommit: headA, repoHeadCommits: { [repoA]: headA } });
+    ledger.createLedger(pristineInit);
+    ledger.createLedger(pristineInit);
+    assert.equal(existsSync(join(stateDir, "review-pristine.json")), true);
+    await assert.rejects(ledger.submitCandidates("no-such-review", { passId: "p", findings: [] }), /不存在/);
+
+    // 默认状态目录
+    const saved = process.env.CODE_REVIEW_STATE_DIR;
+    delete process.env.CODE_REVIEW_STATE_DIR;
+    try {
+      assert.equal(ledger.getStateDir(), resolve(join(homedir(), ".local/state/harness-code-review")));
+    } finally {
+      process.env.CODE_REVIEW_STATE_DIR = saved;
+    }
+  }));
+
+// ---------------------------------------------------------------------------
+// 2. committed head blob 与 dirty 快照校验
+// ---------------------------------------------------------------------------
+
+test("test_snapshot_validation_for_committed_head_and_dirty_snapshot", async () =>
+  withStateDir(async ({ base, stateDir }) => {
+    const repo = join(base, "repo");
+    const a30 = sourceLines(30, "a");
+    const gone20 = sourceLines(20, "g");
+    initGitRepo(repo, { "src/a.ts": a30, "src/gone.ts": gone20 });
+    runGit(repo, ["rm", "-q", "src/gone.ts"]);
+    runGit(repo, ["commit", "-q", "-m", "remove gone"]);
+    const head2 = runGit(repo, ["rev-parse", "HEAD"]);
+    const aRef = { repo, path: "src/a.ts" };
+    const goneRef = { repo, path: "src/gone.ts" };
+
+    // committed review：HEAD~1..HEAD，行号按 pinned headCommit 的 blob 校验
+    ledger.createLedger(
+      makeInit("review-committed", repo, {
+        baseRef: "HEAD~1",
+        headCommit: head2,
+        repoHeadCommits: { [repo]: head2 },
+        files: [invFile(aRef, "modified", 30), invFile(goneRef, "deleted", 20, { oldFileRef: goneRef })],
+      }),
+    );
+    writeFileSync(join(repo, "src/a.ts"), sourceLines(3, "x")); // 工作区随后缩短（未提交）
+    let result = await ledger.submitCandidates("review-committed", {
+      passId: "p1",
+      findings: [
+        candidate("src/a.ts", 25, { title: "committed line 25" }),
+        candidate("src/a.ts", 31, { title: "committed line 31" }),
+        candidate("src/gone.ts", 15, { title: "deleted line 15 from baseRef" }),
+        candidate("src/gone.ts", 25, { title: "deleted line 25 beyond old blob" }),
+      ],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [1, 3], JSON.stringify(result.rejected));
+    assert.equal(result.accepted.length, 2);
+    assert.match(result.rejected[0].reason, /行号越界/);
+
+    // 提交缩短后仍按登记的 head2 校验，不受后续提交影响
+    runGit(repo, ["add", "-A"]);
+    runGit(repo, ["commit", "-q", "-m", "shrink"]);
+    result = await ledger.submitCandidates("review-committed", {
+      passId: "p2",
+      findings: [candidate("src/a.ts", 25, { title: "still valid against pinned head" })],
+    });
+    assert.deepEqual(result.rejected, []);
+    assert.equal(result.accepted.length, 1);
+
+    // dirty review：以保存的快照为基准
+    const dirty = makeInit("review-dirty", repo, { isWorkingTree: true, baseRef: "HEAD", headCommit: head2, repoHeadCommits: { [repo]: head2 } });
+    const meta = ledger.saveSnapshotFile("review-dirty", aRef, a30);
+    assert.equal(meta.lineCount, 30);
+    assert.equal(meta.byteLength, Buffer.byteLength(a30));
+    assert.equal(meta.sha256, createHash("sha256").update(a30).digest("hex"));
+    assert.deepEqual(meta.fileRef, aRef);
+    assert.ok(meta.snapshotPath.startsWith(stateDir), "快照必须位于状态目录内");
+    assert.ok(existsSync(meta.snapshotPath));
+    assert.equal(ledger.readSnapshotFile("review-dirty", aRef), a30);
+    assert.equal(ledger.readSnapshotFile("review-dirty", goneRef), null);
+    dirty.repoSnapshots = { [canonicalFileKey(aRef)]: meta };
+    ledger.createLedger(dirty);
+
+    writeFileSync(join(repo, "src/a.ts"), sourceLines(3, "y"));
+    result = await ledger.submitCandidates("review-dirty", {
+      passId: "p1",
+      findings: [candidate("src/a.ts", 25, { title: "dirty 25 within snapshot" }), candidate("src/a.ts", 31, { title: "dirty 31 beyond snapshot" })],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [1]);
+    writeFileSync(join(repo, "src/a.ts"), sourceLines(60, "z")); // 工作区变长也不能越过快照
+    result = await ledger.submitCandidates("review-dirty", {
+      passId: "p2",
+      findings: [candidate("src/a.ts", 45, { title: "dirty 45 beyond snapshot" })],
+    });
+    assert.equal(result.rejected.length, 1);
+    assert.match(result.rejected[0].reason, /行号越界.*30/);
+
+    // 非 git 关联仓：committed review 回退到经边界校验的磁盘文件；目录软链逃逸被拒绝
+    const plain = join(base, "plain");
+    writeFileAt(join(plain, "src/b.ts"), sourceLines(20, "b"));
+    symlinkSync(repo, join(plain, "repo-link"));
+    ledger.createLedger(
+      makeInit("review-plain", repo, { headCommit: head2, baseRef: "HEAD~1", repoHeadCommits: { [repo]: head2 }, relatedRepos: [plain] }),
+    );
+    result = await ledger.submitCandidates("review-plain", {
+      passId: "p1",
+      findings: [
+        candidate("src/b.ts", 12, { repo: plain, title: "plain 12" }),
+        candidate("src/b.ts", 25, { repo: plain, title: "plain 25 beyond" }),
+        candidate("repo-link/src/a.ts", 3, { repo: plain, title: "symlinked repo dir escape" }),
+      ],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [1, 2], JSON.stringify(result.rejected));
+    assert.match(result.rejected[1].reason, /越界/);
+    assert.equal(result.accepted.length, 1);
+  }));
+
+// ---------------------------------------------------------------------------
+// 3. 去重正反例与同 pass 幂等
+// ---------------------------------------------------------------------------
+
+test("test_dedup_positive_negative_and_same_pass_idempotency", async () =>
+  withStateDir(async ({ base, stateDir }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, {
+      "src/a.ts": sourceLines(100, "a"),
+      "src/c.ts": sourceLines(100, "c"),
+      "src/d.ts": sourceLines(100, "d"),
+    });
+    const reviewId = "review-dedup";
+    ledger.createLedger(makeInit(reviewId, repo, { headCommit: head, repoHeadCommits: { [repo]: head } }));
+    const sameAsA = () =>
+      candidate("src/a.ts", 10, { endLine: 12, title: "SQL injection via string concatenation", category: "security", severity: "high" });
+
+    const first = await ledger.submitCandidates(reviewId, { passId: "p1", reviewerModel: "model-a", findings: [sameAsA()] });
+    const idA = first.accepted[0].findingId;
+    assert.match(idA, /^F-[0-9a-f]{12}$/, "findingId 为确定性短哈希");
+
+    // 同 passId 立即重投：幂等且 reportedByPasses 去重（长度 1），状态文件字节级不变
+    const bytesAfterFirst = readFileSync(join(stateDir, `${reviewId}.json`), "utf8");
+    const resubmitted = await ledger.submitCandidates(reviewId, { passId: "p1", reviewerModel: "model-a", findings: [sameAsA()] });
+    assert.deepEqual(resubmitted.merged, [idA]);
+    assert.deepEqual(ledger.loadLedger(reviewId).findings[0].reportedByPasses, ["p1"]);
+    assert.equal(readFileSync(join(stateDir, `${reviewId}.json`), "utf8"), bytesAfterFirst);
+
+    const second = await ledger.submitCandidates(reviewId, {
+      passId: "p2",
+      reviewerModel: "model-b",
+      findings: [
+        // 0：同文件 + 同 category + 行距 1 + 标题相近 → 合并进 A
+        candidate("src/a.ts", 14, { endLine: 16, title: "SQL injection via concatenated string query", category: "security", severity: "medium" }),
+        // 1：category 不同 → 不合并
+        candidate("src/a.ts", 10, { endLine: 12, title: "SQL injection via string concatenation", category: "performance" }),
+        // 2：标题无关 → 不合并
+        candidate("src/a.ts", 10, { endLine: 12, title: "Unused import left behind", category: "security" }),
+        // 3：标题相同但行距 23 → 不合并
+        candidate("src/a.ts", 40, { endLine: 42, title: "SQL INJECTION VIA STRING CONCATENATION", category: "security" }),
+        // 4：大小写 / 连字符归一化后同标题 → 合并进 A
+        candidate("src/a.ts", 11, { endLine: 11, title: "SQL INJECTION via string-concatenation", category: "Security" }),
+        // 5 / 6：边界用例的种子
+        candidate("src/c.ts", 18, { endLine: 19, title: "Boundary gap five", category: "gap" }),
+        candidate("src/d.ts", 19, { endLine: 20, title: "Boundary gap six", category: "gap" }),
+      ],
+    });
+    assert.deepEqual(second.rejected, []);
+    assert.equal(second.accepted.length, 5, JSON.stringify(second.accepted.map((f) => f.title)));
+    assert.equal(second.merged.filter((id) => id === idA).length, 2);
+
+    let state = ledger.loadLedger(reviewId);
+    assert.equal(state.findings.length, 6);
+    const mergedA = state.findings.find((f) => f.findingId === idA);
+    assert.deepEqual(mergedA.reportedByPasses, ["p1", "p2"]);
+    assert.deepEqual(mergedA.reviewerModels, ["model-a", "model-b"]);
+    assert.equal(mergedA.startLine, 10);
+    assert.equal(mergedA.endLine, 16);
+    assert.equal(mergedA.severity, "high", "合并取更高严重度");
+
+    // 边界：行距恰好 5 → 合并；行距 6 → 不合并
+    const third = await ledger.submitCandidates(reviewId, {
+      passId: "p3",
+      findings: [
+        candidate("src/c.ts", 12, { endLine: 12, title: "Boundary gap five", category: "gap" }),
+        candidate("src/d.ts", 12, { endLine: 12, title: "Boundary gap six", category: "gap" }),
+      ],
+    });
+    assert.equal(third.merged.length, 1);
+    assert.equal(third.accepted.length, 1);
+
+    // 同 passId 重复提交：幂等（reportedByPasses 去重，revision 不变）
+    const idempotentA = await ledger.submitCandidates(reviewId, { passId: "p1", reviewerModel: "model-a", findings: [sameAsA()] });
+    assert.deepEqual(idempotentA.merged, [idA]);
+    assert.equal(idempotentA.accepted.length, 0);
+    state = ledger.loadLedger(reviewId);
+    assert.deepEqual(state.findings.find((f) => f.findingId === idA).reportedByPasses, ["p1", "p2"]);
+    const revisionBefore = state.revision;
+
+    // 非法项入账一次后，同样的非法提交不再重复记录（字节级幂等）
+    const invalidBatch = () => [sameAsA(), candidate("nope/unknown.ts", 1, { title: "file missing everywhere" })];
+    const rejectedOnce = await ledger.submitCandidates(reviewId, { passId: "p1", findings: invalidBatch() });
+    assert.equal(rejectedOnce.rejected.length, 1);
+    const bytesAfterReject = readFileSync(join(stateDir, `${reviewId}.json`), "utf8");
+    const rejectedTwice = await ledger.submitCandidates(reviewId, { passId: "p1", findings: invalidBatch() });
+    assert.equal(rejectedTwice.rejected.length, 1);
+    assert.equal(readFileSync(join(stateDir, `${reviewId}.json`), "utf8"), bytesAfterReject, "重复提交不得改变状态文件");
+    assert.equal(ledger.loadLedger(reviewId).revision, revisionBefore + 1);
+    assert.equal(ledger.loadLedger(reviewId).rejectedSubmissions.length, 1);
+  }));
+
+// ---------------------------------------------------------------------------
+// 4. 0/1/2/3 票状态机与单投票者提示
+// ---------------------------------------------------------------------------
+
+test("test_complete_vote_state_machine_0_1_2_3_votes_and_single_voter_warning", async () =>
+  withStateDir(async ({ base }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(100, "a") });
+    const reviewId = "review-votes";
+    ledger.createLedger(makeInit(reviewId, repo, { headCommit: head, repoHeadCommits: { [repo]: head } }));
+    const submitted = await ledger.submitCandidates(reviewId, {
+      passId: "p0",
+      findings: [1, 11, 21, 31, 41, 51, 61].map((line, i) =>
+        candidate("src/a.ts", line, { title: `Distinct finding number ${i}`, category: `cat-${i}`, severity: i === 5 ? "high" : "medium" }),
+      ),
+    });
+    assert.equal(submitted.accepted.length, 7);
+    const [f0, f1, f2, f3, f4, f5, f6] = submitted.accepted.map((f) => f.findingId);
+
+    const cast = (findingId, lens, verdict, voterId) =>
+      ledger.recordVote(reviewId, vote(findingId, lens, verdict, voterId, 5));
+
+    // f1: 1/1 TP；f2: 0/1 FP → 均 unverified
+    let finding = await cast(f1, "REACHABILITY", "TRUE_POSITIVE", "v1");
+    assert.deepEqual([finding.verificationStatus, finding.confidence, Object.keys(finding.votes).length], ["unverified", "unverified", 1]);
+    finding = await cast(f2, "REACHABILITY", "FALSE_POSITIVE", "v2");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["unverified", "unverified"]);
+
+    // f3: 2/2 TP → verified 且封顶 medium
+    await cast(f3, "REACHABILITY", "TRUE_POSITIVE", "v3a");
+    finding = await cast(f3, "IMPACT", "TRUE_POSITIVE", "v3b");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "medium"]);
+    // f4: 2/3（1 FP）→ verified medium
+    await cast(f4, "REACHABILITY", "TRUE_POSITIVE", "v4a");
+    await cast(f4, "IMPACT", "TRUE_POSITIVE", "v4b");
+    finding = await cast(f4, "DEFENSES", "FALSE_POSITIVE", "v4c");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "medium"]);
+    // f5: 3/3 TP，同一 voterId → verified high + singleVoterWarning
+    await cast(f5, "REACHABILITY", "TRUE_POSITIVE", "voter-x");
+    await cast(f5, "IMPACT", "TRUE_POSITIVE", "voter-x");
+    finding = await cast(f5, "DEFENSES", "TRUE_POSITIVE", "voter-x");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "high"]);
+    // f6: 1/3 TP + 2 FP → rejected_false_positive
+    await cast(f6, "REACHABILITY", "TRUE_POSITIVE", "v6a");
+    await cast(f6, "IMPACT", "FALSE_POSITIVE", "v6b");
+    finding = await cast(f6, "DEFENSES", "FALSE_POSITIVE", "v6c");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["rejected_false_positive", "low"]);
+
+    let report = await ledger.renderReport(reviewId);
+    assert.deepEqual(report.verifiedFindings.map((f) => f.findingId), [f5, f3, f4], "high 在前，其余按定位排序");
+    assert.deepEqual(report.unverifiedFindings.map((f) => f.findingId), [f0, f1, f2]);
+    assert.equal(report.filteredFalsePositives, 1);
+    assert.equal(report.singleVoterWarnings.length, 1);
+    assert.match(report.singleVoterWarnings[0], new RegExp(f5));
+    assert.match(report.singleVoterWarnings[0], /voter-x/);
+    assert.match(report.singleVoterWarnings[0], /REACHABILITY[\s\S]*IMPACT[\s\S]*DEFENSES/);
+    const rendered5 = report.verifiedFindings.find((f) => f.findingId === f5);
+    assert.deepEqual([rendered5.totalVotes, rendered5.tpVotes, rendered5.fpVotes], [3, 3, 0]);
+    assert.match(rendered5.location, new RegExp(`^${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:src/a\\.ts:51$`));
+
+    // 覆盖投票：透镜去重、VoteRecord.revision 递增、状态机按最新投票重算
+    finding = await cast(f3, "DEFENSES", "TRUE_POSITIVE", "v3c");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "high"]);
+    assert.equal(finding.votes.DEFENSES.revision, 1);
+    finding = await cast(f3, "DEFENSES", "FALSE_POSITIVE", "v3d");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "medium"]);
+    assert.equal(finding.votes.DEFENSES.revision, 2);
+    assert.equal(Object.keys(finding.votes).length, 3, "同透镜覆盖不新增票");
+    finding = await cast(f3, "IMPACT", "FALSE_POSITIVE", "v3e");
+    assert.deepEqual([finding.verificationStatus, finding.confidence], ["rejected_false_positive", "low"]);
+    assert.equal(finding.votes.IMPACT.revision, 2);
+    assert.equal(finding.votes.REACHABILITY.revision, 1);
+
+    report = await ledger.renderReport(reviewId);
+    assert.deepEqual(report.verifiedFindings.map((f) => f.findingId), [f5, f4]);
+    assert.deepEqual(report.unverifiedFindings.map((f) => f.findingId), [f0, f1, f2]);
+    assert.equal(report.filteredFalsePositives, 2);
+    assert.ok(!report.markdown.includes(f3), "requireVerification=true 时被否决的 finding 不出现在报告正文");
+
+    // requireVerification=false：被否决 finding 以带状态的形式出现在待验证列表
+    const lenient = await ledger.renderReport(reviewId, { requireVerification: false });
+    assert.deepEqual(lenient.unverifiedFindings.map((f) => f.findingId), [f0, f1, f2, f3, f6]);
+    assert.equal(lenient.revisionStamp, report.revisionStamp, "渲染选项不影响 revisionStamp");
+
+    // 非法投票
+    await assert.rejects(ledger.recordVote(reviewId, vote("F-missing", "IMPACT", "TRUE_POSITIVE", "v")), /不存在/);
+    await assert.rejects(ledger.recordVote(reviewId, vote(f0, "STYLE", "TRUE_POSITIVE", "v")), /lens/);
+    await assert.rejects(ledger.recordVote(reviewId, vote(f0, "IMPACT", "MAYBE", "v")), /verdict/);
+    await assert.rejects(ledger.recordVote(reviewId, vote(f0, "IMPACT", "TRUE_POSITIVE", "v", 0)), /行号/);
+    await assert.rejects(ledger.recordVote(reviewId, vote(f0, "IMPACT", "TRUE_POSITIVE", "v", 101)), /行号/);
+    await assert.rejects(ledger.recordVote(reviewId, { ...vote(f0, "IMPACT", "TRUE_POSITIVE", "v"), rationale: "   " }), /rationale/);
+  }));
+
+// ---------------------------------------------------------------------------
+// 5. 覆盖率完备性与确定性 revisionStamp
+// ---------------------------------------------------------------------------
+
+test("test_coverage_completeness_and_deterministic_revision_stamp", async () =>
+  withStateDir(async ({ base }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(30, "a"), "src/b.ts": sourceLines(30, "b") });
+    const reviewId = "review-coverage";
+    const inherited = {
+      findingId: "F-inh-000001",
+      reviewId,
+      category: "security",
+      severity: "medium",
+      title: "Inherited issue from previous review",
+      description: "inherited",
+      evidence: "inherited evidence",
+      fileRef: { repo, path: "src/a.ts" },
+      startLine: 2,
+      endLine: 2,
+      reportedByPasses: ["old-pass"],
+      reviewerModels: [],
+      votes: {},
+      verificationStatus: "unverified",
+      confidence: "unverified",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      sourceReviewId: "review-old",
+      inheritedStatus: "open",
+    };
+    ledger.createLedger(
+      makeInit(reviewId, repo, {
+        headCommit: head,
+        repoHeadCommits: { [repo]: head },
+        slices: [{ reviewId, sliceId: "slice-1", format: "diff_ast", shuffleSeed: 1, estimatedTokens: 10, truncated: false, items: [], coverageTargets: ["slice-1"] }],
+        coverage: [
+          { target: "slice-1", kind: "slice", status: "pending" },
+          { target: "src/a.ts", repo, kind: "file", status: "pending" },
+          { target: "src/a.ts#part1", repo, kind: "part", status: "pending" },
+          { target: "src/b.ts", repo, kind: "file", status: "pending" },
+        ],
+        inheritedFindings: [inherited],
+      }),
+    );
+
+    await assert.rejects(ledger.markCoverage(reviewId, [{ target: "slice-1", status: "skipped" }]), /reason/);
+    await assert.rejects(ledger.markCoverage(reviewId, [{ target: "not-a-target", status: "scanned" }]), /未知/);
+    await assert.rejects(ledger.markCoverage(reviewId, [{ target: "slice-1", status: "done" }]), /status/);
+    assert.equal(ledger.loadLedger(reviewId).revision, 0, "失败的 mark_coverage 不得产生任何写入");
+
+    // 分片级标记：文件级条目仍 pending → INCOMPLETE_COVERAGE
+    let marked = await ledger.markCoverage(reviewId, [{ target: "src/a.ts#part1", repo, status: "scanned" }]);
+    assert.deepEqual([marked.summary.total, marked.summary.scanned, marked.summary.pending], [4, 1, 3]);
+    let report = await ledger.renderReport(reviewId);
+    assert.equal(report.coverage.pending, 3);
+    assert.match(report.markdown, /INCOMPLETE_COVERAGE/);
+    assert.ok(report.coverage.pendingTargets.some((t) => t.endsWith(":src/a.ts")), "遗漏清单包含文件级 target");
+    assert.ok(report.coverage.pendingTargets.includes("slice-1"));
+    assert.match(report.markdown, /slice-1/);
+    assert.equal(report.revisionStamp, `${reviewId.slice(0, 8)}@${head.slice(0, 7)}#r1:${report.revisionStamp.split(":").pop()}`);
+    assert.match(report.markdown, new RegExp(`revisionStamp: \`${reviewId.slice(0, 8)}@${head.slice(0, 7)}#r1:[0-9a-f]{8}\``));
+
+    // 同状态重复 render：revisionStamp 与 markdown 完全一致；renderedAt 为独立 ISO 元数据
+    const again = await ledger.renderReport(reviewId);
+    assert.equal(again.revisionStamp, report.revisionStamp);
+    assert.equal(again.markdown, report.markdown);
+    assert.ok(!Number.isNaN(Date.parse(again.renderedAt)));
+    assert.ok(!again.markdown.includes(again.renderedAt), "markdown 不得包含渲染时间戳");
+
+    // 文件级标记联动其全部分片；全部覆盖后不再出现 INCOMPLETE_COVERAGE，且 revisionStamp 改变
+    marked = await ledger.markCoverage(reviewId, [
+      { target: "src/a.ts", repo, status: "scanned" },
+      { target: "slice-1", status: "scanned" },
+      { target: "src/b.ts", repo, status: "skipped", reason: "generated code" },
+    ]);
+    assert.deepEqual([marked.summary.scanned, marked.summary.skipped, marked.summary.pending], [3, 1, 0]);
+    assert.ok(marked.state.coverage.every((entry) => entry.status !== "pending"));
+    const complete = await ledger.renderReport(reviewId);
+    assert.notEqual(complete.revisionStamp, report.revisionStamp, "mutation 必须改变 revisionStamp");
+    assert.ok(!complete.markdown.includes("INCOMPLETE_COVERAGE"));
+    assert.equal(ledger.loadLedger(reviewId).revision, 2);
+
+    // markResolvedInherited：状态写入台账、revision 递增、重复标记幂等
+    const resolved = await ledger.renderReport(reviewId, { markResolvedInherited: [{ findingId: "F-inh-000001", status: "resolved", reason: "fix landed" }] });
+    assert.notEqual(resolved.revisionStamp, complete.revisionStamp);
+    assert.match(resolved.markdown, /resolved/);
+    assert.match(resolved.markdown, /fix landed/);
+    assert.equal(ledger.loadLedger(reviewId).inheritedFindings[0].inheritedStatus, "resolved");
+    const resolvedAgain = await ledger.renderReport(reviewId, { markResolvedInherited: [{ findingId: "F-inh-000001", status: "resolved", reason: "fix landed" }] });
+    assert.equal(resolvedAgain.revisionStamp, resolved.revisionStamp);
+    await assert.rejects(
+      ledger.renderReport(reviewId, { markResolvedInherited: [{ findingId: "F-missing", status: "resolved" }] }),
+      /不存在/,
+    );
+    await assert.rejects(
+      ledger.renderReport(reviewId, { markResolvedInherited: [{ findingId: "F-inh-000001", status: "open" }] }),
+      /status/,
+    );
+
+    // minSeverity 过滤
+    await ledger.submitCandidates(reviewId, {
+      passId: "p1",
+      findings: [
+        candidate("src/a.ts", 3, { title: "Low severity note", severity: "low" }),
+        candidate("src/a.ts", 9, { title: "Critical severity issue", severity: "critical" }),
+      ],
+    });
+    const all = await ledger.renderReport(reviewId);
+    assert.equal(all.unverifiedFindings.length, 2);
+    const onlyHigh = await ledger.renderReport(reviewId, { minSeverity: "high" });
+    assert.deepEqual(onlyHigh.unverifiedFindings.map((f) => f.severity), ["critical"]);
+    await assert.rejects(ledger.renderReport(reviewId, { minSeverity: "severe" }), /minSeverity/);
+  }));
+
+// ---------------------------------------------------------------------------
+// 6. 并发 submit / vote 零丢更新（真实多子进程）
+// ---------------------------------------------------------------------------
+
+const WORKER_SOURCE = `
+import * as ledger from ${JSON.stringify(LEDGER_URL)};
+
+const [role, reviewId, ...rest] = process.argv.slice(2);
+process.stdout.write("ready\\n");
+// 父进程以 stdin.end("go\\n") 同时放行全部 worker；收到数据后立即关闭 stdin，避免残留句柄阻塞退出
+const chunk = await new Promise((resolve) => process.stdin.once("data", resolve));
+process.stdin.destroy();
+if (String(chunk).trim() !== "go") throw new Error("unexpected go signal: " + chunk);
+
+try {
+  let payload;
+  if (role === "submit") {
+    const [passId, findingsJson] = rest;
+    const result = await ledger.submitCandidates(reviewId, { passId, findings: JSON.parse(findingsJson) });
+    payload = { ok: true, accepted: result.accepted.map((f) => f.findingId), merged: result.merged, rejected: result.rejected };
+  } else if (role === "vote") {
+    const [findingId, lens, voterId, line] = rest;
+    const finding = await ledger.recordVote(reviewId, {
+      findingId,
+      lens,
+      verdict: "TRUE_POSITIVE",
+      decisiveLocation: { file: "src/a.ts", line: Number(line) },
+      rationale: "worker vote",
+      voterId,
+    });
+    payload = { ok: true, votes: Object.keys(finding.votes).sort(), status: finding.verificationStatus, confidence: finding.confidence };
+  } else {
+    throw new Error("unknown role: " + role);
+  }
+  process.stdout.write(JSON.stringify(payload) + "\\n");
+} catch (error) {
+  process.stdout.write(JSON.stringify({ ok: false, error: String(error?.message ?? error) }) + "\\n");
+  process.exitCode = 1;
+}
+`;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 过滤 Node 版本相关的实验特性告警等无关 stderr 噪声，保留真实错误。 */
+function meaningfulStderr(stderr) {
+  return stderr
+    .split("\n")
+    .filter((line) => line.trim() !== "" && !/ExperimentalWarning|trace-warnings|Type Stripping/i.test(line))
+    .join("\n");
+}
+
+function spawnWorker(scriptPath, args, env) {
+  const child = spawn(process.execPath, [scriptPath, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  let markReady;
+  const ready = withTimeout(
+    new Promise((resolveReady) => {
+      markReady = resolveReady;
+    }),
+    30_000,
+    "worker 就绪",
+  );
+  child.stderr.on("data", (chunk) => {    stderr += chunk;
+  });
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+    if (stdout.includes("ready\n")) markReady();
+  });
+  const done = withTimeout(
+    new Promise((resolveDone) =>
+      child.on("close", (code) => {
+        resolveDone({ code, stdout, stderr: meaningfulStderr(stderr), exit: child.exitCode });
+      }),
+    ),
+    120_000,
+    "worker 退出",
+  );
+  return { child, ready, done };
+}
+
+function parseWorkerResult(worker, output) {
+  assert.equal(output.code, 0, `worker 异常退出: ${output.stderr}`);
+  assert.equal(output.stderr, "", `worker 不得输出 stderr（尤其 ENOENT rename）: ${output.stderr}`);
+  const lines = output.stdout.trim().split("\n");
+  assert.equal(lines[0], "ready");
+  const payload = JSON.parse(lines[lines.length - 1]);
+  assert.equal(payload.ok, true, JSON.stringify(payload));
+  return payload;
+}
+
+test("test_concurrent_submit_and_votes_no_lost_updates", async () =>
+  withStateDir(async ({ base, stateDir }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(200, "a") });
+    const reviewId = "review-concurrent";
+    ledger.createLedger(
+      makeInit(reviewId, repo, {
+        headCommit: head,
+        repoHeadCommits: { [repo]: head },
+        coverage: [{ target: "slice-1", kind: "slice", status: "pending" }],
+      }),
+    );
+    const seeded = await ledger.submitCandidates(reviewId, {
+      passId: "seed",
+      findings: [
+        candidate("src/a.ts", 1, { title: "Vote target one", category: "target-one" }),
+        candidate("src/a.ts", 5, { title: "Vote target two", category: "target-two" }),
+      ],
+    });
+    const [targetOne, targetTwo] = seeded.accepted.map((f) => f.findingId);
+    const revisionAfterSeed = ledger.loadLedger(reviewId).revision;
+    assert.equal(revisionAfterSeed, 1);
+
+    // 6 个真实子进程：3 路 submit_candidates + 3 路对同一 finding 的不同透镜投票
+    const scriptPath = join(base, "ledger-worker.mjs");
+    writeFileSync(scriptPath, WORKER_SOURCE);
+    const env = { ...process.env, CODE_REVIEW_STATE_DIR: stateDir };
+    const childFindings = {
+      "pass-a": [20, 30],
+      "pass-b": [40, 50],
+      "pass-c": [60, 70],
+    };
+    const childArgs = [
+      ...Object.entries(childFindings).map(([passId, lines]) => [
+        "submit",
+        reviewId,
+        passId,
+        JSON.stringify(lines.map((line) => candidate("src/a.ts", line, { title: `Child finding ${passId} line ${line}`, category: `child-${line}` }))),
+      ]),
+      ...["REACHABILITY", "IMPACT", "DEFENSES"].map((lens, index) => ["vote", reviewId, targetOne, lens, `child-voter-${index}`, String(1 + index)]),
+    ];
+    const workers = childArgs.map((args) => spawnWorker(scriptPath, args, env));
+    await Promise.all(workers.map((worker) => worker.ready));
+    for (const worker of workers) worker.child.stdin.end("go\n");
+
+    // 进程内 6 路并发：3 路 submit_candidates + 3 路对另一 finding 的不同透镜投票
+    const inProcess = [
+      ...[
+        ["pass-d", 80],
+        ["pass-e", 90],
+        ["pass-f", 100],
+      ].map(([passId, line]) =>
+        ledger
+          .submitCandidates(reviewId, {
+            passId,
+            findings: [candidate("src/a.ts", line, { title: `In-process finding ${passId}`, category: `inproc-${line}` })],
+          })
+          .then((result) => ({ kind: "submit", passId, ...result })),
+      ),
+      ...["REACHABILITY", "IMPACT", "DEFENSES"].map((lens, index) =>
+        ledger
+          .recordVote(reviewId, vote(targetTwo, lens, "TRUE_POSITIVE", `parent-voter-${index}`, 6 + index))
+          .then((finding) => ({ kind: "vote", lens, findingId: finding.findingId })),
+      ),
+    ];
+
+    const outputs = await Promise.all([...workers.map((worker) => worker.done), ...inProcess]);
+    const childOutputs = outputs.slice(0, workers.length);
+    const parentResults = outputs.slice(workers.length);
+    const childPayloads = childOutputs.map((output, index) => parseWorkerResult(workers[index], output));
+    for (const [index, payload] of childPayloads.entries()) {
+      if (index < 3) {
+        assert.deepEqual(payload.rejected, []);
+        assert.deepEqual(payload.merged, []);
+        assert.equal(payload.accepted.length, 2, `子进程 ${index} 的两个 finding 均应入账`);
+      } else {
+        assert.ok(payload.votes.includes(childArgs[index][3]), "子进程返回的 finding 必须包含自己刚投的透镜");
+        assert.ok(payload.votes.length <= 3);
+      }
+    }
+    assert.deepEqual(parentResults.filter((r) => r.kind === "submit").flatMap((r) => r.accepted.map((f) => f.findingId)).length, 3);
+    assert.equal(parentResults.filter((r) => r.kind === "vote").length, 3);
+
+    // 零丢更新：全部 6 + 3 个新 finding 与 6 张票都在最终权威台账中
+    const finalState = ledger.loadLedger(reviewId);
+    assert.equal(finalState.findings.length, 11, JSON.stringify(finalState.findings.map((f) => f.title)));
+    assert.equal(finalState.revision, revisionAfterSeed + 12, "每次成功 mutation 恰好递增一次 revision");
+    assert.deepEqual(finalState.rejectedSubmissions, []);
+    const expectedLines = [1, 5, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    assert.deepEqual(
+      finalState.findings.map((f) => f.startLine).sort((a, b) => a - b),
+      expectedLines,
+    );
+    for (const [passId, lines] of Object.entries(childFindings)) {
+      for (const line of lines) {
+        const finding = finalState.findings.find((f) => f.startLine === line);
+        assert.deepEqual(finding.reportedByPasses, [passId]);
+      }
+    }
+    for (const id of [targetOne, targetTwo]) {
+      const finding = finalState.findings.find((f) => f.findingId === id);
+      assert.deepEqual(Object.keys(finding.votes).sort(), ["DEFENSES", "IMPACT", "REACHABILITY"]);
+      assert.deepEqual([finding.verificationStatus, finding.confidence], ["verified", "high"]);
+    }
+    assert.equal(
+      readdirSync(stateDir).filter((name) => name.endsWith(".tmp") || name.endsWith(".lock")).length,
+      0,
+      "不得残留临时文件或锁文件",
+    );
+
+    // 陈旧锁（> 30s）被回收：后续操作正常执行
+    const lockPath = ledger.getLockPath(reviewId);
+    writeFileSync(lockPath, JSON.stringify({ reviewId, pid: 999999, token: "stale", createdAt: "2000-01-01T00:00:00.000Z" }));
+    const stale = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, stale, stale);
+    const recovered = await ledger.markCoverage(reviewId, [{ target: "slice-1", status: "scanned" }]);
+    assert.equal(recovered.summary.pending, 0);
+    assert.equal(existsSync(lockPath), false);
+
+    // 新鲜锁：等待而非覆盖；锁释放后继续执行
+    writeFileSync(lockPath, JSON.stringify({ reviewId, pid: 999999, token: "fresh", createdAt: new Date().toISOString() }));
+    let settled = false;
+    const waiting = ledger.markCoverage(reviewId, [{ target: "slice-1", status: "skipped", reason: "not applicable" }]).finally(() => {
+      settled = true;
+    });
+    await sleep(300);
+    assert.equal(settled, false, "他人持有的新鲜锁必须等待");
+    assert.ok(existsSync(lockPath), "等待期间不得删除他人的锁");
+    unlinkSync(lockPath);
+    await waiting;
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(ledger.loadLedger(reviewId).coverage[0].reason, "not applicable");
+  }));
