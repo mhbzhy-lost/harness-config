@@ -35,6 +35,8 @@ trigger: always_on
 | `heavy` + `readOnly: true` | 独立代码审查、高难度分析等需深度判断的只读工作 | 不修改文件 |
 | `default`（读写） | 跨多文件（>3 个文件）、大文件重构、批量迁移、多轮改测闭环的实现 | 不得因已拿到 `file:line` 锚点就由主 Agent 包揽写入 |
 
+- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③代码验收 Reviewer（无论用户选 `pi-worker heavy`、`swarm carbon` 还是 `swarm claude opus 5.5`）均由主 Agent 先调 `code-review` 插件 `code_review_inventory` 建账切片，再指令独立只读子代理经该插件 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主 Agent `render_report` 收口并核验关键 `file:line`；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
+
 ### 3. 计划流路由（`writing-plans` 三阶段显式询问）
 
 走 `writing-plans` 或有明确实施计划时，以下三个阶段执行前**均必须显式调用 `ask_question` 由用户选择执行方式**，不得跳过或自行默选：

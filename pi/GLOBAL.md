@@ -35,6 +35,8 @@ Pi 本身原生支持多 provider，子代理编排一律直接使用原生 `pi-
 | 独立代码审查、方案/计划审查、分支验收、证据核查 | `reviewer`（或 `evidence-auditor`） | 只读、**必须 fresh context** | **派发前先让用户选择审查模型**（见第 4 节）；仅输出带 `file:line` 与失败场景的结论，不改文件 |
 | 需继承当前完整会话上下文的一致性/架构推演 | `oracle` | 只读（`context: "fork"`） | 仅确需父历史时按需调用；结束且不再续跑后清理对应 `forks/<run id>/` |
 
+- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③整分支代码验收审查，由主会话先调 `code-review` 插件 `code_review_inventory` 建账切片，按第 4 节模型策略经 `subagent({ action: "models" })` + `ask_user_question` 选定审查模型后，通过原生 `pi-subagents` 派发 fresh context 只读 `reviewer`（多路 `shuffleSeed` 并行用 `workflow: "parallel"`，检测→验证流水线用 `workflow: true`；`reviewer` 的工具白名单须含 `code-review` MCP 工具）经 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主会话 `render_report` 收口并核验关键 `file:line`；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
+
 ### 3. 计划流工作流（`writing-plans` 或多步实施计划）
 
 进入 `writing-plans` 或执行多步实施计划时，按三阶段推进：
