@@ -10,8 +10,9 @@
  * 不重复实现 types / ast / git / ledger 已有能力，只做编排。
  */
 
-import { readFileSync } from "node:fs";
-import { relative } from "node:path";
+import { accessSync, constants as fsConstants, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, relative } from "node:path";
 
 import {
   assertPathWithinRepos,
@@ -29,7 +30,7 @@ import {
   type LedgerState,
 } from "./types.ts";
 import { filterReferencesWithAst, getAstRuntimeStatus } from "./ast.ts";
-import { getFileGitHistory, runExecFile } from "./git.ts";
+import { getFileGitHistory, listAuditFiles, runExecFile } from "./git.ts";
 import { loadLedger } from "./ledger.ts";
 
 export interface BlastRadiusParams {
@@ -125,24 +126,80 @@ function findSymbolSource(state: LedgerState, name: string): { fileRef: FileRef;
   return best ?? { fileRef: { repo: state.repoPath, path: "" } };
 }
 
-/** `rg --json` 整词精确搜索；退出码 1 = 0 命中。返回 绝对路径 → 命中行号列表（文件内按行号升序）。 */
-function searchSymbol(name: string, repos: readonly string[], cwd: string): Map<string, number[]> {
-  const args = ["--json", "--no-config", "--no-messages", "--color", "never", "--fixed-strings", "--word-regexp", "--", name, ...repos];
-  let stdout: string;
-  let exitCode: number;
+function isExecutableFile(filePath: string): boolean {
   try {
-    const result = runExecFile("rg", args, cwd, { allowExitCodes: [0, 1], maxBuffer: RG_MAX_BUFFER_BYTES });
-    stdout = result.stdout;
-    exitCode = result.exitCode;
-  } catch (error) {
-    if ((error as Error).message.includes("未找到可执行文件")) {
-      throw new Error(`blast_radius 依赖 ripgrep（rg）：未找到可执行文件，请先安装 rg 后重试`);
-    }
-    throw error;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+let cachedRgBin: string | null | undefined;
+
+/** 优先使用 PATH 中的 rg，找不到时探测常见安装路径（含 ~/.pi/agent/bin/rg），全无则返回 null 走纯 Node 降级扫描。 */
+function resolveRgBinary(cwd: string): string | null {
+  if (cachedRgBin !== undefined) return cachedRgBin;
+  const candidates = [
+    "rg",
+    join(homedir(), ".pi", "agent", "bin", "rg"),
+    "/opt/homebrew/bin/rg",
+    "/usr/local/bin/rg",
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== "rg" && !isExecutableFile(candidate)) continue;
+    try {
+      runExecFile(candidate, ["--version"], cwd, { allowExitCodes: [0] });
+      cachedRgBin = candidate;
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  cachedRgBin = null;
+  return null;
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 无 rg 时的纯 Node 整词扫描兜底：复用 listAuditFiles（天然排除 .git/node_modules/binary/软链逃逸）。 */
+function searchSymbolFallbackNode(name: string, repos: readonly string[]): Map<string, number[]> {
   const hits = new Map<string, number[]>();
-  if (exitCode === 1) return hits;
-  for (const line of stdout.split("\n")) {
+  const pattern = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`);
+  for (const repo of repos) {
+    const entries = listAuditFiles(repo);
+    for (const entry of entries) {
+      if (entry.isBinary) continue;
+      const absPath = join(repo, entry.path);
+      let text: string;
+      try {
+        text = readFileSync(absPath, "utf8");
+      } catch {
+        continue;
+      }
+      if (!text.includes(name)) continue;
+      const lines = text.split(/\r?\n/);
+      const matched: number[] = [];
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        if (pattern.test(lines[idx])) matched.push(idx + 1);
+      }
+      if (matched.length > 0) hits.set(absPath, matched);
+    }
+  }
+  return hits;
+}
+
+/** `rg --json` 整词精确搜索（无 rg 时自动降级纯 Node 扫描）；退出码 1 = 0 命中。返回 绝对路径 → 命中行号列表（文件内按行号升序）。 */
+function searchSymbol(name: string, repos: readonly string[], cwd: string): Map<string, number[]> {
+  const rgBin = resolveRgBinary(cwd);
+  if (rgBin === null) return searchSymbolFallbackNode(name, repos);
+  const args = ["--json", "--no-config", "--no-messages", "--color", "never", "--fixed-strings", "--word-regexp", "--", name, ...repos];
+  const result = runExecFile(rgBin, args, cwd, { allowExitCodes: [0, 1], maxBuffer: RG_MAX_BUFFER_BYTES });
+  const hits = new Map<string, number[]>();
+  if (result.exitCode === 1) return hits;
+  for (const line of result.stdout.split("\n")) {
     if (line === "") continue;
     let event: RgMatchEvent | undefined;
     try {
