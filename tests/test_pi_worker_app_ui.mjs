@@ -31,11 +31,15 @@ import {
   truncateLabel,
 } from "../plugins/pi-worker/ui-src/scope.ts";
 import {
+  appendTimelineEvents,
+  createTimelineState,
+  finalizeTimelineRunningState,
   iconForEvent,
   isExpandableDetail,
   reduceTimelineItems,
   summarizeDetailPreview,
 } from "../plugins/pi-worker/ui-src/timeline.ts";
+import { taskRecordsEqual } from "../plugins/pi-worker/ui-src/snapshot-equal.ts";
 import {
   EXPANDABLE_SELECTOR,
   OPEN_EXPANDABLE_SELECTOR,
@@ -797,4 +801,96 @@ test("test_app_tsx_wires_controlled_details_and_collapse_all_button", () => {
   assert.ok(html.includes("btn-collapse-all"), "monitor.html missing btn-collapse-all id");
   assert.ok(html.includes("btn-collapse"), "monitor.html missing btn-collapse class");
   assert.ok(html.includes("section-head"), "monitor.html missing section-head class");
+});
+
+test("test_fallback_event_icon_snapshot_equal_timeline_interrupt_and_bundle", () => {
+  // 1. 图标
+  assert.equal(iconForEvent({ kind: "fallback", isError: false }), "🔀");
+
+  // 2. 快照比较：仅 fallbackAttempts 变化必须触发重渲染
+  const baseRecord = {
+    taskId: "51111111-1111-4111-8111-111111111111",
+    cwd: "/repo/app",
+    status: "running",
+    roundCount: 1,
+    turnCount: 1,
+    updatedAt: "2026-12-04T15:00:00.000Z",
+    lastActivityAt: "2026-12-04T15:00:00.000Z",
+    model: "m2",
+    provider: "p2",
+    fallbackAttempts: [
+      {
+        attempt: 1,
+        round: 1,
+        provider: "p1",
+        model: "m1",
+        category: "quota_or_rate_limit",
+        error: "HTTP 429",
+        timestamp: "2026-12-04T15:00:00.000Z",
+      },
+    ],
+  };
+  assert.equal(
+    taskRecordsEqual(baseRecord, {
+      ...baseRecord,
+      fallbackAttempts: [{ ...baseRecord.fallbackAttempts[0] }],
+    }),
+    true,
+  );
+  assert.equal(taskRecordsEqual(baseRecord, { ...baseRecord, fallbackAttempts: [] }), false);
+  assert.equal(
+    taskRecordsEqual(baseRecord, {
+      ...baseRecord,
+      fallbackAttempts: [{ ...baseRecord.fallbackAttempts[0], category: "network_or_upstream" }],
+    }),
+    false,
+  );
+
+  // 3. fallback 边界收口前一个候选未闭合的 running 工具卡为 interrupted，且增量与全量归约一致
+  const events = [
+    {
+      seq: 1,
+      round: 1,
+      kind: "tool_start",
+      toolName: "bash",
+      toolCallId: "tc-m1",
+      title: "bash",
+      detail: "npm test",
+      timestamp: "2026-12-04T15:00:00.000Z",
+    },
+    {
+      seq: 2,
+      round: 1,
+      kind: "fallback",
+      title: "模型顺延 (1/2): p1/m1 → p2/m2",
+      detail: "[quota_or_rate_limit] HTTP 429",
+      timestamp: "2026-12-04T15:00:02.000Z",
+    },
+    {
+      seq: 3,
+      round: 1,
+      kind: "tool_start",
+      toolName: "read",
+      toolCallId: "tc-m2",
+      title: "read",
+      detail: "README.md",
+      timestamp: "2026-12-04T15:00:03.000Z",
+    },
+  ];
+  const fullItems = reduceTimelineItems(events, true);
+  let incState = createTimelineState();
+  incState = appendTimelineEvents(incState, events.slice(0, 1));
+  incState = appendTimelineEvents(incState, events.slice(1, 2));
+  incState = appendTimelineEvents(incState, events.slice(2));
+  const incItems = finalizeTimelineRunningState(incState, true).items;
+  assert.deepEqual(incItems, fullItems);
+  const m1Tool = fullItems.find((it) => it.type === "tool" && it.toolCallId === "tc-m1");
+  const m2Tool = fullItems.find((it) => it.type === "tool" && it.toolCallId === "tc-m2");
+  assert.equal(m1Tool?.status, "interrupted", "fallback 必须收口 m1 未闭合的 running 工具卡");
+  assert.equal(m2Tool?.status, "running", "m2 新工具卡保持 running");
+
+  // 4. 构建产物同步校验
+  const html = readFileSync(MONITOR_HTML, "utf8");
+  assert.ok(html.includes("fallback ×"), "monitor.html missing fallback tag text");
+  assert.ok(html.includes("ev-fallback"), "monitor.html missing ev-fallback style");
 });

@@ -38,7 +38,7 @@ import {
 } from "./timeline.ts";
 import type { TimelineEventLike, TimelineItem, TimelineState } from "./timeline.ts";
 import { taskGroupsEqual, taskRecordsEqual, taskSummariesEqual } from "./snapshot-equal.ts";
-import type { ExecutedCommandLike } from "./snapshot-equal.ts";
+import type { ExecutedCommandLike, FallbackAttemptLike } from "./snapshot-equal.ts";
 import {
   clearExpandedKeys,
   collapseExpandables,
@@ -78,6 +78,7 @@ interface TaskRecord extends TaskSummary {
   error: string | null;
   gitChanges: string[];
   executedCommands?: ExecutedCommandLike[];
+  fallbackAttempts?: FallbackAttemptLike[];
 }
 
 interface EventsDeltaResult {
@@ -1235,6 +1236,17 @@ function MonitorApp() {
                     </span>
                     {currentTask.tier && <span className="tag">tier:{currentTask.tier}</span>}
                     {currentTask.readOnly && <span className="tag">read-only</span>}
+                    {currentTask.fallbackAttempts && currentTask.fallbackAttempts.length > 0 && (
+                      <span
+                        className="tag tag-warn"
+                        title={currentTask.fallbackAttempts
+                          .map((a) => `${[a.provider, a.model].filter(Boolean).join("/") || "默认模型"} [${a.category}]`)
+                          .concat(modelLabel)
+                          .join(" → ")}
+                      >
+                        fallback ×{currentTask.fallbackAttempts.length}
+                      </span>
+                    )}
                     {currentTask.parentSessionId && (
                       <span className="tag" title={currentTask.parentSessionId}>
                         {formatSessionBadge(currentTask.parentSessionId, currentTask.parentSessionTitle)}

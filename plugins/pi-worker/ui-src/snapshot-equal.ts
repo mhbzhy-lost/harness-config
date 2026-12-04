@@ -29,6 +29,17 @@ export interface ExecutedCommandLike {
   durationMs?: number;
 }
 
+export interface FallbackAttemptLike {
+  attempt: number;
+  round: number;
+  provider?: string;
+  model?: string;
+  thinking?: string;
+  category: string;
+  error: string;
+  timestamp: string;
+}
+
 /** 当前任务详情（服务端 TaskRecord 中 UI 消费/展示的关键字段） */
 export interface TaskRecordLike extends TaskSummaryLike {
   tier?: string;
@@ -44,6 +55,7 @@ export interface TaskRecordLike extends TaskSummaryLike {
   verifiedCommands?: readonly string[];
   gitChanges?: readonly string[];
   executedCommands?: readonly ExecutedCommandLike[];
+  fallbackAttempts?: readonly FallbackAttemptLike[];
 }
 
 function sameNullableString(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -80,6 +92,32 @@ function sameExecutedCommands(
       || x.command !== y.command
       || x.isError !== y.isError
       || (x.durationMs ?? null) !== (y.durationMs ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameFallbackAttempts(
+  a: readonly FallbackAttemptLike[] | null | undefined,
+  b: readonly FallbackAttemptLike[] | null | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const x = left[i];
+    const y = right[i];
+    if (
+      x.attempt !== y.attempt
+      || x.round !== y.round
+      || !sameNullableString(x.provider, y.provider)
+      || !sameNullableString(x.model, y.model)
+      || !sameNullableString(x.thinking, y.thinking)
+      || x.category !== y.category
+      || x.error !== y.error
+      || x.timestamp !== y.timestamp
     ) {
       return false;
     }
@@ -166,5 +204,6 @@ export function taskRecordsEqual(
     && sameStringArray(left.options, right.options)
     && sameStringArray(left.verifiedCommands, right.verifiedCommands)
     && sameStringArray(left.gitChanges, right.gitChanges)
-    && sameExecutedCommands(left.executedCommands, right.executedCommands);
+    && sameExecutedCommands(left.executedCommands, right.executedCommands)
+    && sameFallbackAttempts(left.fallbackAttempts, right.fallbackAttempts);
 }

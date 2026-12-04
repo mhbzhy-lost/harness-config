@@ -261,6 +261,11 @@ html, body, #root {
   color: var(--color-text-warning, #9a6700);
 }
 
+.tag-warn {
+  background: var(--color-background-warning, rgba(191, 135, 0, 0.18));
+  color: var(--color-text-warning, #9a6700);
+}
+
 .badge-done {
   background: var(--color-background-success, rgba(26, 127, 55, 0.15));
   color: var(--color-text-success, #1a7f37);
@@ -445,6 +450,11 @@ html, body, #root {
 
 .ev-error {
   border-left-color: var(--color-text-danger, #cf222e);
+}
+
+.ev-fallback {
+  border-left-color: var(--color-text-warning, #9a6700);
+  background: var(--color-background-warning, rgba(191, 135, 0, 0.08));
 }
 
 .ev-assistant {

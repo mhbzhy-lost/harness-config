@@ -981,3 +981,79 @@ test("test_mcp_conversation_title_cache_short_miss_ttl_and_lru_capacity", async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("test_mcp_start_surfaces_fallback_attempts_and_notice", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-mcp-fallback-"));
+  let client;
+  try {
+    const workDir = join(dir, "repo");
+    const stateDir = join(dir, "state");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "config.json"),
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "m1", thinking: "low" },
+            { provider: "p2", model: "m2", thinking: "low" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const fakePi = join(dir, "fake-pi-mcp-fb.mjs");
+    writeFileSync(
+      fakePi,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+for await (const _chunk of process.stdin) {}
+const idx = process.argv.indexOf("--model");
+const model = idx >= 0 ? process.argv[idx + 1] : "";
+if (model === "m1") {
+  process.stdout.write(JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 Too Many Requests", content: [] },
+  }) + "\\n");
+  process.exit(1);
+}
+writeFileSync(process.env.PI_WORKER_OUTCOME_FILE, JSON.stringify({
+  status: "done",
+  summary: "由 m2 顺延完成",
+  question: null,
+  options: [],
+  verifiedCommands: [],
+  stopReason: null,
+  error: null,
+}), { mode: 0o600 });
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(fakePi, 0o755);
+
+    client = startMcpClient({
+      PI_WORKER_BIN: fakePi,
+      PI_WORKER_STATE_DIR: stateDir,
+      PI_WORKER_AGY: "1",
+    });
+
+    const startRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, tier: "fast", readOnly: true, prompt: "测试 MCP 顺延" },
+    });
+    assert.equal(startRes.result.isError, undefined);
+    const task = startRes.result.structuredContent;
+    assert.equal(task.status, "done");
+    assert.equal(task.provider, "p2");
+    assert.equal(task.model, "m2");
+    assert.equal(task.fallbackAttempts?.length, 1);
+    const fullText = startRes.result.content.map((c) => c.text).join("\n");
+    assert.match(fullText, /模型顺延：发生 1 次切换/);
+    assert.match(fullText, /p2\/m2/);
+  } finally {
+    if (client) await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

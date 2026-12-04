@@ -90,6 +90,8 @@ export function iconForEvent(ev: Pick<TimelineEventLike, "kind" | "isError">): s
       return "🗜";
     case "retry_failed":
       return "⚠";
+    case "fallback":
+      return "🔀";
     case "steer":
       return "🧭";
     case "status":
@@ -402,6 +404,9 @@ export function appendTimelineEvents(
         const arr = next.items;
         for (let j = arr.length - 1; j >= 0; j -= 1) {
           const cand = arr[j];
+          if (cand.type === "event" && cand.kind === "fallback") {
+            break;
+          }
           // interrupted 是增量路径中 finalize(false) 提前收口的原 running 工具，
           // 后续迟到的 tool_end 仍应合并（与全量归约末尾才收口的行为等价）
           if (
@@ -442,6 +447,20 @@ export function appendTimelineEvents(
 
     closeOpenThinking();
     closeOpenAssistant();
+    if (ev.kind === "fallback") {
+      // fallback 标志上一个候选模型子进程已结束：收口该候选尚未结束的 running 工具卡为 interrupted
+      for (let j = 0; j < next.items.length; j += 1) {
+        const cur = next.items[j];
+        if (cur.type === "tool" && cur.status === "running") {
+          next.items[j] = {
+            ...cur,
+            status: "interrupted",
+            endedAt: ev.timestamp,
+          };
+        }
+      }
+      next.openToolsById.clear();
+    }
     pushItem({
       type: "event",
       key: `ev-${round}-${ev.seq}-${idx}`,

@@ -71,7 +71,7 @@ const BASE_TOOLS: ToolDefinition[] = [
         tier: {
           type: "string",
           enum: ["fast", "default", "heavy"],
-          description: "可选：抽象模型档位（fast/default/heavy），按本机 <stateDir>/config.json 的 tiers 映射解析，未配置档位自动回退 default",
+          description: "可选：抽象模型档位（fast/default/heavy），按本机 <stateDir>/config.json 的 tiers 映射解析（支持有序模型列表，遇额度用满、链路/5xx 或鉴权/不可用错误自动顺延），未配置档位自动回退 default",
         },
         readOnly: {
           type: "boolean",
@@ -112,7 +112,7 @@ const BASE_TOOLS: ToolDefinition[] = [
         tier: {
           type: "string",
           enum: ["fast", "default", "heavy"],
-          description: "可选：覆盖本轮及后续的抽象模型档位（按本机 config.json 解析）",
+          description: "可选：覆盖本轮及后续的抽象模型档位（按本机 config.json 解析，支持候选模型列表顺延）",
         },
         model: { type: "string", description: "可选：覆盖本轮及后续 --model 参数" },
         provider: { type: "string", description: "可选：覆盖 --provider 参数（须已有或同时指定 model）" },
@@ -340,6 +340,11 @@ function buildEvidenceNotice(record: TaskRecord): string | null {
   ];
   if (record.gitChanges.length > 0) {
     lines.push(`- 工作区改动（gitChanges）：共 ${record.gitChanges.length} 项，请用 git diff 或直接读取改动文件核验。`);
+  }
+  const fallbacks = record.fallbackAttempts ?? [];
+  if (fallbacks.length > 0) {
+    const activeModel = [record.provider, record.model].filter(Boolean).join("/") || "默认模型";
+    lines.push(`- 模型顺延：发生 ${fallbacks.length} 次切换，当前/最终模型为 ${activeModel}。`);
   }
   lines.push("- 探索/审查结论涉及的关键 file:line 须直接读取对应源码核实后再向用户定论。");
   return lines.join("\n");
