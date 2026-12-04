@@ -40,6 +40,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { Stats } from "node:fs";
 
 import type {
   CandidateFindingInput,
@@ -57,6 +58,7 @@ import type {
   LedgerState,
   RejectedSubmission,
   RenderedFinding,
+  SlicePartRef,
   SnapshotFileMeta,
   StoredFinding,
   VerificationStatus,
@@ -68,6 +70,7 @@ import {
   DEDUP_LINE_GAP,
   DEDUP_TITLE_JACCARD,
   EFFORT_LEVELS,
+  EMPTY_TREE_HASH,
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_SCHEMA_VERSION,
@@ -358,17 +361,22 @@ function readLockOwner(lockPath: string): LockOwner | undefined {
   return undefined;
 }
 
-function lockIsStale(lockPath: string): boolean {
+/** 锁是否陈旧（持有者进程已死或异常退出遗留）：返回陈旧锁当前的 Stats，供 `breakStaleLock` 做 TOCTOU 守卫；非陈旧 / 不存在返回 undefined。 */
+export function lockIsStale(lockPath: string): Stats | undefined {
   const stats = statSync(lockPath, { throwIfNoEntry: false });
-  return stats !== undefined && Date.now() - stats.mtimeMs > STALE_LOCK_MS;
+  return stats !== undefined && Date.now() - stats.mtimeMs > STALE_LOCK_MS ? stats : undefined;
 }
 
-function breakStaleLock(lockPath: string): void {
-  const before = statSync(lockPath, { throwIfNoEntry: false });
-  if (before === undefined) return;
-  const after = statSync(lockPath, { throwIfNoEntry: false });
-  // inode + mtime 守卫：避免误删其他进程刚重建的新锁
-  if (after === undefined || after.ino !== before.ino || after.mtimeMs !== before.mtimeMs) return;
+/**
+ * 回收陈旧锁。`staleStats` 必须是 `lockIsStale` 当时看到的 Stats：unlink 前再次 stat，仅当锁仍存在、仍陈旧且
+ * inode + mtime 均与当时一致时才删除，避免在 `lockIsStale` → `breakStaleLock` 之间其他进程已回收重建的新锁被误删。
+ */
+export function breakStaleLock(lockPath: string, staleStats: Stats | undefined): void {
+  if (staleStats === undefined) return;
+  const current = statSync(lockPath, { throwIfNoEntry: false });
+  if (current === undefined) return;
+  if (Date.now() - current.mtimeMs <= STALE_LOCK_MS) return;
+  if (current.ino !== staleStats.ino || current.mtimeMs !== staleStats.mtimeMs) return;
   try {
     unlinkSync(lockPath);
   } catch (error) {
@@ -402,7 +410,8 @@ async function acquireLock(reviewId: string): Promise<{ lockPath: string; token:
       continue;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
-      if (lockIsStale(lockPath)) breakStaleLock(lockPath);
+      const staleStats = lockIsStale(lockPath);
+      if (staleStats !== undefined) breakStaleLock(lockPath, staleStats);
     }
     if (Date.now() >= deadline) {
       throw new Error(`获取审查台账锁超时（${LOCK_TIMEOUT_MS}ms）: ${lockPath}（其他进程持有或异常退出遗留）`);
@@ -631,15 +640,19 @@ function assertGitRefSafe(gitRef: string): void {
   if (!GIT_REF_PATTERN.test(gitRef)) throw new Error(`非法 git ref: ${gitRef}`);
 }
 
-/** `git show <gitRef>:<path>`；失败返回 null（非 git 仓、ref 不存在、路径不在该提交中）。 */
+/**
+ * `git cat-file blob --end-of-options <gitRef>:./<relativePath>`：路径以 `./` 相对 cwd 解析，兼容 repoPath 为 monorepo 子目录；
+ * 失败返回 null（非 git 仓、ref 不存在、路径不在该提交中）；`EMPTY_TREE_HASH` 恒为 null。
+ */
 function gitShowBlob(repo: string, gitRef: string, relativePath: string): string | null {
   assertGitRefSafe(gitRef);
+  if (gitRef === EMPTY_TREE_HASH) return null;
   const cacheable = /^[0-9a-f]{40}$/.test(gitRef);
   const cacheKey = `${repo}\n${gitRef}\n${relativePath}`;
   if (cacheable && blobCache.has(cacheKey)) return blobCache.get(cacheKey) ?? null;
   let text: string | null = null;
   try {
-    text = execFileSync("git", ["show", `${gitRef}:${relativePath}`], {
+    text = execFileSync("git", ["cat-file", "blob", "--end-of-options", `${gitRef}:./${relativePath}`], {
       cwd: repo,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -666,6 +679,11 @@ function countDiskFile(ref: FileRef): number | null {
   }
 }
 
+/** committed review 的 pinned 提交（关联仓取 repoHeadCommits，主仓回退 headCommit）；非 git 关联仓为 undefined。 */
+function pinnedCommitOf(state: LedgerState, repo: string): string | undefined {
+  return state.repoHeadCommits[repo] ?? (repo === state.repoPath ? state.headCommit : undefined);
+}
+
 function lookupLineCount(state: LedgerState, ref: FileRef): number | null {
   const key = canonicalFileKey(ref);
   const inventory = findInventoryFile(state, ref);
@@ -675,18 +693,22 @@ function lookupLineCount(state: LedgerState, ref: FileRef): number | null {
     if (inventory && Number.isInteger(inventory.lineCount)) return inventory.lineCount;
     return countDiskFile(ref);
   }
-  if (inventory?.status === "deleted" && inventory.oldFileRef) {
-    const oldContent = gitShowBlob(ref.repo, state.baseRef, inventory.oldFileRef.path);
+  if (inventory?.status === "deleted") {
+    // 已删除文件：按 baseRef 旧 blob 校验；真实 buildInventory 的纯删除条目无 oldFileRef，旧路径即当前路径
+    const oldPath = inventory.oldFileRef?.path ?? ref.path;
+    const oldContent = gitShowBlob(ref.repo, state.baseRef, oldPath);
     if (oldContent !== null) return countLines(oldContent);
   } else {
-    const commit = state.repoHeadCommits[ref.repo] ?? (ref.repo === state.repoPath ? state.headCommit : undefined);
+    const commit = pinnedCommitOf(state, ref.repo);
     if (commit) {
       const content = gitShowBlob(ref.repo, commit, ref.path);
       if (content !== null) return countLines(content);
     }
   }
   if (inventory && Number.isInteger(inventory.lineCount)) return inventory.lineCount;
-  return countDiskFile(ref);
+  // committed 快照隔离：已登记 git 仓在 blob 与 inventory 均未命中时视为不可用，绝不回退工作区磁盘；
+  // 仅非 git 关联仓（无 pinned 提交）回退磁盘
+  return pinnedCommitOf(state, ref.repo) === undefined ? countDiskFile(ref) : null;
 }
 
 function resolveRegisteredFileRef(state: LedgerState, input: { repo?: string; file: string }): FileRef {
@@ -736,7 +758,7 @@ function tryResolveRegisteredFile(state: LedgerState, target: string, repo: stri
   }
 }
 
-/** 解析 coverage target：精确命中（sliceId / partId / 文件路径）；文件路径联动其 file 条目与全部 partId 条目。 */
+/** 解析 coverage target：精确命中（sliceId / partId / 文件路径）；文件路径与 sliceId 均联动其全部 partId 条目，不额外膨胀条目。 */
 function resolveCoverageTargets(state: LedgerState, mark: NormalizedCoverageMark): CoverageEntry[] {
   const repo = mark.repo ? canonicalRepoRoot(mark.repo) : undefined;
   if (repo && !allowedRepos(state).includes(repo)) throw new Error(`repo 未登记: ${mark.repo}`);
@@ -757,15 +779,22 @@ function resolveCoverageTargets(state: LedgerState, mark: NormalizedCoverageMark
         (entry.repo === undefined || entry.repo === fileRef.repo) &&
         (entry.target === fileRef.path || (entry.kind === "part" && entry.target.startsWith(partPrefix))),
     );
-    if (!related.some((entry) => entry.target === fileRef.path)) {
-      const fileEntry: CoverageEntry = { target: fileRef.path, repo: fileRef.repo, kind: "file", status: "pending" };
-      state.coverage.push(fileEntry);
-      related.unshift(fileEntry);
-    }
-    return related;
+    // 真实 buildInventory 的 coverage 仅含 kind=part 条目：命中即联动全部 partId，不再额外新增 kind=file 条目
+    if (related.length > 0) return related;
+    const fileEntry: CoverageEntry = { target: fileRef.path, repo: fileRef.repo, kind: "file", status: "pending" };
+    state.coverage.push(fileEntry);
+    return [fileEntry];
   }
   const slice = state.slices.find((item) => item.sliceId === mark.target);
   if (slice) {
+    const parts: SlicePartRef[] = Array.isArray(slice.parts) ? slice.parts : [];
+    const linked = state.coverage.filter(
+      (entry) =>
+        entry.target === slice.sliceId ||
+        parts.some((part) => entry.target === part.partId && (entry.repo === undefined || entry.repo === part.fileRef.repo)),
+    );
+    // 已有 slice 或其分片条目：联动更新，不新建；两者皆空（纯合成台账）才回退创建 kind=slice 条目
+    if (linked.length > 0) return linked;
     const entry: CoverageEntry = { target: slice.sliceId, kind: "slice", status: "pending" };
     state.coverage.push(entry);
     return [entry];
@@ -889,7 +918,9 @@ function ingestCandidate(
   if (lineCount === null) {
     return rejected(`无法确定文件内容与行数（不在快照 / 已登记 git blob / 仓库磁盘文件中）: ${canonicalFileKey(ref)}`);
   }
-  if ((endLine as number) > lineCount) {
+  // 0 字节空文件允许以第 1 行定位，避免把空文件判为无处可报
+  const maxLine = Math.max(1, lineCount);
+  if ((endLine as number) > maxLine) {
     return rejected(`行号越界: ${startLine}-${String(endLine)} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
   }
 
@@ -1041,7 +1072,7 @@ export async function recordVote(reviewId: string, input: RecordVoteInput): Prom
     const ref = resolveRegisteredFileRef(state, { repo: input.decisiveLocation.repo, file: input.decisiveLocation.file });
     const lineCount = lookupLineCount(state, ref);
     if (lineCount === null) throw new Error(`无法确定 decisiveLocation 文件行数: ${canonicalFileKey(ref)}`);
-    if ((line as number) > lineCount) {
+    if ((line as number) > Math.max(1, lineCount)) {
       throw new Error(`decisiveLocation 行号越界: ${line} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
     }
     finding.votes ??= {};

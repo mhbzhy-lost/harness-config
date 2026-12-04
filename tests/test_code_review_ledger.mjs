@@ -908,3 +908,179 @@ test("test_concurrent_submit_and_votes_no_lost_updates", async () =>
     assert.equal(existsSync(lockPath), false);
     assert.equal(ledger.loadLedger(reviewId).coverage[0].reason, "not applicable");
   }));
+
+// ---------------------------------------------------------------------------
+// 7. 多仓省略 repo 的逃逸软链、悬空软链与循环软链
+// ---------------------------------------------------------------------------
+
+test("test_symlink_escape_with_omitted_repo_dangling_targets_and_loops", async () =>
+  withStateDir(async ({ base }) => {
+    const repoA = join(base, "repoA");
+    const repoB = join(base, "repoB");
+    const outside = join(base, "outside");
+    const headA = initGitRepo(repoA, { "src/index.ts": sourceLines(30, "a"), "src/tracked.ts": sourceLines(5, "t") });
+    const headB = initGitRepo(repoB, { "src/index.ts": sourceLines(40, "b") });
+    mkdirSync(outside);
+    writeFileSync(join(outside, "secret.ts"), sourceLines(100, "s"));
+    // 多仓省略 repo：仅 repoA 存在该路径（软链目标存在）→ owners 唯一命中，仍须边界校验
+    symlinkSync(join(outside, "secret.ts"), join(repoA, "escape.ts"));
+    // 悬空软链：目标不存在且位于仓外
+    symlinkSync(join(outside, "missing.ts"), join(repoA, "dangling-outside.ts"));
+    // 仓内悬空软链：目标仅不存在，落点仍在仓内，应通过边界校验
+    symlinkSync("./src/missing-inside.ts", join(repoA, "dangling-inside.ts"));
+    // 循环软链
+    symlinkSync("loop-b.ts", join(repoA, "loop-a.ts"));
+    symlinkSync("loop-a.ts", join(repoA, "loop-b.ts"));
+
+    const reviewId = "review-symlink-escape";
+    ledger.createLedger(
+      makeInit(reviewId, repoA, { headCommit: headA, relatedRepos: [repoB], repoHeadCommits: { [repoA]: headA, [repoB]: headB } }),
+    );
+    const result = await ledger.submitCandidates(reviewId, {
+      passId: "p1",
+      findings: [
+        candidate("escape.ts", 3), // 0：多仓省略 repo 的文件软链逃逸
+        candidate("dangling-outside.ts", 3, { repo: repoA }), // 1：悬空软链指向仓外不存在文件
+        candidate("loop-a.ts", 3, { repo: repoA }), // 2：循环软链必须终止并拒绝
+        candidate("dangling-inside.ts", 3, { repo: repoA }), // 3：仓内悬空软链通过边界校验，仅因无内容可用被拒
+        candidate("src/tracked.ts", 5, { repo: repoA }), // 4：正常文件
+      ],
+    });
+    const reasons = Object.fromEntries(result.rejected.map((entry) => [entry.index, entry.reason]));
+    assert.match(reasons[0], /越界/, "多仓省略 repo 时唯一命中的软链逃逸必须在身份解析阶段拒绝");
+    assert.match(reasons[1], /越界/, "指向仓外不存在文件的悬空软链必须按越界拒绝");
+    assert.match(reasons[2], /软链|symbolic/, "循环软链必须终止并给出明确错误");
+    assert.match(reasons[3], /无法确定文件内容/, "仓内悬空软链通过边界校验，仅因无内容可用被拒");
+    assert.deepEqual(result.accepted.map((f) => f.fileRef.path), ["src/tracked.ts"]);
+  }));
+
+// ---------------------------------------------------------------------------
+// 8. committed 快照隔离：未跟踪新文件拒收、monorepo 子目录 blob、deleted 无 oldFileRef
+// ---------------------------------------------------------------------------
+
+test("test_committed_snapshot_isolation_subdir_blob_and_deleted_without_old_file_ref", async () =>
+  withStateDir(async ({ base }) => {
+    // (a) committed review：建账后工作区新增的未跟踪文件不得经磁盘回退被收下
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(30, "a") });
+    ledger.createLedger(
+      makeInit("review-untracked", repo, {
+        headCommit: head,
+        repoHeadCommits: { [repo]: head },
+        files: [invFile({ repo, path: "src/a.ts" }, "modified", 30)],
+      }),
+    );
+    writeFileSync(join(repo, "sneaky.ts"), sourceLines(50, "s")); // 建账后才出现的未跟踪文件
+    let result = await ledger.submitCandidates("review-untracked", {
+      passId: "p1",
+      findings: [candidate("sneaky.ts", 10, { title: "untracked after inventory" }), candidate("src/a.ts", 30, { title: "tracked line 30" })],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [0], JSON.stringify(result.rejected));
+    assert.match(result.rejected[0].reason, /无法确定文件内容/);
+    assert.deepEqual(result.accepted.map((f) => f.fileRef.path), ["src/a.ts"]);
+
+    // (b) monorepo 子目录 repoPath：blob 以 `./` 相对 cwd 解析，按提交内容校验而非工作区未提交修改
+    const mono = join(base, "monorepo");
+    initGitRepo(mono, { "packages/app/src/a.ts": sourceLines(30, "m") });
+    const monoHead = runGit(mono, ["rev-parse", "HEAD"]);
+    const sub = join(mono, "packages", "app");
+    writeFileSync(join(sub, "src", "a.ts"), sourceLines(60, "w")); // 工作区未提交修改
+    ledger.createLedger(
+      makeInit("review-subdir", sub, {
+        headCommit: monoHead,
+        repoHeadCommits: { [sub]: monoHead },
+        files: [invFile({ repo: sub, path: "src/a.ts" }, "modified", 30)],
+      }),
+    );
+    result = await ledger.submitCandidates("review-subdir", {
+      passId: "p1",
+      findings: [candidate("src/a.ts", 30, { title: "subdir 30 in commit" }), candidate("src/a.ts", 45, { title: "subdir 45 only on disk" })],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [1], JSON.stringify(result.rejected));
+    assert.match(result.rejected[0].reason, /行号越界.*30/);
+
+    // (c) deleted 且 oldFileRef 未定义（真实 buildInventory 形态）：行数取 baseRef 旧 blob，而非 inventory 行数
+    const del = join(base, "deleted");
+    initGitRepo(del, { "src/gone.ts": sourceLines(20, "g"), "src/keep.ts": sourceLines(5, "k") });
+    runGit(del, ["rm", "-q", "src/gone.ts"]);
+    runGit(del, ["commit", "-q", "-m", "remove gone"]);
+    const delHead = runGit(del, ["rev-parse", "HEAD"]);
+    ledger.createLedger(
+      makeInit("review-deleted", del, {
+        baseRef: "HEAD~1",
+        headCommit: delHead,
+        repoHeadCommits: { [del]: delHead },
+        files: [invFile({ repo: del, path: "src/gone.ts" }, "deleted", 5)], // 行数故意失真
+      }),
+    );
+    result = await ledger.submitCandidates("review-deleted", {
+      passId: "p1",
+      findings: [
+        candidate("src/gone.ts", 15, { title: "deleted 15 from baseRef blob" }),
+        candidate("src/gone.ts", 25, { title: "deleted 25 beyond baseRef blob" }),
+      ],
+    });
+    assert.deepEqual(result.rejected.map((entry) => entry.index), [1], JSON.stringify(result.rejected));
+    assert.match(result.rejected[0].reason, /行号越界.*20/);
+    assert.deepEqual(result.accepted.map((f) => f.startLine), [15]);
+  }));
+
+// ---------------------------------------------------------------------------
+// 9. 陈旧锁回收 TOCTOU：锁已被替换时绝不误删
+// ---------------------------------------------------------------------------
+
+test("test_break_stale_lock_spares_replacement_lock", async () =>
+  withStateDir(async ({ base }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(10, "a") });
+    const reviewId = "review-lock-toctou";
+    ledger.createLedger(
+      makeInit(reviewId, repo, {
+        headCommit: head,
+        repoHeadCommits: { [repo]: head },
+        coverage: [{ target: "slice-1", kind: "slice", status: "pending" }],
+      }),
+    );
+    const lockPath = ledger.getLockPath(reviewId);
+    const staleOwner = JSON.stringify({ reviewId, pid: 999999, token: "stale", createdAt: "2000-01-01T00:00:00.000Z" });
+    const backdate = (path) => {
+      const stale = new Date(Date.now() - 60_000);
+      utimesSync(path, stale, stale);
+    };
+
+    writeFileSync(lockPath, staleOwner);
+    backdate(lockPath);
+    const staleStats = ledger.lockIsStale(lockPath);
+    assert.ok(staleStats && typeof staleStats.ino === "number", "陈旧锁应返回其 Stats");
+
+    // 场景 A：lockIsStale 与 breakStaleLock 之间，其他进程回收旧锁并以同 inode 覆盖写入新锁（mtime 新鲜）
+    writeFileSync(lockPath, JSON.stringify({ reviewId, pid: 999998, token: "replacement-a", createdAt: new Date().toISOString() }));
+    ledger.breakStaleLock(lockPath, staleStats);
+    assert.ok(existsSync(lockPath), "不得误删已替换的新锁（mtime 已更新）");
+    assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).token, "replacement-a");
+
+    // 场景 B：新锁为 unlink 后重建（inode 不同），即便 mtime 看起来陈旧（时钟回拨）也不得删除
+    unlinkSync(lockPath);
+    writeFileSync(lockPath, JSON.stringify({ reviewId, pid: 999997, token: "replacement-b", createdAt: new Date().toISOString() }));
+    backdate(lockPath);
+    ledger.breakStaleLock(lockPath, staleStats);
+    assert.ok(existsSync(lockPath), "inode 不同即视为新锁，不得删除");
+    assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).token, "replacement-b");
+
+    // 未被替换的真正陈旧锁：以 lockIsStale 的 Stats 回收；锁已消失或无 Stats 时为 no-op
+    unlinkSync(lockPath);
+    writeFileSync(lockPath, staleOwner);
+    backdate(lockPath);
+    ledger.breakStaleLock(lockPath, ledger.lockIsStale(lockPath));
+    assert.equal(existsSync(lockPath), false, "未被替换的陈旧锁应被回收");
+    ledger.breakStaleLock(lockPath, undefined);
+    ledger.breakStaleLock(lockPath, staleStats);
+    assert.equal(existsSync(lockPath), false);
+
+    // 并发恢复路径：acquireLock 内部同样以 lockIsStale 的 Stats 为准回收未被替换的陈旧锁
+    writeFileSync(lockPath, staleOwner);
+    backdate(lockPath);
+    const recovered = await ledger.markCoverage(reviewId, [{ target: "slice-1", status: "scanned" }]);
+    assert.equal(recovered.summary.pending, 0);
+    assert.equal(existsSync(lockPath), false);
+  }));

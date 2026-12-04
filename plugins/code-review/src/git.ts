@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, type Stats } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
   EMPTY_TREE_HASH,
@@ -459,6 +459,14 @@ function listUntrackedFiles(repo: string, includes: readonly string[], excludes:
     const path = normalizeRepoRelPath(raw);
     if (!includeMatches(path, includes) || excludeMatches(path, excludes)) continue;
     const real = assertFileWithinRepo(repo, path);
+    const self = lstatSelf(join(repo, path));
+    if (self === undefined) continue; // 列出后已消失
+    // 符号链接与 git 一致以链接文本为内容（目录软链不再 EISDIR、悬空软链不再 ENOENT）；FIFO 等非普通文件跳过
+    if (self.isSymbolicLink()) {
+      entries.push({ path, status: "untracked", addedLines: countLines(Buffer.from(readlinkSync(join(repo, path)), "utf8")), deletedLines: 0, isBinary: false });
+      continue;
+    }
+    if (!self.isFile()) continue;
     const head = readHead(real, BINARY_SNIFF_BYTES);
     const isBinary = isBinaryBuffer(head);
     entries.push({ path, status: "untracked", addedLines: isBinary ? 0 : countLines(readFileSync(real)), deletedLines: 0, isBinary });
@@ -549,9 +557,19 @@ function readHead(path: string, bytes: number): Buffer {
   }
 }
 
+/** 末端自身 lstat（不跟随软链）；不存在或祖先异常（ENOTDIR / ELOOP 等）返回 undefined。 */
+function lstatSelf(absPath: string): Stats | undefined {
+  try {
+    return lstatSync(absPath, { throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 读取文件内容：
- * - `ref === null` → 读工作区文件（先做越界校验；不存在/是目录返回 null）；
+ * - `ref === null` → 读工作区文件（先做越界校验；不存在/是目录返回 null；符号链接与 git 一致返回链接目标文本，
+ *   仓内目录软链不再 EISDIR、仓内悬空软链不再 ENOENT）；
  * - `ref` 为提交 → 经 `git cat-file blob <ref>:./path` 读取 blob，路径在该提交中不存在或不是 blob 返回 null；
  *   `ref` 本身不是有效提交则抛错；`EMPTY_TREE_HASH` 恒为 null。
  */
@@ -560,6 +578,7 @@ export function readFileAtRef(repoPath: string, relPath: string, ref: string | n
   const path = normalizeRepoRelPath(relPath);
   if (ref === null) {
     const real = assertFileWithinRepo(repo, path);
+    if (lstatSelf(join(repo, path))?.isSymbolicLink()) return Buffer.from(readlinkSync(join(repo, path)), "utf8");
     try {
       return readFileSync(real);
     } catch (error) {

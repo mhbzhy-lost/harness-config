@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -417,4 +417,42 @@ test("git: 跨仓发现 AGENTS.md/CLAUDE.md，gitHistory 以 canonicalFileKey �
   const nonCanonical = { repo: `${repoA}/./`, path: "./src/index.ts" };
   assert.notEqual(nonCanonical.repo, repoA);
   assert.deepEqual(getFileGitHistory([nonCanonical]), { [keyA]: history[keyA] });
+});
+
+// ---- 6. 仓内目录软链 / 仓内悬空软链：dirty review 不崩 ----
+
+test("git: 工作区含仓内目录软链与仓内悬空软链时 listDiffFiles / readFileAtRef 以链接文本为内容，不抛 EISDIR / ENOENT；仓外软链（含悬空）仍整体拒绝", (t) => {
+  const repo = initRepo(makeTempDir(t, "cr-git-symlink-"));
+  write(repo, "src/index.ts", "export const index = 1;\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "chore: 根提交");
+  symlinkSync("src", join(repo, "src-alias")); // 仓内目录软链
+  symlinkSync("./missing.ts", join(repo, "broken.ts")); // 仓内悬空软链
+  const refs = resolveGitRefs(repo, {});
+  assert.equal(refs.isWorkingTree, true);
+
+  const entries = listDiffFiles(repo, refs);
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+  assert.deepEqual([...byPath.keys()].sort(), ["broken.ts", "src-alias"]);
+  for (const path of ["broken.ts", "src-alias"]) {
+    assert.equal(byPath.get(path).status, "untracked");
+    assert.equal(byPath.get(path).isBinary, false, `${path} 软链按文本计，非二进制`);
+    assert.equal(byPath.get(path).addedLines, 1);
+    assert.equal(byPath.get(path).deletedLines, 0);
+  }
+  assert.equal(readFileAtRef(repo, "src-alias", null)?.toString("utf8"), "src", "目录软链以链接文本为内容");
+  assert.equal(readFileAtRef(repo, "broken.ts", null)?.toString("utf8"), "./missing.ts", "悬空软链以链接文本为内容");
+  assert.equal(readFileAtRef(repo, "src-alias/index.ts", null)?.toString("utf8"), "export const index = 1;\n", "经目录软链访问的普通文件照常读取");
+  const added = parseFileDiffHunks(repo, byPath.get("src-alias"), refs);
+  assert.deepEqual(hunkCoords(added.hunks), [[0, 0, 1, 1]]);
+  assert.match(added.rawDiff, /\+src/);
+
+  // 对照：指向仓外的软链（含悬空）仍在边界校验处整体拒绝
+  const outside = makeTempDir(t, "cr-git-outside-");
+  symlinkSync(outside, join(repo, "escape-dir"));
+  assert.throws(() => listDiffFiles(repo, refs), /越界/);
+  assert.throws(() => readFileAtRef(repo, "escape-dir/x.ts", null), /越界/);
+  unlinkSync(join(repo, "escape-dir"));
+  symlinkSync(join(outside, "missing.ts"), join(repo, "escape-dangling.ts"));
+  assert.throws(() => listDiffFiles(repo, refs), /越界/, "指向仓外不存在文件的悬空软链必须按越界拒绝");
 });

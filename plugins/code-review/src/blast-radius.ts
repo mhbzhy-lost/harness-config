@@ -256,7 +256,9 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
       const fileRef: FileRef = { repo: owner, path: toPosixPath(relative(owner, real)) };
       const filtered = await filterReferencesWithAst(real, readFileSync(real, "utf8"), name, lines);
       filteredOutNoiseCount += filtered.filteredOutCount;
-      if (filtered.astMode !== "wasm") {
+      // 单文件 unsupported_language（如 Markdown / 配置文件）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
+      // 仅运行时缺失或加载失败才标记全局降级
+      if (filtered.astMode !== "wasm" && (filtered.fallbackReason === "missing_runtime" || filtered.fallbackReason === "load_error")) {
         allAstFiltered = false;
         fallbackStatus ??= { astMode: filtered.astMode, ...(filtered.fallbackReason ? { fallbackReason: filtered.fallbackReason } : {}), ...(filtered.setupHint ? { setupHint: filtered.setupHint } : {}) };
       }

@@ -549,13 +549,15 @@ function buildAtoms(file: PreparedFile): Atom[] {
   const lines = splitLines(file.content ?? "");
   const width = gutterWidth(plan.lineCount);
   const whole = () => sourceAtom(lines, 1, plan.lineCount, width);
+  // 0 字节文件 lineCount=0：note 块统一落到 1..1，不产出 1..0 倒置区间
+  const noteEnd = Math.max(1, plan.lineCount);
 
-  if (plan.status === "deleted") atoms.push(textAtom("note", 1, plan.lineCount, `文件已删除：以下为 baseRef 旧内容（old 坐标空间，共 ${plan.lineCount} 行）`));
-  if (plan.oldFileRef) atoms.push(textAtom("note", 1, plan.lineCount, `renamed from ${plan.oldFileRef.path}`));
-  if (!file.entry.changed) atoms.push(textAtom("note", 1, plan.lineCount, "audit 叠加层：未变更文件，仅输出整文件 / 签名级摘要"));
+  if (plan.status === "deleted") atoms.push(textAtom("note", 1, noteEnd, `文件已删除：以下为 baseRef 旧内容（old 坐标空间，共 ${plan.lineCount} 行）`));
+  if (plan.oldFileRef) atoms.push(textAtom("note", 1, noteEnd, `renamed from ${plan.oldFileRef.path}`));
+  if (!file.entry.changed) atoms.push(textAtom("note", 1, noteEnd, "audit 叠加层：未变更文件，仅输出整文件 / 签名级摘要"));
   if (plan.fallbackReason) {
     const hint = setupHintFor(plan.fallbackReason);
-    atoms.push(textAtom("note", 1, plan.lineCount, `AST 降级（${plan.fallbackReason}）${hint ? `：${hint}` : ""}`));
+    atoms.push(textAtom("note", 1, noteEnd, `AST 降级（${plan.fallbackReason}）${hint ? `：${hint}` : ""}`));
   }
 
   if (plan.nativeFormat === "full") {
@@ -564,7 +566,7 @@ function buildAtoms(file: PreparedFile): Atom[] {
   }
 
   if (plan.nativeFormat === "skeleton") {
-    if (file.symbols.length === 0) atoms.push(textAtom("note", 1, plan.lineCount, `无可提取的符号（${plan.fallbackReason ?? `astMode=${plan.astMode}`}）`));
+    if (file.symbols.length === 0) atoms.push(textAtom("note", 1, noteEnd, `无可提取的符号（${plan.fallbackReason ?? `astMode=${plan.astMode}`}）`));
     for (const symbol of file.symbols) {
       atoms.push(textAtom("skeleton", symbol.startLine, symbol.endLine, `L${symbol.startLine}-L${symbol.endLine} ${symbol.signature}`));
     }

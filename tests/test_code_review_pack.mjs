@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { DEFAULT_SLICE_TOKENS, MIN_SLICE_TOKENS, buildPartId, canonicalFileKey, deriveShuffleSeeds, estimateTokens } from "../plugins/code-review/src/types.ts";
-import { loadLedger, submitCandidates } from "../plugins/code-review/src/ledger.ts";
+import { loadLedger, markCoverage, recordVote, renderReport, submitCandidates } from "../plugins/code-review/src/ledger.ts";
 import { buildInventory, deterministicShuffle, readSlice } from "../plugins/code-review/src/slicer.ts";
 import { analyzeBlastRadius } from "../plugins/code-review/src/blast-radius.ts";
 
@@ -542,4 +542,167 @@ test("inventory: sinceReviewId 以上次 headCommit 为 base、仅含新变更�
   await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", sinceReviewId: "r-missing" }), /台账|r-missing/);
   await assert.rejects(buildInventory({ repoPath: repo, mode: "nope" }), /mode/);
   await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", effort: "ultra" }), /effort/);
+});
+
+// ---- 6. mark_coverage 联动 partId 且不膨胀 coverage.total ----
+
+test("coverage: 真实 buildInventory 台账按 sliceId / 文件路径标记时联动全部 partId，coverage.total 不膨胀且不残留 INCOMPLETE_COVERAGE", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-coverage-"));
+  write(repo, "pricing.ts", "export function computeDiscount(price: number): number {\n  return price;\n}\n");
+  commitAll(repo, "chore: 基线提交");
+  write(repo, "pricing.ts", "export function computeDiscount(price: number, rate: number): number {\n  return price * rate;\n}\n");
+  write(repo, "big.ts", `${Array.from({ length: 1200 }, (_, index) => `export const big${index + 1} = ${index + 1};`).join("\n")}\n`);
+
+  // 按 sliceId 标记：联动切片内全部 partId，不新建 kind=slice 条目
+  const bySlice = await buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS });
+  const partTargets = bySlice.files.flatMap((file) => file.partIds);
+  assert.ok(bySlice.files.find((file) => file.fileRef.path === "big.ts").partIds.length >= 2, "big.ts 应有多个 partId");
+  assert.equal(bySlice.coverage.total, partTargets.length);
+  assert.ok(bySlice.slices.length >= 2);
+  const partial = bySlice.slices.slice(1);
+  const partialParts = partial.flatMap((slice) => slice.parts.map((part) => part.partId));
+  let marked = await markCoverage(bySlice.reviewId, partial.map((slice) => ({ target: slice.sliceId, status: "scanned" })));
+  assert.equal(marked.summary.total, partTargets.length, "按 sliceId 标记不得新建 slice 条目膨胀 total");
+  assert.equal(marked.summary.scanned, partialParts.length);
+  assert.equal(marked.summary.pending, partTargets.length - partialParts.length);
+  let state = loadLedger(bySlice.reviewId);
+  assert.ok(state.coverage.every((entry) => entry.kind === "part"), "不得新增 kind=slice 条目");
+  assert.deepEqual(
+    state.coverage.filter((entry) => entry.status === "scanned").map((entry) => entry.target).sort(),
+    [...partialParts].sort(),
+  );
+
+  marked = await markCoverage(bySlice.reviewId, [{ target: bySlice.slices[0].sliceId, status: "scanned" }]);
+  assert.deepEqual([marked.summary.total, marked.summary.scanned, marked.summary.pending], [partTargets.length, partTargets.length, 0]);
+  let report = await renderReport(bySlice.reviewId);
+  assert.equal(report.coverage.total, partTargets.length);
+  assert.equal(report.coverage.pending, 0);
+  assert.ok(!report.markdown.includes("INCOMPLETE_COVERAGE"), JSON.stringify(report.coverage));
+
+  // 按文件路径标记多 part 大文件：联动其全部 partId，不额外新增 kind=file 条目
+  const byFile = await buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS });
+  const filePartTargets = byFile.files.flatMap((file) => file.partIds);
+  assert.notEqual(byFile.reviewId, bySlice.reviewId);
+  marked = await markCoverage(byFile.reviewId, [
+    { target: "big.ts", status: "scanned" },
+    { target: "pricing.ts", status: "scanned" },
+  ]);
+  assert.deepEqual([marked.summary.total, marked.summary.scanned, marked.summary.pending], [filePartTargets.length, filePartTargets.length, 0], JSON.stringify(marked.summary));
+  state = loadLedger(byFile.reviewId);
+  assert.ok(state.coverage.every((entry) => entry.kind === "part"), "不得新增 kind=file 条目");
+  report = await renderReport(byFile.reviewId);
+  assert.equal(report.coverage.pending, 0);
+  assert.equal(report.coverage.total, filePartTargets.length);
+  assert.ok(!report.markdown.includes("INCOMPLETE_COVERAGE"));
+});
+
+// ---- 7. 0 字节空文件：切片区间不倒置，可对第 1 行提交 finding 与投票 ----
+
+test("inventory: 0 字节空文件切片区间不倒置（endLine >= startLine）且可对第 1 行提交 finding 与投票，第 2 行仍越界", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-empty-"));
+  write(repo, "src/empty.ts", "export const empty = 1;\n");
+  write(repo, "src/gone.ts", ""); // 提交时即为 0 字节，随后删除
+  write(repo, "src/keep.ts", "export const keep = 1;\n");
+  commitAll(repo, "chore: 基线提交");
+  write(repo, "src/empty.ts", ""); // 修改为 0 字节
+  rmSync(join(repo, "src/gone.ts")); // 删除的 0 字节文件
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff" });
+  const byPath = new Map(inventory.files.map((file) => [file.fileRef.path, file]));
+  assert.equal(byPath.get("src/empty.ts").status, "modified");
+  assert.equal(byPath.get("src/empty.ts").lineCount, 0);
+  assert.equal(byPath.get("src/gone.ts").status, "deleted");
+  assert.equal(byPath.get("src/gone.ts").lineCount, 0);
+  assert.ok(inventory.slices.some((slice) => slice.parts.some((part) => part.partId === "src/gone.ts")), "被删除的空文件应进入切片");
+
+  let blockCount = 0;
+  for (const summary of inventory.slices) {
+    const slice = await readSlice({ reviewId: inventory.reviewId, sliceId: summary.sliceId });
+    for (const item of slice.items) {
+      for (const block of item.blocks) {
+        blockCount += 1;
+        assert.ok(block.endLine >= block.startLine, `${item.partId} ${block.kind} ${block.startLine}-${block.endLine} 区间倒置`);
+      }
+    }
+  }
+  assert.ok(blockCount > 0);
+
+  const finding = (file, startLine, title) => ({ file, startLine, endLine: startLine, title, category: "logic", severity: "low", description: "d", evidence: "e" });
+  const submitted = await submitCandidates(inventory.reviewId, {
+    passId: "p1",
+    findings: [
+      finding("src/empty.ts", 1, "Empty file is suspicious"),
+      finding("src/gone.ts", 1, "Removed file was empty"),
+      finding("src/empty.ts", 2, "Beyond empty file"),
+    ],
+  });
+  assert.deepEqual(submitted.rejected.map((entry) => entry.index), [2], JSON.stringify(submitted.rejected));
+  assert.match(submitted.rejected[0].reason, /行号越界.*0/);
+  assert.deepEqual(submitted.accepted.map((item) => item.fileRef.path).sort(), ["src/empty.ts", "src/gone.ts"]);
+  for (const accepted of submitted.accepted) {
+    const voted = await recordVote(inventory.reviewId, {
+      findingId: accepted.findingId,
+      lens: "REACHABILITY",
+      verdict: "TRUE_POSITIVE",
+      decisiveLocation: { file: accepted.fileRef.path, line: 1 },
+      rationale: "line 1 of an empty file",
+      voterId: "voter-1",
+    });
+    assert.equal(voted.votes.REACHABILITY.decisiveLocation.line, 1);
+  }
+});
+
+// ---- 8. committed review：真实 deleted 文件（无 oldFileRef）按 baseRef 旧行号校验 ----
+
+test("inventory: committed review 中真实 buildInventory 产出的 deleted 文件（oldFileRef 未定义）可按旧行号提交 finding，越界旧行号被拒", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-deleted-"));
+  write(repo, "src/doomed.ts", `${Array.from({ length: 20 }, (_, index) => `export const g${index + 1} = ${index + 1};`).join("\n")}\n`);
+  write(repo, "src/keep.ts", "export const keep = 1;\n");
+  commitAll(repo, "chore: 基线提交");
+  rmSync(join(repo, "src/doomed.ts"));
+  commitAll(repo, "chore: remove doomed");
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff", base: "HEAD~1", head: "HEAD" });
+  assert.equal(inventory.isWorkingTree, false);
+  const doomed = inventory.files.find((file) => file.fileRef.path === "src/doomed.ts");
+  assert.equal(doomed.status, "deleted");
+  assert.equal(doomed.oldFileRef, undefined, "纯删除文件的 oldFileRef 应未定义");
+  assert.equal(doomed.lineCount, 20);
+
+  const submitted = await submitCandidates(inventory.reviewId, {
+    passId: "p1",
+    findings: [
+      { file: "src/doomed.ts", startLine: 20, endLine: 20, title: "Last line of removed file", category: "logic", severity: "low", description: "d", evidence: "e" },
+      { file: "src/doomed.ts", startLine: 21, endLine: 21, title: "Beyond removed file", category: "logic", severity: "low", description: "d", evidence: "e" },
+    ],
+  });
+  assert.deepEqual(submitted.rejected.map((entry) => entry.index), [1], JSON.stringify(submitted.rejected));
+  assert.match(submitted.rejected[0].reason, /行号越界.*20/);
+  assert.equal(submitted.accepted.length, 1);
+});
+
+// ---- 9. blast radius：单文件 unsupported_language 不污染全局 ----
+
+test("blast_radius: 关联仓 README.md 等不支持语言的命中（unsupported_language）不拉低全局 astFiltered，也不写入顶层 astRuntimeStatus", async (t) => {
+  useStateDir(t);
+  const repoA = initRepo(makeTempDir(t, "cr-pack-bl-lang-a-"));
+  const repoB = initRepo(makeTempDir(t, "cr-pack-bl-lang-b-"));
+  write(repoA, "pricing.ts", "export function computeDiscount(price: number): number {\n  return price;\n}\n");
+  commitAll(repoA, "chore: repoA 基线");
+  write(repoB, "src/checkout.ts", "export function checkout(price: number): number {\n  return computeDiscount(price, 1);\n}\n");
+  write(repoB, "README.md", "# repoB\n\n折扣入口：`computeDiscount(price, rate)`。\n");
+  commitAll(repoB, "chore: repoB 基线");
+  write(repoA, "pricing.ts", "export function computeDiscount(price: number, rate: number): number {\n  return price * rate;\n}\n");
+
+  const inventory = await buildInventory({ repoPath: repoA, mode: "diff", relatedRepos: [repoB] });
+  const result = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["computeDiscount"] });
+  const [symbol] = result.symbols;
+  const hitPaths = symbol.callers.filter((caller) => caller.fileRef.repo === repoB).map((caller) => caller.fileRef.path);
+  assert.ok(hitPaths.includes("README.md"), `README.md 命中应保留（不支持语言不做 AST 过滤），实际 ${JSON.stringify(hitPaths)}`);
+  assert.ok(hitPaths.includes("src/checkout.ts"));
+  assert.equal(result.astFiltered, true, "单文件 unsupported_language 不得拉低全局 astFiltered");
+  assert.equal(result.astRuntimeStatus, undefined, "单文件 unsupported_language 不得写入顶层 astRuntimeStatus");
 });

@@ -15,7 +15,7 @@
  */
 
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -258,19 +258,42 @@ export function isPathWithin(parent: string, child: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+/** `resolveRealPath` 允许的最大软链跳转层数（与常见操作系统 / Node realpath 内置上限一致），超出即视为循环软链。 */
+const MAX_SYMLINK_HOPS = 40;
+
 /**
  * 解析到真实绝对路径：已存在的路径直接 realpathSync（软链展开）；
  * 不存在的路径取最近存在的祖先 realpath 后拼回剩余段，保证"删除的文件"与"尚未落盘的快照"也能参与边界判断。
+ * 末端自身是符号链接但目标不存在（悬空软链）时，沿链接目标继续解析真实落点，避免把悬空软链误判为仓内普通缺失文件；
+ * 跳转总深度受 `MAX_SYMLINK_HOPS` 限制，循环软链有限步内报错而非死循环。
  */
 export function resolveRealPath(targetPath: string): string {
   let current = resolve(targetPath);
   const trailing: string[] = [];
+  let hops = 0;
   for (;;) {
     try {
       const real = realpathSync(current);
       return trailing.length === 0 ? real : join(real, ...trailing);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      // ENOENT：目标不存在；ELOOP：路径中存在软链环。两者均需继续判断末端自身是否为软链
+      if (code !== "ENOENT" && code !== "ELOOP") throw error;
+    }
+    let selfIsSymlink = false;
+    try {
+      selfIsSymlink = lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+    } catch {
+      selfIsSymlink = false;
+    }
+    if (selfIsSymlink) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        throw new Error(`符号链接跳转层数超过 ${MAX_SYMLINK_HOPS}（疑似循环软链），拒绝解析: ${targetPath}`);
+      }
+      // 链接目标相对于软链所在目录解析；不记入 trailing，继续向下解析真实落点
+      current = resolve(dirname(current), readlinkSync(current));
+      continue;
     }
     const parent = dirname(current);
     if (parent === current) throw new Error(`无法解析路径（不存在且无可解析的父目录）: ${targetPath}`);
@@ -351,7 +374,11 @@ export function resolveFileRef(input: { repo?: string; file: string }, allowedRe
     return { repo: repos[0], path: rel };
   }
   const owners = repos.filter((repo) => existsSync(join(repo, rel)));
-  if (owners.length === 1) return { repo: owners[0], path: rel };
+  if (owners.length === 1) {
+    // 唯一存在的命中也必须经软链边界校验：存在性判断跟随软链，仓外目标同样 exists
+    assertPathWithinRepos(join(owners[0], rel), [owners[0]]);
+    return { repo: owners[0], path: rel };
+  }
   if (owners.length === 0) {
     throw new Error(
       `无法归属文件 "${rel}"：未指定 repo，且该相对路径在 ${repos.length} 个已登记仓库中均不存在；多仓模式必须显式传 repo`,
@@ -886,6 +913,21 @@ export function runTypesSelfCheck(): void {
     writeFileSync(join(outside, "secret.ts"), "export {};\n");
     symlinkSync(join(outside, "secret.ts"), join(repoA, "escape.ts"));
     symlinkSync(outside, join(repoA, "escape-dir"));
+    // 悬空软链（目标不存在）、仓内悬空软链、循环软链、多跳悬空软链链
+    symlinkSync(join(outside, "missing.ts"), join(repoA, "dangling-outside.ts"));
+    symlinkSync("./src/missing-inside.ts", join(repoA, "dangling-inside.ts"));
+    symlinkSync("loop-b.ts", join(repoA, "loop-a.ts"));
+    symlinkSync("loop-a.ts", join(repoA, "loop-b.ts"));
+    let chainTarget = join(outside, "missing-deep.ts");
+    for (let index = 1; index <= 10; index += 1) {
+      symlinkSync(chainTarget, join(repoA, `chain-${index}.ts`));
+      chainTarget = join(repoA, `chain-${index}.ts`);
+    }
+    let longTarget = join(outside, "missing-long.ts");
+    for (let index = 1; index <= 45; index += 1) {
+      symlinkSync(longTarget, join(repoA, `long-${index}.ts`));
+      longTarget = join(repoA, `long-${index}.ts`);
+    }
     const repos = [repoA, repoB];
 
     assert.equal(canonicalRepoRoot(join(base, "..", basename(base), "repoA")), repoA);
@@ -899,6 +941,22 @@ export function runTypesSelfCheck(): void {
     assert.throws(() => resolveFileRef({ repo: outside, file: "secret.ts" }, repos), /未登记/);
     assert.throws(() => resolveFileRef({ repo: repoA, file: "../outside/secret.ts" }, repos), /\.\./);
     assert.throws(() => resolveFileRef({ file: "escape.ts" }, [repoA]), /越界/);
+    // 多仓省略 repo：owners 唯一命中（软链目标存在）时仍须边界校验
+    assert.throws(() => resolveFileRef({ file: "escape.ts" }, repos), /越界/);
+    // 悬空软链：沿链接目标解析真实落点——落在仓外即越界；落在仓内则放行到落点
+    assert.throws(() => resolveFileRef({ file: "dangling-outside.ts" }, [repoA]), /越界/);
+    // 多仓省略 repo 时悬空软链无法归属（存在性判断跟随软链）：按“须显式传 repo”拒绝，显式指定 repo 后按越界拒绝
+    assert.throws(() => resolveFileRef({ file: "dangling-outside.ts" }, repos), /显式传 repo/);
+    assert.throws(() => resolveFileRef({ repo: repoA, file: "dangling-outside.ts" }, repos), /越界/);
+    assert.throws(() => assertPathWithinRepos(join(repoA, "dangling-outside.ts"), [repoA]), /越界/);
+    assert.equal(resolveRealPath(join(repoA, "dangling-outside.ts")), join(outside, "missing.ts"));
+    assert.equal(assertPathWithinRepos(join(repoA, "dangling-inside.ts"), [repoA]), join(repoA, "src", "missing-inside.ts"));
+    assert.deepEqual(resolveFileRef({ file: "dangling-inside.ts" }, [repoA]), { repo: repoA, path: "dangling-inside.ts" });
+    assert.throws(() => resolveFileRef({ file: "chain-10.ts" }, [repoA]), /越界/, "多跳悬空软链链应解析到最终落点");
+    // 循环 / 超长软链链：有限步内终止并报错，不死循环
+    assert.throws(() => resolveFileRef({ file: "loop-a.ts" }, [repoA]), /软链|symbolic/);
+    assert.throws(() => resolveFileRef({ file: "long-45.ts" }, [repoA]), /软链|symbolic/);
+    assert.equal(resolveRealPath(join(repoA, "chain-10.ts")), join(outside, "missing-deep.ts"));
     assert.throws(() => resolveFileRef({ file: "escape-dir/secret.ts" }, [repoA]), /越界/);
     assert.throws(() => assertPathWithinRepos(join(outside, "secret.ts"), repos), /越界/);
     assert.throws(() => assertPathWithinRepos(join(repoB, "src", "a.ts"), [repoA]), /越界/);
