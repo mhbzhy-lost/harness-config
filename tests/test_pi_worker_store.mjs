@@ -13,6 +13,7 @@ import {
   loadWorkerDefaultConfig,
   resolveStateDir,
   resolveWorkerTierProfile,
+  resolveWorkerTierProfiles,
 } from "../plugins/pi-worker/src/store.ts";
 
 function makeRecord(store, overrides = {}) {
@@ -697,6 +698,158 @@ test("loadWorkerConfig 解析 workerModeExtensions（支持 ~/ 展开、去重�
       "utf8",
     );
     assert.throws(() => loadWorkerConfig(dir, {}), /workerModeExtensions 元素必须是非空字符串/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveWorkerTierProfiles 支持三档位模型列表、混合继承、环境变量覆盖、去重与校验", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-tier-list-"));
+  try {
+    const store = new TaskStore(dir);
+
+    // 1. 缺文件时返回 [{}]
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "default", {}), [{}]);
+    assert.deepEqual(store.resolveModelProfiles("fast", {}), [{}]);
+
+    // 2. 三档位均配置为模型数组，同时保留兼容字段指向首项
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({
+        tiers: {
+          fast: [
+            { provider: "p1", model: "fast-1", thinking: "low" },
+            { provider: "p2", model: "fast-2" },
+            { provider: "p1", model: "fast-1", thinking: "low" },
+          ],
+          default: [
+            { provider: "p1", model: "def-1", thinking: "medium" },
+            { provider: "p2", model: "def-2", thinking: "medium" },
+          ],
+          heavy: [
+            { provider: "p1", model: "heavy-1", thinking: "high" },
+            { provider: "p3", model: "heavy-2", thinking: "xhigh" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const cfg = loadWorkerConfig(dir, {});
+    assert.deepEqual(cfg.default, { provider: "p1", model: "def-1", thinking: "medium" });
+    assert.deepEqual(cfg.defaultModels, [
+      { provider: "p1", model: "def-1", thinking: "medium" },
+      { provider: "p2", model: "def-2", thinking: "medium" },
+    ]);
+    assert.deepEqual(cfg.tiers.fast, { provider: "p1", model: "fast-1", thinking: "low" });
+    assert.deepEqual(cfg.tiers.heavy, { provider: "p1", model: "heavy-1", thinking: "high" });
+    // fast 第 2 项省略 thinking 时继承 defaultModels[0].thinking，且重复项被去重
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "fast", {}), [
+      { provider: "p1", model: "fast-1", thinking: "low" },
+      { provider: "p2", model: "fast-2", thinking: "medium" },
+    ]);
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "default", {}), [
+      { provider: "p1", model: "def-1", thinking: "medium" },
+      { provider: "p2", model: "def-2", thinking: "medium" },
+    ]);
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "heavy", {}), [
+      { provider: "p1", model: "heavy-1", thinking: "high" },
+      { provider: "p3", model: "heavy-2", thinking: "xhigh" },
+    ]);
+
+    // 3. 混合写法：default 为数组，fast 仅配 thinking，heavy 未配置
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({
+        default: [
+          { provider: "p1", model: "def-1", thinking: "medium" },
+          { provider: "p2", model: "def-2", thinking: "high" },
+        ],
+        tiers: {
+          fast: { thinking: "low" },
+        },
+      }),
+      "utf8",
+    );
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "fast", {}), [
+      { provider: "p1", model: "def-1", thinking: "low" },
+      { provider: "p2", model: "def-2", thinking: "low" },
+    ]);
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "heavy", {}), [
+      { provider: "p1", model: "def-1", thinking: "medium" },
+      { provider: "p2", model: "def-2", thinking: "high" },
+    ]);
+
+    // 4. 环境变量覆盖：仅 THINKING 覆盖整链；MODEL 替换首项不混用旧 provider 并保留备用且去重
+    assert.deepEqual(
+      resolveWorkerTierProfiles(dir, "fast", { PI_WORKER_TIER_FAST_THINKING: "minimal" }),
+      [
+        { provider: "p1", model: "def-1", thinking: "minimal" },
+        { provider: "p2", model: "def-2", thinking: "minimal" },
+      ],
+    );
+    assert.deepEqual(
+      resolveWorkerTierProfiles(dir, "default", {
+        PI_WORKER_DEFAULT_MODEL: "env-def",
+        PI_WORKER_TIER_DEFAULT_PROVIDER: "p-env",
+        PI_WORKER_TIER_DEFAULT_MODEL: "tier-def",
+      }),
+      [
+        { provider: "p-env", model: "tier-def", thinking: "medium" },
+        { provider: "p2", model: "def-2", thinking: "high" },
+      ],
+    );
+    assert.deepEqual(
+      resolveWorkerTierProfiles(dir, "default", {
+        PI_WORKER_DEFAULT_PROVIDER: "p2",
+        PI_WORKER_DEFAULT_MODEL: "def-2",
+        PI_WORKER_DEFAULT_THINKING: "high",
+      }),
+      [{ provider: "p2", model: "def-2", thinking: "high" }],
+    );
+
+    // 5. 旧嵌套单对象配置兼容：保留顶层 thinking 且不混用顶层 provider
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({
+        provider: "p1",
+        model: "root-m",
+        thinking: "high",
+        default: { model: "nested-m" },
+      }),
+      "utf8",
+    );
+    assert.deepEqual(loadWorkerDefaultConfig(dir, {}), {
+      model: "nested-m",
+      thinking: "high",
+    });
+    assert.deepEqual(resolveWorkerTierProfiles(dir, "default", {}), [
+      { model: "nested-m", thinking: "high" },
+    ]);
+
+    // 6. 非法数组配置校验
+    writeFileSync(store.configPath, JSON.stringify({ tiers: { fast: [] } }), "utf8");
+    assert.throws(() => loadWorkerConfig(dir, {}), /不能为空数组/);
+
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({ tiers: { fast: [{ thinking: "low" }] } }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /缺少 model/);
+
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({ tiers: { heavy: [{ provider: "p1" }] } }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /缺少 model/);
+
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({ tiers: { heavy: [{ model: "m1", thinking: "invalid" }] } }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /thinking/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

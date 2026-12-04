@@ -15,6 +15,11 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { StreamEventSummary } from "./protocol.ts";
+import { dedupeModelProfiles } from "./fallback.ts";
+import type { FallbackAttemptRecord, WorkerModelProfile } from "./fallback.ts";
+
+export type { FallbackAttemptRecord, WorkerModelProfile } from "./fallback.ts";
+export type ModelSelectionSource = "explicit" | "tier";
 
 export type TaskStatus = "running" | "needs_input" | "done" | "blocked" | "failed" | "cancelled";
 
@@ -54,6 +59,14 @@ export interface TaskRecord {
   model?: string;
   provider?: string;
   thinking?: string;
+  /** 模型来源标记：explicit=显式单模型锁；tier=档位/默认候选链解析 */
+  modelSelectionSource?: ModelSelectionSource;
+  /** 本任务当前轮次使用的有序候选模型列表 */
+  modelCandidates?: WorkerModelProfile[];
+  /** 当前选中的候选索引（0-based，对应 modelCandidates） */
+  modelCandidateIndex?: number;
+  /** 任务生命周期内发生的自动顺延记录 */
+  fallbackAttempts?: FallbackAttemptRecord[];
   excludeTools: string[];
   createdAt: string;
   updatedAt: string;
@@ -136,15 +149,17 @@ export interface TaskListFilter {
   limit?: number;
 }
 
-export interface WorkerDefaultConfig {
-  provider?: string;
-  model?: string;
-  thinking?: string;
-}
+export type WorkerDefaultConfig = WorkerModelProfile;
 
 export interface WorkerConfig {
+  /** default 档位首选模型（向后兼容旧字段，等价于 defaultModels[0] ?? {}） */
   default: WorkerDefaultConfig;
+  /** default 档位完整候选链（空表示沿用 Pi 默认模型） */
+  defaultModels: WorkerModelProfile[];
+  /** 各已配置档位首选模型（向后兼容旧字段，等价于 tierModels[tier][0]） */
   tiers: Partial<Record<WorkerTier, WorkerDefaultConfig>>;
+  /** 各已配置档位完整候选链 */
+  tierModels: Partial<Record<WorkerTier, WorkerModelProfile[]>>;
   workerModeExtensions: string[];
 }
 
@@ -197,11 +212,61 @@ function parseProfileObject(value: unknown, source: string): WorkerDefaultConfig
   };
 }
 
-function overlayEnvProfile(
-  base: WorkerDefaultConfig,
+function isEmptyProfile(profile: WorkerModelProfile): boolean {
+  return !profile.provider && !profile.model && !profile.thinking;
+}
+
+function isThinkingOnlyList(list: readonly WorkerModelProfile[]): boolean {
+  return list.length === 1 && list[0].model === undefined && list[0].thinking !== undefined;
+}
+
+function parseProfileOrList(value: unknown, source: string): WorkerModelProfile[] {
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      throw new Error(`${source} 不能为空数组`);
+    }
+    const items: WorkerModelProfile[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      const profile = parseProfileObject(value[i], `${source}[${i}]`);
+      if (!profile.model) {
+        throw new Error(`${source}[${i}] 缺少 model`);
+      }
+      items.push(profile);
+    }
+    return dedupeModelProfiles(items);
+  }
+  const profile = parseProfileObject(value, source);
+  return isEmptyProfile(profile) ? [] : [profile];
+}
+
+function mergeProfileLists(
+  baseList: readonly WorkerModelProfile[],
+  overrideList: readonly WorkerModelProfile[],
+): WorkerModelProfile[] {
+  if (overrideList.length === 0) {
+    return dedupeModelProfiles(baseList);
+  }
+  if (isThinkingOnlyList(overrideList)) {
+    const thinking = overrideList[0].thinking!;
+    if (baseList.length === 0) {
+      return [{ thinking }];
+    }
+    return dedupeModelProfiles(baseList.map((item) => ({ ...item, thinking })));
+  }
+  const fallbackThinking = baseList[0]?.thinking;
+  return dedupeModelProfiles(
+    overrideList.map((item) => ({
+      ...item,
+      ...(!item.thinking && fallbackThinking ? { thinking: fallbackThinking } : {}),
+    })),
+  );
+}
+
+function overlayEnvProfileList(
+  baseList: readonly WorkerModelProfile[],
   env: NodeJS.ProcessEnv,
   prefix: string,
-): WorkerDefaultConfig {
+): WorkerModelProfile[] {
   const providerVar = `${prefix}_PROVIDER`;
   const modelVar = `${prefix}_MODEL`;
   const thinkingVar = `${prefix}_THINKING`;
@@ -214,15 +279,28 @@ function overlayEnvProfile(
   if (envProvider && !envModel) {
     throw new Error(`环境变量指定了 ${providerVar} 但缺少 ${modelVar}`);
   }
-  // 环境变量若显式覆盖了 model，则不混用文件中的旧 provider
-  const model = envModel ?? base.model;
-  const provider = envModel !== undefined ? envProvider : base.provider;
-  const thinking = envThinking ?? base.thinking;
-  return {
-    ...(provider ? { provider } : {}),
-    ...(model ? { model } : {}),
-    ...(thinking ? { thinking } : {}),
+  if (envModel === undefined && envThinking === undefined) {
+    return dedupeModelProfiles(baseList);
+  }
+  if (envModel === undefined) {
+    if (baseList.length === 0) {
+      return envThinking ? [{ thinking: envThinking }] : [];
+    }
+    return dedupeModelProfiles(
+      baseList.map((item) => ({
+        ...item,
+        ...(envThinking ? { thinking: envThinking } : {}),
+      })),
+    );
+  }
+  // 环境变量显式覆盖 model 时替换首项且不混用原 provider，同时保留其余备用项并去重
+  const primaryThinking = envThinking ?? baseList[0]?.thinking;
+  const primary: WorkerModelProfile = {
+    ...(envProvider ? { provider: envProvider } : {}),
+    model: envModel,
+    ...(primaryThinking ? { thinking: primaryThinking } : {}),
   };
+  return dedupeModelProfiles([primary, ...baseList.slice(1)]);
 }
 
 function expandHomePath(spec: string): string {
@@ -256,8 +334,8 @@ export function loadWorkerConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): WorkerConfig {
   const configPath = join(resolve(stateDir), "config.json");
-  let fileDefault: WorkerDefaultConfig = {};
-  const fileTiers: Partial<Record<WorkerTier, WorkerDefaultConfig>> = {};
+  let fileDefaultList: WorkerModelProfile[] = [];
+  const fileTierLists: Partial<Record<WorkerTier, WorkerModelProfile[]>> = {};
   let fileWorkerModeExtensions: string[] = [];
 
   let raw: string | null = null;
@@ -281,21 +359,13 @@ export function loadWorkerConfig(
     }
     const obj = parsed as Record<string, unknown>;
 
-    // 兼容顶层直接写 provider/model/thinking 与嵌套 default 对象两种写法
+    // 兼容顶层直接写 provider/model/thinking、嵌套 default（对象或数组）以及 tiers.default（对象或数组）
     const rootProfile = parseProfileObject(obj, `默认配置文件 (${configPath})`);
-    const nestedDefault = obj.default !== undefined
-      ? parseProfileObject(obj.default, `默认配置文件 (${configPath}) default`)
-      : {};
-    const mergedDefaultModel = nestedDefault.model ?? rootProfile.model;
-    const mergedDefaultProvider = nestedDefault.model !== undefined
-      ? nestedDefault.provider
-      : rootProfile.provider;
-    const mergedDefaultThinking = nestedDefault.thinking ?? rootProfile.thinking;
-    fileDefault = {
-      ...(mergedDefaultProvider ? { provider: mergedDefaultProvider } : {}),
-      ...(mergedDefaultModel ? { model: mergedDefaultModel } : {}),
-      ...(mergedDefaultThinking ? { thinking: mergedDefaultThinking } : {}),
-    };
+    const rootList = isEmptyProfile(rootProfile) ? [] : [rootProfile];
+    const nestedDefaultList = obj.default !== undefined
+      ? parseProfileOrList(obj.default, `默认配置文件 (${configPath}) default`)
+      : [];
+    fileDefaultList = mergeProfileLists(rootList, nestedDefaultList);
 
     if (obj.tiers !== undefined) {
       if (!obj.tiers || typeof obj.tiers !== "object" || Array.isArray(obj.tiers)) {
@@ -304,22 +374,14 @@ export function loadWorkerConfig(
       const tiersObj = obj.tiers as Record<string, unknown>;
       for (const tierName of WORKER_TIERS) {
         if (tiersObj[tierName] !== undefined) {
-          fileTiers[tierName] = parseProfileObject(
+          fileTierLists[tierName] = parseProfileOrList(
             tiersObj[tierName],
             `默认配置文件 (${configPath}) tiers.${tierName}`,
           );
         }
       }
-      if (fileTiers.default) {
-        const td = fileTiers.default;
-        const m = td.model ?? fileDefault.model;
-        const p = td.model !== undefined ? td.provider : fileDefault.provider;
-        const th = td.thinking ?? fileDefault.thinking;
-        fileDefault = {
-          ...(p ? { provider: p } : {}),
-          ...(m ? { model: m } : {}),
-          ...(th ? { thinking: th } : {}),
-        };
+      if (fileTierLists.default && fileTierLists.default.length > 0) {
+        fileDefaultList = mergeProfileLists(fileDefaultList, fileTierLists.default);
       }
     }
     fileWorkerModeExtensions = parseWorkerModeExtensions(
@@ -328,21 +390,48 @@ export function loadWorkerConfig(
     );
   }
 
-  const resolvedDefault = overlayEnvProfile(fileDefault, env, "PI_WORKER_DEFAULT");
+  let resolvedDefaultList = overlayEnvProfileList(fileDefaultList, env, "PI_WORKER_DEFAULT");
+  resolvedDefaultList = overlayEnvProfileList(resolvedDefaultList, env, "PI_WORKER_TIER_DEFAULT");
+
   const resolvedTiers: Partial<Record<WorkerTier, WorkerDefaultConfig>> = {};
+  const resolvedTierModels: Partial<Record<WorkerTier, WorkerModelProfile[]>> = {};
+  if (resolvedDefaultList.length > 0) {
+    resolvedTierModels.default = resolvedDefaultList;
+  }
   for (const tierName of ["fast", "heavy"] as const) {
     const envPrefix = `PI_WORKER_TIER_${tierName.toUpperCase()}`;
-    const merged = overlayEnvProfile(fileTiers[tierName] ?? {}, env, envPrefix);
-    if (merged.provider || merged.model || merged.thinking) {
-      resolvedTiers[tierName] = merged;
+    const merged = overlayEnvProfileList(fileTierLists[tierName] ?? [], env, envPrefix);
+    if (merged.length > 0) {
+      resolvedTierModels[tierName] = merged;
+      resolvedTiers[tierName] = merged[0];
     }
   }
 
   return {
-    default: resolvedDefault,
+    default: resolvedDefaultList[0] ?? {},
+    defaultModels: resolvedDefaultList,
     tiers: resolvedTiers,
+    tierModels: resolvedTierModels,
     workerModeExtensions: fileWorkerModeExtensions,
   };
+}
+
+export function resolveWorkerTierProfiles(
+  stateDir: string,
+  tier?: WorkerTier,
+  env: NodeJS.ProcessEnv = process.env,
+): WorkerModelProfile[] {
+  const validTier = validateWorkerTier(tier);
+  const config = loadWorkerConfig(stateDir, env);
+  if (!validTier || validTier === "default") {
+    return config.defaultModels.length > 0 ? config.defaultModels : [{}];
+  }
+  const tierList = config.tierModels[validTier];
+  if (!tierList || tierList.length === 0) {
+    return config.defaultModels.length > 0 ? config.defaultModels : [{}];
+  }
+  const merged = mergeProfileLists(config.defaultModels, tierList);
+  return merged.length > 0 ? merged : [{}];
 }
 
 export function resolveWorkerTierProfile(
@@ -350,24 +439,7 @@ export function resolveWorkerTierProfile(
   tier?: WorkerTier,
   env: NodeJS.ProcessEnv = process.env,
 ): WorkerDefaultConfig {
-  const validTier = validateWorkerTier(tier);
-  const config = loadWorkerConfig(stateDir, env);
-  if (!validTier || validTier === "default") {
-    return config.default;
-  }
-  const tierProfile = config.tiers[validTier];
-  if (!tierProfile) {
-    return config.default;
-  }
-  // 档位若未单独指定 model（例如仅配置了 thinking 档位），自动回退 default 的 provider/model
-  const model = tierProfile.model ?? config.default.model;
-  const provider = tierProfile.model !== undefined ? tierProfile.provider : config.default.provider;
-  const thinking = tierProfile.thinking ?? config.default.thinking;
-  return {
-    ...(provider ? { provider } : {}),
-    ...(model ? { model } : {}),
-    ...(thinking ? { thinking } : {}),
-  };
+  return resolveWorkerTierProfiles(stateDir, tier, env)[0] ?? {};
 }
 
 export function loadWorkerDefaultConfig(
@@ -557,6 +629,10 @@ export class TaskStore {
 
   resolveModelProfile(tier?: WorkerTier, env: NodeJS.ProcessEnv = process.env): WorkerDefaultConfig {
     return resolveWorkerTierProfile(this.stateDir, tier, env);
+  }
+
+  resolveModelProfiles(tier?: WorkerTier, env: NodeJS.ProcessEnv = process.env): WorkerModelProfile[] {
+    return resolveWorkerTierProfiles(this.stateDir, tier, env);
   }
 
   ensureDirs(): void {
