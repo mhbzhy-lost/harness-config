@@ -75,7 +75,7 @@ test("test_detect_language_mappings", () => {
     ["scripts/tool.py", "python"],
     ["lib/handler.rb", "ruby"],
     ["web/index.php", "php"],
-    ["scripts/deploy.sh", "bash"],
+    ["scripts/deploy.sh", "bash"], // 仍识别为 bash；运行时按不兼容语法降级，见第 8 节
     ["scripts/deploy.bash", "bash"],
     ["scripts/deploy.zsh", "bash"],
     ["lib/app.dart", "dart"],
@@ -830,7 +830,7 @@ test("test_real_missing_runtime_vs_unsupported_language_fallback", async (t) => 
 });
 
 // ---------------------------------------------------------------------------
-// 7. Spec 3.1 其余语言的规则表冒烟（非 7 大重点语言，仅校验核心符号）
+// 7. Spec 3.1 其余语言的规则表冒烟（非 7 大重点语言，仅校验核心符号；bash 因运行时不兼容改由第 8 节覆盖降级行为）
 // ---------------------------------------------------------------------------
 
 test("test_secondary_language_rules_extract_core_symbols", async () => {
@@ -1030,28 +1030,6 @@ test("test_secondary_language_rules_extract_core_symbols", async () => {
       ],
     },
     {
-      file: "deploy.sh",
-      code: [
-        "#!/bin/bash",
-        "MAX_RETRIES=3",
-        "readonly NAME=\"x\"",
-        "",
-        "deploy() {",
-        "  echo \"$1\"",
-        "}",
-        "",
-        "function build_all() {",
-        "  :",
-        "}",
-      ].join("\n") + "\n",
-      expected: [
-        ["MAX_RETRIES", "constant", 2, 2, "MAX_RETRIES", true],
-        ["NAME", "constant", 3, 3, "readonly NAME", true],
-        ["deploy", "function", 5, 7, "deploy()", true],
-        ["build_all", "function", 9, 11, "function build_all()", true],
-      ],
-    },
-    {
       file: "component.tsx",
       code: [
         "import React from \"react\";",
@@ -1191,4 +1169,274 @@ test("test_unicode_crlf_and_bom_sources_are_offset_safe", async () => {
   // BOM 开头
   const bom = await ast.extractSymbols("bom.ts", "\ufeffexport function b(): void {}\n");
   assert.deepEqual(bom.symbols.map((s) => [s.qualifiedName, s.signature]), [["b", "export function b(): void"]]);
+});
+
+// ---------------------------------------------------------------------------
+// 8. 实战加固（12 份真实台账 / 319 次调用轨迹定位）：
+//    a) 类 / struct 方法体内的注释不得让 bodyHash 的空白填充抛 RangeError（TS / Kotlin / Swift / ObjC / C++ / Java）；
+//    b) shell 脚本因 tree-sitter-bash.wasm 与 web-tree-sitter@0.24.2 运行时不兼容，按 unsupported_language 降级而非假 load_error；
+//    c) 语法已加载后的解析 / 遍历阶段异常归类为 traversal_error，不得误导用户执行 setup.sh --force。
+// ---------------------------------------------------------------------------
+
+const NESTED_COMMENT_CLASS_CASES = [
+  // 约定：第 2 行为 find 定义（第 3 行为方法体内注释），第 7 行为 call 方法内对 find 的调用
+  [
+    "Service.ts",
+    "typescript",
+    [
+      "class Service {",
+      "  find(id: string): number {",
+      "    // validate",
+      "    return Number(id);",
+      "  }",
+      "  call(id: string): number {",
+      "    return this.find(id);",
+      "  }",
+      "}",
+    ].join("\n") + "\n",
+  ],
+  [
+    "Service.kt",
+    "kotlin",
+    [
+      "class Service {",
+      "  fun find(id: String): Int {",
+      "    // validate",
+      "    return id.length",
+      "  }",
+      "  fun call(id: String): Int {",
+      "    return find(id)",
+      "  }",
+      "}",
+    ].join("\n") + "\n",
+  ],
+  [
+    "Service.swift",
+    "swift",
+    [
+      "class Service {",
+      "  func find(_ id: String) -> Int {",
+      "    // validate",
+      "    return id.count",
+      "  }",
+      "  func call(_ id: String) -> Int {",
+      "    return find(id)",
+      "  }",
+      "}",
+    ].join("\n") + "\n",
+  ],
+  [
+    "Service.m",
+    "objc",
+    [
+      "@implementation Service",
+      "- (NSInteger)find:(NSString *)id {",
+      "  // validate",
+      "  return id.length;",
+      "}",
+      "- (NSInteger)call:(NSString *)id {",
+      "  return [self find:id];",
+      "}",
+      "@end",
+    ].join("\n") + "\n",
+  ],
+  [
+    "Service.cpp",
+    "cpp",
+    [
+      "class Service {",
+      "  int find(const char *id) {",
+      "    // validate",
+      "    return 1;",
+      "  }",
+      "  int call(const char *id) {",
+      "    return find(id);",
+      "  }",
+      "};",
+    ].join("\n") + "\n",
+  ],
+  [
+    "Service.java",
+    "java",
+    [
+      "class Service {",
+      "  int find(String id) {",
+      "    // validate",
+      "    return 1;",
+      "  }",
+      "  int call(String id) {",
+      "    return find(id);",
+      "  }",
+      "}",
+    ].join("\n") + "\n",
+  ],
+];
+
+test("test_nested_comment_inside_method_body_does_not_break_hashing_across_languages", async () => {
+  for (const [file, language, code] of NESTED_COMMENT_CLASS_CASES) {
+    const label = `${file} (${language})`;
+    const extracted = await ast.extractSymbols(file, code);
+    assert.equal(extracted.astMode, "wasm", `${label} 不得降级: ${JSON.stringify(extracted)}`);
+    assert.equal(extracted.fallbackReason, undefined, label);
+    const method = extracted.symbols.find((symbol) => symbol.name === "find");
+    assert.ok(method, `${label} 应提取出方法 find，实际: ${JSON.stringify(extracted.symbols.map((s) => s.qualifiedName))}`);
+    assert.match(method.bodyHash, /^[0-9a-f]{16}$/, label);
+
+    // 注释内容变化不改变 bodyHash；仅修改函数体才视为 modified
+    const commentOnly = await ast.extractSymbols(file, code.replace("// validate", "// re-validate"));
+    assert.equal(commentOnly.astMode, "wasm", label);
+    assert.equal(commentOnly.symbols.find((symbol) => symbol.name === "find").bodyHash, method.bodyHash, `${label} 注释差异不影响 bodyHash`);
+    const changed = await ast.analyzeChangedSymbols(file, code, code.replace("// validate", "// re-validate"), [3]);
+    assert.equal(changed.astMode, "wasm", label);
+    assert.deepEqual(changed.changedSymbols, [], `${label} 仅改注释不应产生变更符号`);
+    const bodyEdited = await ast.analyzeChangedSymbols(file, code, code.replace("return ", "return 1 + "), [4]);
+    assert.equal(bodyEdited.astMode, "wasm", label);
+    assert.deepEqual(
+      bodyEdited.changedSymbols.map((symbol) => [symbol.qualifiedName, symbol.change, symbol.signatureChanged]),
+      [["Service.find", "modified", false]],
+      `${label} 改函数体应只标记方法自身`,
+    );
+
+    // 引用过滤与 hunk 扩展同样经过符号提取，不得降级；第 2 行为定义、第 7 行为调用，均应附带所在方法
+    const refs = await ast.filterReferencesWithAst(file, code, "find", [2, 7]);
+    assert.equal(refs.astMode, "wasm", label);
+    assert.equal(refs.filteredOutCount, 0, label);
+    assert.deepEqual(
+      refs.matches.map((match) => [match.line, match.enclosingSymbol ?? ""]),
+      [
+        [2, "Service.find"],
+        [7, "Service.call"],
+      ],
+      label,
+    );
+    const expanded = await ast.expandHunksToAstRanges(file, code, [{ oldStart: 4, oldLines: 1, newStart: 4, newLines: 1 }]);
+    assert.equal(expanded.astMode, "wasm", label);
+    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine, range.enclosingSymbol]), [[2, 5, "Service.find"]], label);
+  }
+});
+
+/** 与 web-tree-sitter 惰性桩同构的错误：语法侧模块调用了运行时未导出的 env 符号（绑定成功，parse 阶段抛错）。 */
+class TraversalBreakingParser {
+  static Language;
+  static RealParser;
+
+  constructor() {
+    this.inner = new TraversalBreakingParser.RealParser();
+  }
+
+  setLanguage(language) {
+    this.inner.setLanguage(language);
+  }
+
+  parse() {
+    throw new TypeError("resolved is not a function");
+  }
+
+  delete() {
+    this.inner.delete();
+  }
+}
+
+const SHELL_TRIGGER = 'if [[ "$FORCE" == 0 ]] && dependencies_ready; then\n  echo "$FORCE"\nfi\n';
+
+test("test_shell_scripts_degrade_to_unsupported_language_instead_of_fake_load_error", async () => {
+  // 根因复现：tree-sitter-bash.wasm（tree-sitter-wasms@0.1.13）在 web-tree-sitter@0.24.2 下解析 `[[ "$X" == 0 ]]` 时，
+  // 外部扫描器调用运行时未导出的 env 符号（isalpha / __assert_fail），惰性桩抛 `resolved is not a function`。
+  // 该断言开始通过即说明锁版运行时已修复，可同步解除 RUNTIME_INCOMPATIBLE_LANGUAGES 中的 bash 条目。
+  const runtime = await ast.loadDefaultWasmRuntime();
+  const RealParser = runtime.Parser;
+  const bashGrammar = new Uint8Array(readFileSync(join(runtime.wasmsDir, "tree-sitter-bash.wasm")));
+  const bashLanguage = await RealParser.Language.load(bashGrammar);
+  const rawParser = new RealParser();
+  rawParser.setLanguage(bashLanguage);
+  assert.throws(() => rawParser.parse(SHELL_TRIGGER), /resolved is not a function/, "根因假设变化：需复核 bash 降级策略");
+  rawParser.delete();
+
+  // Spec 3.1 的扩展名映射保持不变：.sh/.bash/.zsh 仍识别为 bash，但运行时按不兼容语法显式降级
+  for (const extension of ["sh", "bash", "zsh"]) assert.equal(ast.detectLanguage(`scripts/deploy.${extension}`), "bash");
+  assert.ok(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.has("bash"));
+  assert.equal(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.has("typescript"), false);
+
+  for (const file of ["scripts/deploy.sh", "scripts/deploy.bash", "scripts/deploy.zsh"]) {
+    const extracted = await ast.extractSymbols(file, SHELL_TRIGGER);
+    assert.equal(extracted.astMode, "fallback", file);
+    assert.equal(extracted.fallbackReason, "unsupported_language", `${file} 不得报假 load_error`);
+    assert.equal(extracted.setupHint, undefined, `${file} 不得引导 setup.sh --force`);
+    assert.match(extracted.detail ?? "", /bash/i, `${file} 应说明降级原因`);
+    assert.deepEqual(extracted.symbols, []);
+
+    const changed = await ast.analyzeChangedSymbols(file, SHELL_TRIGGER, `${SHELL_TRIGGER}echo done\n`, [4]);
+    assert.equal(changed.fallbackReason, "unsupported_language", file);
+    assert.equal(changed.setupHint, undefined, file);
+    assert.deepEqual(changed.changedSymbols, []);
+
+    const expanded = await ast.expandHunksToAstRanges(file, SHELL_TRIGGER, [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 1 }]);
+    assert.equal(expanded.fallbackReason, "unsupported_language", file);
+    assert.equal(expanded.setupHint, undefined, file);
+    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine]), [[2, 2]], `${file} 退化为文本行号区间`);
+
+    const refs = await ast.filterReferencesWithAst(file, SHELL_TRIGGER, "echo", [2]);
+    assert.equal(refs.fallbackReason, "unsupported_language", file);
+    assert.equal(refs.setupHint, undefined, file);
+    assert.equal(refs.filteredOutCount, 0, file);
+    assert.equal(refs.matches[0]?.line, 2, `${file} 降级时命中全部保留`);
+  }
+
+  // 文件级降级不影响运行时全局状态，也不影响其他语言
+  assert.deepEqual(await ast.getAstRuntimeStatus(), { astMode: "wasm" });
+  const healthy = await ast.extractSymbols("ok.ts", "export function ok(): void {}\n");
+  assert.equal(healthy.astMode, "wasm");
+});
+
+test("test_traversal_stage_exception_is_traversal_error_without_setup_hint", async () => {
+  // 第 2 行注释含 alpha：AST 可用时应被剔除，遍历异常时必须全部保留
+  const tsCode = "export function alpha(a: number): number {\n  // alpha\n  return a;\n}\n";
+  const hunks = [{ oldStart: 1, oldLines: 1, newStart: 2, newLines: 1 }];
+  const runtime = await ast.loadDefaultWasmRuntime();
+  TraversalBreakingParser.Language = runtime.Parser.Language;
+  TraversalBreakingParser.RealParser = runtime.Parser;
+  // 语法 wasm 正常加载与绑定（Language.load / setLanguage 成功），仅 parser.parse 阶段抛错 → traversal_error
+  const options = { runtimeLoader: async () => ({ Parser: TraversalBreakingParser, wasmsDir: runtime.wasmsDir }) };
+
+  assert.deepEqual(await ast.getAstRuntimeStatus(options), { astMode: "wasm" }, "语法文件完好时全局状态仍为 wasm");
+  const extracted = await ast.extractSymbols("x.ts", tsCode, options);
+  assert.equal(extracted.astMode, "fallback");
+  assert.equal(extracted.fallbackReason, "traversal_error");
+  assert.equal(extracted.setupHint, undefined, "遍历阶段异常不得附带 setup.sh --force 提示");
+  assert.equal(setupHintFor("traversal_error"), undefined);
+  assert.match(extracted.detail ?? "", /resolved is not a function/);
+  assert.match(extracted.detail ?? "", /遍历|解析/);
+  assert.deepEqual(extracted.symbols, []);
+
+  const changed = await ast.analyzeChangedSymbols("x.ts", tsCode, tsCode.replace("return a", "return a + 1"), [2], options);
+  assert.equal(changed.fallbackReason, "traversal_error");
+  assert.equal(changed.setupHint, undefined);
+  assert.deepEqual(changed.changedSymbols, []);
+
+  const expanded = await ast.expandHunksToAstRanges("x.ts", tsCode, hunks, options);
+  assert.equal(expanded.fallbackReason, "traversal_error");
+  assert.equal(expanded.setupHint, undefined);
+  assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine]), [[2, 2]], "遍历异常时退化为文本行号区间");
+
+  const refs = await ast.filterReferencesWithAst("x.ts", tsCode, "alpha", [1, 2], options);
+  assert.equal(refs.fallbackReason, "traversal_error");
+  assert.equal(refs.setupHint, undefined);
+  assert.equal(refs.filteredOutCount, 0);
+  assert.deepEqual(refs.matches.map((match) => match.line), [1, 2], "遍历异常时命中全部保留");
+  // 对照：语法加载阶段（loadLanguage）失败仍是 load_error 且带 --force 提示
+  const dir = mkdtempSync(join(tmpdir(), "cr-ast-traversal-"));
+  try {
+    const corruptDir = join(dir, "corrupt");
+    mkdirSync(corruptDir);
+    writeFileSync(join(corruptDir, "tree-sitter-typescript.wasm"), "this is not webassembly");
+    const corrupt = await ast.extractSymbols("x.ts", tsCode, { runtimeLoader: async () => ({ ...runtime, wasmsDir: corruptDir }) });
+    assert.equal(corrupt.fallbackReason, "load_error");
+    assert.equal(corrupt.setupHint, setupHintFor("load_error"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 异常运行时不污染默认缓存
+  const healthy = await ast.extractSymbols("x.ts", tsCode);
+  assert.equal(healthy.astMode, "wasm");
 });

@@ -31,7 +31,14 @@ export type EffortLevel = "low" | "medium" | "high" | "max";
 /** AST 处理方式：wasm（tree-sitter 真实解析）/ fallback（按文本行号兜底）。 */
 export type AstMode = "wasm" | "fallback";
 /** 降级原因；仅 missing_runtime / load_error 附带 setupHint。 */
-export type FallbackReason = "missing_runtime" | "unsupported_language" | "load_error";
+/**
+ * AST 降级原因：
+ * - `missing_runtime`：web-tree-sitter / 语法 wasm 未安装（附 setupHint 指引 setup.sh）；
+ * - `unsupported_language`：文件类型不在语言映射内，或锁版运行时已知无法解析该语法（如 bash）；
+ * - `load_error`：运行时 / 语法 wasm 加载阶段失败（附 setupHint 指引 setup.sh --force）；
+ * - `traversal_error`：语法已加载，但 parser.parse 或树遍历 / 规则执行阶段抛错，属插件缺陷或语法运行时不兼容，不引导重装依赖。
+ */
+export type FallbackReason = "missing_runtime" | "unsupported_language" | "load_error" | "traversal_error";
 /** readSlice 输出格式：diff_ast（diff hunk 扩展到完整 AST 节点）/ skeleton（签名级摘要）/ full（整文件）。 */
 export type SliceFormat = "diff_ast" | "skeleton" | "full";
 /** 文件在本次审查范围内的变更类型。 */
@@ -70,7 +77,7 @@ export type LedgerAction = "mark_coverage" | "submit_candidates" | "record_vote"
 
 export const REVIEW_MODES: readonly ReviewMode[] = ["diff", "audit"];
 export const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "max"];
-export const FALLBACK_REASONS: readonly FallbackReason[] = ["missing_runtime", "unsupported_language", "load_error"];
+export const FALLBACK_REASONS: readonly FallbackReason[] = ["missing_runtime", "unsupported_language", "load_error", "traversal_error"];
 export const SLICE_FORMATS: readonly SliceFormat[] = ["diff_ast", "skeleton", "full"];
 export const FILE_CHANGE_STATUSES: readonly FileChangeStatus[] = ["added", "modified", "deleted", "renamed", "untracked"];
 export const VOTE_LENSES: readonly VoteLens[] = ["REACHABILITY", "IMPACT", "DEFENSES"];
@@ -88,8 +95,11 @@ export const MIN_NODE_VERSION: readonly [number, number, number] = [22, 18, 0];
 /** git 空树哈希（`git hash-object -t tree /dev/null`），无提交的仓库与"全部为新增"场景的 diff 基准。 */
 export const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const MIN_SLICE_TOKENS = 4000;
-export const DEFAULT_SLICE_TOKENS = 18000;
+/** 默认切片 token 预算：兼顾单次阅读窗口与宿主返回体截断风险（真实台账中 18000 曾触发 MCP 响应被宿主裁剪）。 */
+export const DEFAULT_SLICE_TOKENS = 9000;
 export const MAX_SLICE_TOKENS = 48000;
+/** 单文件最多拆分出的 partId 数：封顶后末尾 part 附 note 提示剩余行范围可按需 read_file（避免 60 个 part 与 MB 级 plan.json）。 */
+export const MAX_PARTS_PER_FILE = 16;
 /** diff hunk 扩展为完整 AST 节点时的单块行数上限（超出则以 hunk 为中心截断并标注 truncated）。 */
 export const DEFAULT_MAX_LINES_PER_HUNK = 200;
 /** filterReferencesWithAst 默认上下文行数。 */
@@ -97,20 +107,28 @@ export const DEFAULT_CONTEXT_LINES = 3;
 export const MIN_MATCHES_PER_SYMBOL = 1;
 export const DEFAULT_MAX_MATCHES_PER_SYMBOL = 20;
 export const MAX_MATCHES_PER_SYMBOL = 50;
+/** 影响面分析中每个符号在每个文件内最多保留的典型调用点数（剩余计入 omittedCallersCount）。 */
+export const DEFAULT_MAX_MATCHES_PER_FILE = 5;
+/** 影响面分析全部 callers 的总输出 token 预算：超限时按剩余符号数公平分配并截断，顶层标记 truncatedOutput。 */
+export const DEFAULT_BLAST_RADIUS_MAX_TOKENS = 8000;
 /** diff 模式小变更阈值：< 200 行且 <= 3 个非二进制文件时自动收缩为单路。 */
 export const SMALL_DIFF_LINES = 200;
 export const SMALL_DIFF_FILES = 3;
 /** 非变更文件 <= 150 行时整文件输出，超过则只输出签名级摘要。 */
 export const SMALL_FILE_FULL_LINES = 150;
 /** submit_candidates 去重：同文件起始行差 <= 5 且标题 4-gram Jaccard >= 0.4 视为同一问题。 */
+/** 去重规则 1：同 category + 行区间间距 <= 5 + 标题 Jaccard >= 0.4。 */
 export const DEDUP_LINE_GAP = 5;
 export const DEDUP_TITLE_JACCARD = 0.4;
+/** 去重规则 2（不要求 category 相同）：行区间间距 <= 25 + 标题 Jaccard >= 0.8（如逐字同标题、仅类别命名不同）。 */
+export const DEDUP_HIGH_SIMILARITY_LINE_GAP = 25;
+export const DEDUP_HIGH_SIMILARITY_JACCARD = 0.8;
 export const LEDGER_SCHEMA_VERSION = 1;
 /** 各 effort 档的并行检测路数（high 为 2 路 + 强制 blast_radius，max 为 3 路 + Sweep 补盲）。 */
 export const EFFORT_PASSES: Readonly<Record<EffortLevel, number>> = { low: 1, medium: 2, high: 2, max: 3 };
 export const SETUP_SCRIPT = "scripts/setup.sh";
 
-/** 降级原因对应的 setupHint；unsupported_language 不附带提示。 */
+/** 降级原因对应的 setupHint；unsupported_language / traversal_error 不附带提示（重装依赖无济于事）。 */
 export function setupHintFor(reason: FallbackReason): string | undefined {
   switch (reason) {
     case "missing_runtime":
@@ -692,6 +710,8 @@ export interface BlastRadiusSymbol {
   truncatedMatches: boolean;
   filteredOutNoiseCount: number;
   callers: BlastRadiusCaller[];
+  /** 因单文件封顶、maxMatchesPerSymbol 与总 token 预算而省略的 caller 总数（= totalRawMatches - filteredOutNoiseCount - callers.length）。 */
+  omittedCallersCount: number;
 }
 
 export interface BlastRadiusResult {
@@ -701,6 +721,10 @@ export interface BlastRadiusResult {
   astRuntimeStatus?: AstRuntimeStatus;
   reposSearched: string[];
   symbols: BlastRadiusSymbol[];
+  /** 全部 callers 超出总 token 预算被截断时为 true（可缩小 symbols / repos 或调低 maxMatchesPerSymbol 分批查询）。 */
+  truncatedOutput?: boolean;
+  /** 仅因总 token 预算而被省略的 caller 数（不含单文件 / 单符号封顶部分）。 */
+  omittedCallersCount?: number;
   /** canonicalFileKey → 历史提交列表（如 `["abc1234: fix: ..."]`）。 */
   gitHistory?: Record<string, string[]>;
 }
@@ -868,6 +892,8 @@ export function runTypesSelfCheck(): void {
   assert.equal(meetsMinSeverity("low", "medium"), false);
   assert.match(setupHintFor("missing_runtime") ?? "", /scripts\/setup\.sh/);
   assert.equal(setupHintFor("unsupported_language"), undefined);
+  assert.equal(setupHintFor("traversal_error"), undefined);
+  assert.equal(FALLBACK_REASONS.length, 4);
 
   // token 估算：确定性、CJK 更重、空白不计
   assert.equal(estimateTokens(""), 0);

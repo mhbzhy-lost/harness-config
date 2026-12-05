@@ -3,8 +3,9 @@
  *
  * 流程：`loadLedger` → 校验 `repos` 为已登记 `[repoPath, ...relatedRepos]` 的规范子集 → 以 `rg --json` 在各仓搜索符号名
  * （退出码 1 视为 0 命中，返回空 `callers`）→ 每个命中文件读取前经 `assertPathWithinRepos` 拦截软链逃逸 →
- * `filterReferencesWithAst` 剔除注释 / 字符串误匹配 → 按 `maxMatchesPerSymbol` 截断 → 可选 `getFileGitHistory`
- * （键为 `canonicalFileKey`）。
+ * `filterReferencesWithAst` 剔除注释 / 字符串误匹配 → 每文件封顶 `DEFAULT_MAX_MATCHES_PER_FILE` 处典型调用点 →
+ * 按 `maxMatchesPerSymbol` 截断 → 全部 callers 按 `DEFAULT_BLAST_RADIUS_MAX_TOKENS` 总预算封顶（顶层 `truncatedOutput` /
+ * `omittedCallersCount`）→ 可选 `getFileGitHistory`（键为 `canonicalFileKey`）。
  *
  * 约束：外部进程只经 git.ts 的 `runExecFile`（execFileSync 参数数组，无 shell）；
  * 不重复实现 types / ast / git / ledger 已有能力，只做编排。
@@ -15,10 +16,13 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 
 import {
+  DEFAULT_BLAST_RADIUS_MAX_TOKENS,
+  DEFAULT_MAX_MATCHES_PER_FILE,
   assertPathWithinRepos,
   canonicalFileKey,
   canonicalRepoRoot,
   clampMaxMatchesPerSymbol,
+  estimateTokens,
   findOwnerRepo,
   toPosixPath,
   type AstRuntimeStatus,
@@ -256,13 +260,23 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
       const fileRef: FileRef = { repo: owner, path: toPosixPath(relative(owner, real)) };
       const filtered = await filterReferencesWithAst(real, readFileSync(real, "utf8"), name, lines);
       filteredOutNoiseCount += filtered.filteredOutCount;
-      // 单文件 unsupported_language（如 Markdown / 配置文件）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
-      // 仅运行时缺失或加载失败才标记全局降级
-      if (filtered.astMode !== "wasm" && (filtered.fallbackReason === "missing_runtime" || filtered.fallbackReason === "load_error")) {
+      // 单文件 unsupported_language（如 Markdown / 配置文件 / shell 脚本）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
+      // 仅运行时缺失、加载失败或遍历异常才标记全局降级
+      if (
+        filtered.astMode !== "wasm" &&
+        (filtered.fallbackReason === "missing_runtime" || filtered.fallbackReason === "load_error" || filtered.fallbackReason === "traversal_error")
+      ) {
         allAstFiltered = false;
-        fallbackStatus ??= { astMode: filtered.astMode, ...(filtered.fallbackReason ? { fallbackReason: filtered.fallbackReason } : {}), ...(filtered.setupHint ? { setupHint: filtered.setupHint } : {}) };
+        fallbackStatus ??= {
+          astMode: filtered.astMode,
+          ...(filtered.fallbackReason ? { fallbackReason: filtered.fallbackReason } : {}),
+          ...(filtered.setupHint ? { setupHint: filtered.setupHint } : {}),
+          ...(filtered.detail ? { detail: filtered.detail } : {}),
+        };
       }
-      for (const match of filtered.matches) {
+      // 单文件封顶：每个文件最多保留 DEFAULT_MAX_MATCHES_PER_FILE 处行号最小的典型调用点，避免单文件密集调用淹没输出
+      const keptInFile = [...filtered.matches].sort((a, b) => a.line - b.line).slice(0, DEFAULT_MAX_MATCHES_PER_FILE);
+      for (const match of keptInFile) {
         callers.push({ fileRef, line: match.line, ...(match.enclosingSymbol !== undefined ? { enclosingSymbol: match.enclosingSymbol } : {}), snippet: match.snippet });
       }
     }
@@ -275,10 +289,32 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
       ...(source.symbol?.oldSignature ? { oldSignature: source.symbol.oldSignature } : {}),
       ...(source.symbol?.newSignature ? { newSignature: source.symbol.newSignature } : {}),
       totalRawMatches,
-      truncatedMatches: callers.length > maxMatches,
+      truncatedMatches: false,
       filteredOutNoiseCount,
+      omittedCallersCount: 0,
       callers: callers.slice(0, maxMatches),
     });
+  }
+
+  // 总输出预算：全部 callers 按 DEFAULT_BLAST_RADIUS_MAX_TOKENS 封顶（按剩余符号数公平分配额度，前序符号用不完的部分顺延给后续符号），
+  // 彻底杜绝单个符号数百处调用把响应撑到十万 token；每个符号至少保留 1 处调用点
+  let remaining = DEFAULT_BLAST_RADIUS_MAX_TOKENS;
+  let omittedByBudget = 0;
+  for (const [index, symbol] of symbols.entries()) {
+    const share = Math.floor(remaining / (symbols.length - index));
+    const kept: BlastRadiusCaller[] = [];
+    let used = 0;
+    for (const caller of symbol.callers) {
+      const tokens = estimateTokens(JSON.stringify(caller));
+      if (kept.length > 0 && used + tokens > share) break;
+      kept.push(caller);
+      used += tokens;
+    }
+    omittedByBudget += symbol.callers.length - kept.length;
+    remaining -= used;
+    symbol.callers = kept;
+    symbol.omittedCallersCount = symbol.totalRawMatches - symbol.filteredOutNoiseCount - kept.length;
+    symbol.truncatedMatches = symbol.omittedCallersCount > 0;
   }
 
   const historyFiles: FileRef[] = [];
@@ -297,6 +333,7 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
     ...(fallbackStatus ? { astRuntimeStatus: fallbackStatus } : {}),
     reposSearched: repos,
     symbols,
+    ...(omittedByBudget > 0 ? { truncatedOutput: true, omittedCallersCount: omittedByBudget } : {}),
     ...(params.includeGitHistory ? { gitHistory: getFileGitHistory(historyFiles) } : {}),
   };
 }

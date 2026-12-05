@@ -35,6 +35,7 @@ import {
   VOTE_LENSES,
   VOTE_VERDICTS,
   canonicalFileKey,
+  locationKey,
 } from "../plugins/code-review/src/types.ts";
 
 const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
@@ -538,7 +539,19 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     const sliceResult = await client.callTool("code_review_slice", { reviewId: inventory.reviewId, sliceId, shuffleSeed: 42 });
     assert.equal(sliceResult.isError, undefined, JSON.stringify(sliceResult.structuredContent).slice(0, 800));
     const sliced = sliceResult.structuredContent;
-    assert.deepEqual(JSON.parse(sliceResult.content[0].text), sliced);
+    // content.text 为紧凑可读 Markdown（元信息头 + 带行号代码块），不再把整份内容 JSON.stringify 后二次转义
+    const sliceText = sliceResult.content[0].text;
+    assert.match(sliceText, /^# code_review_slice `/, "content.text 应为 Markdown 切片文本");
+    assert.ok(sliceText.includes(`- reviewId: \`${inventory.reviewId}\``), `元信息头应含 reviewId:\n${sliceText.slice(0, 400)}`);
+    assert.ok(sliceText.includes(`- sliceId: \`${sliceId}\``));
+    assert.ok(sliceText.includes("- shuffleSeed: 42"));
+    assert.ok(sliceText.includes(`- estimatedTokens: ${sliced.estimatedTokens}`));
+    assert.ok(sliceText.includes("- truncated: false"));
+    for (const target of sliced.coverageTargets) assert.ok(sliceText.includes(`\`${target}\``), `元信息头应列出 coverageTarget ${target}`);
+    assert.match(sliceText, /\n\s*1\| export function computeDiscount/, "source 块应带行号直接可读");
+    assert.ok(!sliceText.includes("\\n"), "不得出现被转义的换行符");
+    assert.ok(!/"blocks":|"fileRef":/.test(sliceText), "content.text 不得再是 JSON");
+    assert.match(sliceText, /```\n\s*1\| export function computeDiscount[\s\S]*?\n```/, "源码块应以围栏代码块呈现");
     assert.equal(sliced.reviewId, inventory.reviewId);
     assert.equal(sliced.sliceId, sliceId);
     assert.equal(sliced.shuffleSeed, 42);
@@ -559,7 +572,13 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     const blastResult = await client.callTool("code_review_blast_radius", { reviewId: inventory.reviewId, symbols: ["computeDiscount"], includeGitHistory: true });
     assert.equal(blastResult.isError, undefined, JSON.stringify(blastResult.structuredContent).slice(0, 800));
     const blast = blastResult.structuredContent;
-    assert.deepEqual(JSON.parse(blastResult.content[0].text), blast);
+    // inventory / blast_radius 的 content.text 仍是 structuredContent 的 JSON，但超过 4096 字符后改用紧凑格式（无 2 空格缩进）
+    const blastText = blastResult.content[0].text;
+    assert.deepEqual(JSON.parse(blastText), blast);
+    if (blastText.length > 4096) assert.doesNotMatch(blastText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
+    const inventoryText = inventoryResult.content[0].text;
+    assert.deepEqual(JSON.parse(inventoryText), inventory);
+    if (inventoryText.length > 4096) assert.doesNotMatch(inventoryText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
     assert.equal(blast.reviewId, inventory.reviewId);
     assert.deepEqual(blast.reposSearched, [repoA, repoB]);
     assert.equal(blast.symbols.length, 1);
@@ -619,7 +638,22 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     const submission = submitted.structuredContent;
     assert.equal(submission.action, "submit_candidates");
     assert.deepEqual(JSON.parse(submitted.content[0].text), submission);
+    assert.deepEqual(Object.keys(submission).sort(), ["accepted", "action", "merged", "rejected"], "submit_candidates 不再回传完整 state");
     assert.equal(submission.accepted.length, 1);
+    assert.deepEqual(Object.keys(submission.accepted[0]).sort(), [
+      "endLine",
+      "fileRef",
+      "findingId",
+      "reportedByPasses",
+      "severity",
+      "startLine",
+      "title",
+      "verificationStatus",
+    ], "accepted[] 为紧凑摘要");
+    assert.deepEqual(submission.accepted[0].fileRef, { repo: repoA, path: "pricing.ts" });
+    assert.equal(submission.accepted[0].startLine, 1);
+    assert.equal(submission.accepted[0].endLine, 3);
+    assert.deepEqual(submission.accepted[0].reportedByPasses, ["p1-cr-e2e"]);
     assert.deepEqual(submission.rejected, []);
     assert.deepEqual(submission.merged, []);
     const findingId = submission.accepted[0].findingId;
@@ -643,7 +677,9 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     })).structuredContent;
     assert.equal(badLines.accepted.length, 0);
     assert.equal(badLines.rejected.length, 1);
+    assert.deepEqual(Object.keys(badLines.rejected[0]).sort(), ["file", "index", "reason"], "rejected[] 保留 index / file / reason");
     assert.equal(badLines.rejected[0].index, 0);
+    assert.equal(badLines.rejected[0].file, "pricing.ts");
     assert.match(badLines.rejected[0].reason, /越界|行数/);
 
     // ledger: 3× record_vote（三透镜、三个不同 voterId）
@@ -667,50 +703,105 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
       });
       assert.equal(voteResult.isError, undefined, JSON.stringify(voteResult.structuredContent).slice(0, 800));
       voted = voteResult.structuredContent;
+      // record_vote 返回紧凑摘要（不再回传整条 finding 与 votes 字典）
+      assert.deepEqual(Object.keys(voted).sort(), [
+        "action",
+        "confidence",
+        "findingId",
+        "fpVotes",
+        "lens",
+        "revision",
+        "totalVotes",
+        "tpVotes",
+        "verdict",
+        "verificationStatus",
+      ]);
       assert.equal(voted.action, "record_vote");
       assert.equal(voted.findingId, findingId);
-      assert.equal(voted.votes[lens].verdict, "TRUE_POSITIVE");
-      assert.equal(voted.votes[lens].revision, 1);
-      assert.deepEqual(voted.votes[lens].decisiveLocation, { fileRef: { repo: repoA, path: "pricing.ts" }, line: 2 });
+      assert.equal(voted.lens, lens);
+      assert.equal(voted.verdict, "TRUE_POSITIVE");
+      assert.equal(voted.revision, 1);
+      assert.equal(voted.totalVotes, index + 1);
+      assert.equal(voted.tpVotes, index + 1);
+      assert.equal(voted.fpVotes, 0);
       assert.deepEqual({ verificationStatus: voted.verificationStatus, confidence: voted.confidence }, expectedProgression[index]);
     }
-    assert.equal(Object.keys(voted.votes).length, 3);
     assert.equal(voted.verificationStatus, "verified");
     assert.equal(voted.confidence, "high", "3/3 TRUE_POSITIVE → high");
 
     // render_report（覆盖未闭合）：verified 1 条，但 markdown 标 INCOMPLETE_COVERAGE
-    const incomplete = (await client.callTool("code_review_ledger", { action: "render_report", reviewId: inventory.reviewId })).structuredContent;
+    const incompleteResult = await client.callTool("code_review_ledger", { action: "render_report", reviewId: inventory.reviewId });
+    const incomplete = incompleteResult.structuredContent;
     assert.equal(incomplete.action, "render_report");
+    assert.equal(incomplete.verifiedCount, 1);
     assert.equal(incomplete.verifiedFindings.length, 1);
+    assert.equal(incompleteResult.content[0].text, incomplete.markdown, "content.text 直接输出 markdown 报告");
     assert.equal(incomplete.coverage.pending, inventory.coverage.total);
     assert.match(incomplete.markdown, /INCOMPLETE_COVERAGE/);
+    assert.equal(incompleteResult.content[0].text.startsWith("# 代码审查报告"), true);
 
     // ledger: mark_coverage（切片返回的 coverageTargets 直接喂入）
     const entries = inventory.slices.flatMap((summary) => [
       { target: summary.sliceId, status: "scanned" },
       ...summary.parts.map((part) => ({ target: part.partId, status: "scanned" })),
     ]);
-    const marked = (await client.callTool("code_review_ledger", { action: "mark_coverage", reviewId: inventory.reviewId, entries })).structuredContent;
+    const markedResult = await client.callTool("code_review_ledger", { action: "mark_coverage", reviewId: inventory.reviewId, entries });
+    const marked = markedResult.structuredContent;
+    assert.deepEqual(Object.keys(marked).sort(), ["action", "summary"], "mark_coverage 仅返回 action + summary，不回传完整 state");
     assert.equal(marked.action, "mark_coverage");
-    assert.equal(marked.changed, true);
+    assert.deepEqual(JSON.parse(markedResult.content[0].text), marked);
     assert.equal(marked.summary.pending, 0);
     assert.equal(marked.summary.scanned, marked.summary.total);
     assert.deepEqual(marked.summary.pendingTargets, []);
     const remark = (await client.callTool("code_review_ledger", { action: "mark_coverage", reviewId: inventory.reviewId, entries })).structuredContent;
-    assert.equal(remark.changed, false, "重复标记不产生变更");
+    assert.deepEqual(remark, marked, "重复标记返回相同摘要");
 
     // ledger: render_report（最终）
     const reportResult = await client.callTool("code_review_ledger", { action: "render_report", reviewId: inventory.reviewId, requireVerification: true });
     assert.equal(reportResult.isError, undefined, JSON.stringify(reportResult.structuredContent).slice(0, 800));
     const report = reportResult.structuredContent;
-    assert.deepEqual(JSON.parse(reportResult.content[0].text), report);
     assert.equal(report.action, "render_report");
+    assert.equal(reportResult.content[0].text, report.markdown, "content.text 直接输出 markdown 报告，不再二次转义");
+    assert.equal(reportResult.content[0].text.startsWith("# 代码审查报告"), true);
+    assert.deepEqual(Object.keys(report).sort(), [
+      "action",
+      "coverage",
+      "filteredFalsePositives",
+      "markdown",
+      "renderedAt",
+      "revisionStamp",
+      "singleVoterWarnings",
+      "unverifiedCount",
+      "unverifiedFindings",
+      "verifiedCount",
+      "verifiedFindings",
+    ], "render_report 不回传 state 与大段重复数组");
+    assert.equal(report.verifiedCount, 1);
+    assert.equal(report.unverifiedCount, 0);
     assert.equal(report.verifiedFindings.length, 1);
+    assert.deepEqual(Object.keys(report.verifiedFindings[0]).sort(), [
+      "category",
+      "confidence",
+      "endLine",
+      "fileRef",
+      "findingId",
+      "fpVotes",
+      "location",
+      "severity",
+      "startLine",
+      "title",
+      "totalVotes",
+      "tpVotes",
+      "verificationStatus",
+    ], "verifiedFindings[] 为紧凑摘要");
     assert.equal(report.verifiedFindings[0].findingId, findingId);
+    assert.deepEqual(report.verifiedFindings[0].fileRef, { repo: repoA, path: "pricing.ts" });
     assert.equal(report.verifiedFindings[0].confidence, "high");
     assert.equal(report.verifiedFindings[0].verificationStatus, "verified");
     assert.equal(report.verifiedFindings[0].tpVotes, 3);
     assert.equal(report.verifiedFindings[0].totalVotes, 3);
+    assert.equal(report.verifiedFindings[0].fpVotes, 0);
+    assert.equal(report.verifiedFindings[0].location, locationKey({ repo: repoA, path: "pricing.ts" }, 1, 3), "紧凑摘要保留 locationKey 定位串");
     assert.equal(report.unverifiedFindings.length, 0);
     assert.equal(report.filteredFalsePositives, 0);
     assert.deepEqual(report.singleVoterWarnings, []);
@@ -718,8 +809,7 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     assert.equal(report.coverage.total, marked.summary.total);
     assert.doesNotMatch(report.markdown, /INCOMPLETE_COVERAGE/);
     assert.match(report.markdown, /computeDiscount/);
-    assert.equal(report.state.reviewId, inventory.reviewId);
-    assert.equal(report.state.findings.length, 1);
+    assert.equal(report.state, undefined, "不再回传 state");
     assert.match(report.revisionStamp, new RegExp(`^${inventory.reviewId.slice(0, 8)}@${headCommit.slice(0, 7)}#r\\d+:[0-9a-f]{8}$`));
     assert.ok(report.markdown.includes(`revisionStamp: \`${report.revisionStamp}\``));
     assert.match(report.renderedAt, /^\d{4}-\d{2}-\d{2}T/);
@@ -783,7 +873,7 @@ test("test_mcp_rejects_invalid_args_and_unknown_tools_cleanly", { timeout: TEST_
       ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: 100 }, ["maxSliceTokens"], /4000\.\.48000/],
       ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: 48001 }, ["maxSliceTokens"], /4000\.\.48000/],
       ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: 3999.5 }, ["maxSliceTokens"], /integer/],
-      ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: "18000" }, ["maxSliceTokens"], /integer.*string/],
+      ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: "9000" }, ["maxSliceTokens"], /integer.*string/],
       ["code_review_blast_radius", { reviewId: "r-x", symbols: ["a"], maxMatchesPerSymbol: 0 }, ["maxMatchesPerSymbol"], /1\.\.50/],
       ["code_review_blast_radius", { reviewId: "r-x", symbols: ["a"], maxMatchesPerSymbol: 51 }, ["maxMatchesPerSymbol"], /1\.\.50/],
       ["code_review_slice", { reviewId: "r-x", sliceId: "s", shuffleSeed: -1 }, ["shuffleSeed"], /0\.\.4294967295/],

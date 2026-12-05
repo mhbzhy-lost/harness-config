@@ -4,7 +4,8 @@
  * 职责：
  * - `buildInventory`：解析评审范围（diff / audit 叠加层）、读取新旧内容并做 AST 分析（变更符号、风险标签、
  *   hunk → 完整语法单元扩展），把每个文件展开为可独立渲染的原子块，按**实际待输出文本**估算 token 做预算装箱；
- *   单文件超出 `maxSliceTokens` 时拆分为有序 `partId`（`${path}#part${k}`），每个 partId 在 coverage 中独立登记；
+ *   单文件超出 `maxSliceTokens` 时拆分为有序 `partId`（`${path}#part${k}`），每个 partId 在 coverage 中独立登记，
+ *   分片数封顶 `MAX_PARTS_PER_FILE`（末尾 part 附 note 提示剩余行范围可按需 read_file）；
  * - `readSlice`：按 `shuffleSeed`（Mulberry32 + Fisher-Yates）确定性重排切片条目，从 dirty 快照 / committed git blob
  *   渲染内容，返回前再次执行 token 上限保护（单块超限截断并标 `truncated: true`）；
  * - `deterministicShuffle`：可复现洗牌，供多路 Detector 以不同阅读顺序覆盖同一批切片。
@@ -26,6 +27,7 @@ import { basename, join } from "node:path";
 import {
   DEFAULT_MAX_LINES_PER_HUNK,
   EFFORT_LEVELS,
+  MAX_PARTS_PER_FILE,
   REVIEW_MODES,
   SLICE_FORMATS,
   SMALL_FILE_FULL_LINES,
@@ -491,8 +493,11 @@ async function prepareFile(
   const small = lineCount <= SMALL_FILE_FULL_LINES;
   // added / untracked / deleted 的 changedSymbols 已枚举全部符号，无需再解析一遍；未变更文件与带 hunk 的变更文件需要完整符号表
   const needsSymbols = !entry.changed || hunks.length > 0;
-  const symbols = needsSymbols ? (await extractSymbols(path, content)).symbols : [];
+  const extracted = needsSymbols ? await extractSymbols(path, content) : null;
+  const symbols = extracted?.symbols ?? [];
   const symbolCount = needsSymbols ? symbols.length : changedSymbols.length;
+  // 未变更文件（audit 叠加层）没有变更分析，astMode / fallbackReason 以实际符号提取结果为准（如 shell 脚本按 unsupported_language 降级）
+  const astStatus = entry.changed ? changed : (extracted ?? changed);
 
   let nativeFormat: SliceFormat;
   let wholeFile: boolean;
@@ -517,8 +522,8 @@ async function prepareFile(
       status: entry.status,
       coordinateSpace,
       nativeFormat,
-      astMode: changed.astMode,
-      ...(changed.fallbackReason ? { fallbackReason: changed.fallbackReason } : {}),
+      astMode: astStatus.astMode,
+      ...(astStatus.fallbackReason ? { fallbackReason: astStatus.fallbackReason } : {}),
       lineCount,
       sha256: deleted ? contents.oldSha256 ?? "" : contents.newSha256 ?? "",
       ranges,
@@ -606,7 +611,11 @@ function buildAtoms(file: PreparedFile): Atom[] {
  * 分组后用实际 heading 精确校验，超出 `maxSliceTokens` 时把末尾块让给下一个 part。多于一个 part 时编号为 `${path}#part${k}`。
  */
 function buildParts(file: PreparedFile, partBudget: number, maxSliceTokens: number): PlanPart[] {
-  const chunks = file.atoms.flatMap((atom) => chunkAtom(atom, partBudget));
+  // 前导 note（文件已删除 / renamed / AST 降级等）固定并入首个 part，不单独占用一个 partId 也不参与分组预算；溢出由下方拟合循环让出内容块处理
+  const leadingNotes: Atom[] = [];
+  let firstContent = 0;
+  while (firstContent < file.atoms.length && file.atoms[firstContent].kind === "note") leadingNotes.push(file.atoms[firstContent++]);
+  const chunks = file.atoms.slice(firstContent).flatMap((atom) => chunkAtom(atom, partBudget));
   const groups: Atom[][] = [];
   let current: Atom[] = [];
   let currentTokens = 0;
@@ -621,6 +630,7 @@ function buildParts(file: PreparedFile, partBudget: number, maxSliceTokens: numb
     currentTokens += tokens;
   }
   if (current.length > 0 || groups.length === 0) groups.push(current);
+  groups[0] = [...leadingNotes, ...groups[0]];
 
   const headingFor = (index: number, group: readonly Atom[]): { text: string; tokens: number; startLine: number; endLine: number } => {
     // partId 形态取决于最终分组数：拆分循环内按当前分组数估算，最终 map 时再按最终分组数精确重算
@@ -636,6 +646,44 @@ function buildParts(file: PreparedFile, partBudget: number, maxSliceTokens: numb
       const moved = group.pop() as Atom;
       groups[index + 1] = [moved, ...(groups[index + 1] ?? [])];
     }
+  }
+
+  // 分片数封顶：超出 MAX_PARTS_PER_FILE 时丢弃尾部分组，并在末尾 part 附 note 提示剩余行范围可按需 read_file；
+  // note 计入末尾 part 预算，放不下时把末尾内容块也归入剩余范围（保证 readSlice 不会把 note 截掉）
+  if (groups.length > MAX_PARTS_PER_FILE) {
+    const dropped: Atom[] = groups.slice(MAX_PARTS_PER_FILE).flat();
+    groups.length = MAX_PARTS_PER_FILE;
+    const lastIndex = groups.length - 1;
+    const last = groups[lastIndex];
+    const lastLine = Math.max(1, file.plan.lineCount);
+    const remainderNote = () => {
+      const contentStarts = dropped.filter((atom) => atom.kind !== "note").map((atom) => atom.startLine);
+      const nextLine = Math.min(contentStarts.length > 0 ? Math.min(...contentStarts) : lastLine, lastLine);
+      return textAtom(
+        "note",
+        nextLine,
+        lastLine,
+        `分片封顶：文件共 ${file.plan.lineCount} 行，受 MAX_PARTS_PER_FILE=${MAX_PARTS_PER_FILE} 限制，[${nextLine}..${lastLine}] 未纳入切片；`
+          + `请按需 read_file 该范围（或缩小范围重新 code_review_inventory），审查完后把本 part 标记为 scanned / skipped`,
+      );
+    };
+    let note = remainderNote();
+    const overflow = () => headingFor(lastIndex, [...last, note]).tokens + [...last, note].reduce((sum, atom) => sum + atomTokens(atom), 0) > maxSliceTokens;
+    // 末尾 part 仅剩单个可切分内容块且放不下 note 时，按剩余额度重新切块（前半段保留、后半段归入剩余范围），避免末尾 part 退化为纯 note
+    if (overflow() && last.length === 1 && last[0].lineMap) {
+      const room = maxSliceTokens - headingFor(lastIndex, [last[0], note]).tokens - atomTokens(note);
+      const [head, ...rest] = room > 0 ? chunkAtom(last[0], room) : [];
+      if (head && rest.length > 0) {
+        dropped.unshift(...rest);
+        last[0] = head;
+        note = remainderNote();
+      }
+    }
+    while (last.some((atom) => atom.kind !== "note") && overflow()) {
+      dropped.unshift(last.pop() as Atom);
+      note = remainderNote();
+    }
+    last.push(note);
   }
 
   const multi = groups.length > 1;

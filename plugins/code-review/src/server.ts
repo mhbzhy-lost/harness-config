@@ -11,13 +11,16 @@
  * `{ content: [{ type: "text", text }], structuredContent: { error }, isError: true }`；业务模块抛出的错误同样转为结构化
  * isError 结果。协议层错误（非法 JSON / 非法请求 / 未知方法）按 JSON-RPC 2.0 返回 -32700 / -32600 / -32601。进程不因任何请求退出。
  *
- * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列、stdout 刷写完毕后以 0 退出。
+ * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列（含未以换行结尾的尾行）、stdout 刷写完毕后以 0 退出。
  * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
+ * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用紧凑序列化；`code_review_slice` 直接输出可读 Markdown 切片，
+ * `render_report` 直接输出 markdown 报告；台账四个动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
  * 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
  */
 
 import {
   DEFAULT_MAX_MATCHES_PER_SYMBOL,
+  DEFAULT_MAX_MATCHES_PER_FILE,
   DEFAULT_SLICE_TOKENS,
   EFFORT_LEVELS,
   FINDING_SEVERITIES,
@@ -33,10 +36,13 @@ import {
   VOTE_VERDICTS,
   assertSupportedNodeVersion,
   type CandidateFindingInput,
+  type CoverageSummary,
   type DecisiveLocationInput,
   type FindingSeverity,
-  type InheritedResolutionStatus,
   type InventoryParams,
+  type RenderedFinding,
+  type SliceResult,
+  type StoredFinding,
   type VoteLens,
   type VoteVerdict,
 } from "./types.ts";
@@ -137,7 +143,7 @@ const FINDING_INPUT_SCHEMA: JsonSchema = {
   type: "object",
   properties: {
     repo: str("所属仓库绝对路径；单仓或该相对路径在已登记仓库中唯一时可省略"),
-    file: str("仓库相对路径（POSIX 分隔符，禁止绝对路径与 ../）"),
+    file: str("仓库相对路径（POSIX 分隔符，禁止 ../）或已登记仓内的绝对路径（repoPath / relatedRepos 之内）"),
     startLine: { type: "integer", minimum: 1, description: "起始行（1-based 闭区间；按 headCommit blob 或 dirty 快照校验）" },
     endLine: { type: "integer", minimum: 1, description: "结束行（含），缺省等于 startLine；不得超过文件行数" },
     title: str("一句话标题（同文件 + 同类别 + 相邻行 + 标题相近的候选会被确定性合并）"),
@@ -167,7 +173,7 @@ const DECISIVE_LOCATION_SCHEMA: JsonSchema = {
   type: "object",
   properties: {
     repo: str("所属仓库绝对路径；单仓或路径唯一时可省略"),
-    file: str("仓库相对路径"),
+    file: str("仓库相对路径（POSIX 分隔符，禁止 ../）或已登记仓内的绝对路径"),
     line: { type: "integer", minimum: 1, description: "决定性代码所在行（1-based，按 headCommit blob 或 dirty 快照校验）" },
   },
   required: ["file", "line"],
@@ -246,6 +252,7 @@ const TOOLS: readonly ToolDefinition[] = [
     name: "code_review_blast_radius",
     description: [
       "跨仓影响面：对变更符号在已登记仓库（repoPath + relatedRepos）内做整词搜索，经 AST 过滤注释 / 字符串噪声后返回调用方 callers[]（fileRef / line / enclosingSymbol / snippet）。",
+      `每个符号每个文件最多保留 ${DEFAULT_MAX_MATCHES_PER_FILE} 处典型调用点，全部 callers 另有总 token 预算；被省略时 truncatedMatches / omittedCallersCount / truncatedOutput 如实标记，可缩小 symbols / repos 或分批查询。`,
       "riskTags 含 signature_change / deleted_file / renamed 的文件其变更符号必查；0 命中返回空 callers，不是错误。astFiltered: false 表示退化为纯文本匹配。",
     ].join("\n"),
     inputSchema: {
@@ -482,8 +489,93 @@ function validateArguments(args: Record<string, unknown>, schema: JsonSchema): S
 // 工具分发
 // ---------------------------------------------------------------------------
 
-function okResult(data: unknown): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
+/** ---------------------------------------------------------------------------
+ * 响应体瘦身：MCP 宿主对超大 content.text 会截断，此处只裁剪输出层，不改 ledger 内部导出函数的返回类型。
+ * -------------------------------------------------------------------------- */
+
+/** 超过该长度的 JSON 改用紧凑序列化（去掉 2 空格缩进）。 */
+const COMPACT_JSON_THRESHOLD = 4096;
+
+function jsonText(data: unknown): string {
+  const pretty = JSON.stringify(data, null, 2);
+  return pretty.length > COMPACT_JSON_THRESHOLD ? JSON.stringify(data) : pretty;
+}
+
+function okResult(data: unknown, text: string = jsonText(data)): ToolResult {
+  return { content: [{ type: "text", text }], structuredContent: data };
+}
+
+/** submit_candidates / render_report 的 finding 紧凑摘要：只回传定位与状态所需字段，描述 / 证据 / 投票详情留在台账。 */
+function findingSummary(finding: StoredFinding) {
+  return {
+    findingId: finding.findingId,
+    fileRef: finding.fileRef,
+    startLine: finding.startLine,
+    endLine: finding.endLine,
+    title: finding.title,
+    severity: finding.severity,
+    reportedByPasses: finding.reportedByPasses,
+    verificationStatus: finding.verificationStatus,
+  };
+}
+
+function renderedFindingSummary(finding: RenderedFinding) {
+  return {
+    findingId: finding.findingId,
+    category: finding.category,
+    severity: finding.severity,
+    title: finding.title,
+    fileRef: finding.fileRef,
+    startLine: finding.startLine,
+    endLine: finding.endLine,
+    location: finding.location,
+    verificationStatus: finding.verificationStatus,
+    confidence: finding.confidence,
+    totalVotes: finding.totalVotes,
+    tpVotes: finding.tpVotes,
+    fpVotes: finding.fpVotes,
+  };
+}
+
+/** 围栏长度需严格大于内容中最长的反引号串，避免源码中的 ``` 提前闭合。 */
+function fenceFor(content: string): string {
+  const longest = content.match(/`{3,}/g)?.reduce((max, run) => Math.max(max, run.length), 2) ?? 2;
+  return "`".repeat(longest + 1);
+}
+
+/** code_review_slice 的 content.text：元信息头 + 各 item 的带行号代码块，供模型直接阅读（structuredContent 保持结构化对象）。 */
+export function renderSliceMarkdown(slice: SliceResult): string {
+  const lines: string[] = [`# code_review_slice \`${slice.sliceId}\``, ""];
+  lines.push(`- reviewId: \`${slice.reviewId}\``);
+  lines.push(`- sliceId: \`${slice.sliceId}\``);
+  lines.push(`- shuffleSeed: ${slice.shuffleSeed}`);
+  lines.push(`- format: ${slice.format}`);
+  lines.push(`- estimatedTokens: ${slice.estimatedTokens}`);
+  lines.push(`- truncated: ${slice.truncated}`);
+  lines.push(`- coverageTargets: ${slice.coverageTargets.map((target) => `\`${target}\``).join(", ")}`);
+  lines.push("");
+  for (const item of slice.items) {
+    for (const block of item.blocks) {
+      switch (block.kind) {
+        case "heading":
+          lines.push(block.content, "");
+          break;
+        case "note":
+          lines.push(`> ${block.content.replaceAll("\n", "\n> ")}`, "");
+          break;
+        case "diff": {
+          const fence = fenceFor(block.content);
+          lines.push(`${fence}diff`, block.content, fence, "");
+          break;
+        }
+        default: {
+          const fence = fenceFor(block.content);
+          lines.push(fence, block.content, fence, "");
+        }
+      }
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
 }
 
 function errorResult(body: ToolErrorBody): ToolResult {
@@ -500,58 +592,99 @@ function describeError(error: unknown): string {
   }
 }
 
-async function dispatchLedger(args: Record<string, unknown>): Promise<unknown> {
+/** 台账动作的输出层摘要：仅回传下一步所需字段，完整状态留在台账文件（render_report 的 markdown 单独作为 content.text）。 */
+async function dispatchLedger(args: Record<string, unknown>): Promise<{ data: unknown; text?: string }> {
   const reviewId = args.reviewId as string;
   const action = args.action as string;
   switch (action) {
-    case "mark_coverage":
-      return { action, ...(await markCoverage(reviewId, args.entries as MarkCoverageEntry[])) };
-    case "submit_candidates":
+    case "mark_coverage": {
+      const { summary } = await markCoverage(reviewId, args.entries as MarkCoverageEntry[]);
+      return { data: { action, summary } };
+    }
+    case "submit_candidates": {
+      const { accepted, merged, rejected } = await submitCandidates(reviewId, {
+        passId: args.passId as string,
+        ...(args.reviewerModel !== undefined ? { reviewerModel: args.reviewerModel as string } : {}),
+        findings: args.findings as CandidateFindingInput[],
+      });
+      return { data: { action, accepted: accepted.map(findingSummary), merged, rejected } };
+    }
+    case "record_vote": {
+      const finding = await recordVote(reviewId, {
+        findingId: args.findingId as string,
+        lens: args.lens as VoteLens,
+        verdict: args.verdict as VoteVerdict,
+        decisiveLocation: args.decisiveLocation as DecisiveLocationInput,
+        rationale: args.rationale as string,
+        ...(args.voterId !== undefined ? { voterId: args.voterId as string } : {}),
+      });
+      const record = finding.votes[args.lens as VoteLens];
+      let totalVotes = 0;
+      let tpVotes = 0;
+      let fpVotes = 0;
+      for (const vote of Object.values(finding.votes)) {
+        if (!vote) continue;
+        totalVotes += 1;
+        if (vote.verdict === "TRUE_POSITIVE") tpVotes += 1;
+        else if (vote.verdict === "FALSE_POSITIVE") fpVotes += 1;
+      }
       return {
-        action,
-        ...(await submitCandidates(reviewId, {
-          passId: args.passId as string,
-          ...(args.reviewerModel !== undefined ? { reviewerModel: args.reviewerModel as string } : {}),
-          findings: args.findings as CandidateFindingInput[],
-        })),
-      };
-    case "record_vote":
-      return {
-        action,
-        ...(await recordVote(reviewId, {
-          findingId: args.findingId as string,
+        data: {
+          action,
+          findingId: finding.findingId,
           lens: args.lens as VoteLens,
           verdict: args.verdict as VoteVerdict,
-          decisiveLocation: args.decisiveLocation as DecisiveLocationInput,
-          rationale: args.rationale as string,
-          ...(args.voterId !== undefined ? { voterId: args.voterId as string } : {}),
-        })),
+          revision: record?.revision ?? 0,
+          totalVotes,
+          tpVotes,
+          fpVotes,
+          verificationStatus: finding.verificationStatus,
+          confidence: finding.confidence,
+        },
       };
-    case "render_report":
+    }
+    case "render_report": {
+      const report = await renderReport(reviewId, {
+        ...(args.requireVerification !== undefined ? { requireVerification: args.requireVerification as boolean } : {}),
+        ...(args.minSeverity !== undefined ? { minSeverity: args.minSeverity as FindingSeverity } : {}),
+        ...(args.markResolvedInherited !== undefined
+          ? { markResolvedInherited: args.markResolvedInherited as InheritedResolutionInput[] }
+          : {}),
+      });
+      const coverage: CoverageSummary = report.coverage;
       return {
-        action,
-        ...(await renderReport(reviewId, {
-          ...(args.requireVerification !== undefined ? { requireVerification: args.requireVerification as boolean } : {}),
-          ...(args.minSeverity !== undefined ? { minSeverity: args.minSeverity as FindingSeverity } : {}),
-          ...(args.markResolvedInherited !== undefined
-            ? { markResolvedInherited: args.markResolvedInherited as Array<{ findingId: string; status: InheritedResolutionStatus; reason?: string }> }
-            : {}),
-        })),
+        data: {
+          action,
+          revisionStamp: report.revisionStamp,
+          renderedAt: report.renderedAt,
+          coverage,
+          verifiedCount: report.verifiedFindings.length,
+          unverifiedCount: report.unverifiedFindings.length,
+          verifiedFindings: report.verifiedFindings.map(renderedFindingSummary),
+          unverifiedFindings: report.unverifiedFindings.map(renderedFindingSummary),
+          filteredFalsePositives: report.filteredFalsePositives,
+          singleVoterWarnings: report.singleVoterWarnings,
+          markdown: report.markdown,
+        },
+        text: report.markdown,
       };
+    }
     default:
       throw new Error(`未实现的台账动作: ${String(action)}`);
   }
 }
 
 /** 入参已通过 schema 校验后的业务分发；任何抛出都由 callTool 转为 TOOL_ERROR。 */
-async function dispatchTool(name: ToolName, args: Record<string, unknown>): Promise<unknown> {
+async function dispatchTool(name: ToolName, args: Record<string, unknown>): Promise<{ data: unknown; text?: string }> {
   switch (name) {
     case "code_review_inventory":
-      return buildInventory(args as unknown as InventoryParams);
-    case "code_review_slice":
-      return readSlice(args as unknown as ReadSliceParams);
+      return { data: await buildInventory(args as unknown as InventoryParams) };
+    case "code_review_slice": {
+      const slice = await readSlice(args as unknown as ReadSliceParams);
+      return { data: slice, text: renderSliceMarkdown(slice) };
+    }
     case "code_review_blast_radius":
-      return analyzeBlastRadius(args as unknown as BlastRadiusParams);
+      return { data: await analyzeBlastRadius(args as unknown as BlastRadiusParams) };
     case "code_review_ledger":
       return dispatchLedger(args);
     default:
@@ -559,10 +692,14 @@ async function dispatchTool(name: ToolName, args: Record<string, unknown>): Prom
   }
 }
 
+/** 唯一的工具调用入口：统一 Schema 校验、业务分发与错误结构转换。 */
 async function callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
   const tool = TOOLS.find((candidate) => candidate.name === name);
   if (!tool) {
     return errorResult({ code: "UNKNOWN_TOOL", tool: name, message: `未知工具 "${name}"，本服务仅提供：${TOOL_NAMES.join(" / ")}` });
+  }
+  if (!isPlainObject(args)) {
+    return errorResult({ code: "INVALID_ARGUMENT", tool: tool.name, message: `${tool.name} 入参必须是 JSON 对象（实际 ${jsonTypeOf(args)}）` });
   }
   const details = validateArguments(args, tool.inputSchema);
   if (details.length > 0) {
@@ -574,7 +711,8 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<To
     return errorResult({ code: "INVALID_ARGUMENT", tool: tool.name, message, details });
   }
   try {
-    return okResult(await dispatchTool(tool.name, args));
+    const { data, text } = await dispatchTool(tool.name, args);
+    return okResult(data, text ?? jsonText(data));
   } catch (error) {
     return errorResult({ code: "TOOL_ERROR", tool: tool.name, message: `${tool.name} 执行失败：${describeError(error)}` });
   }
@@ -765,6 +903,10 @@ function startStdioLoop(): void {
   });
   const finish = (): void => {
     inputEnded = true;
+    // 未以换行结尾的尾行（如 `echo -n '{...}'` 直接关闭 stdin）同样入队，不静默丢弃
+    const trailing = buffer.trim();
+    buffer = "";
+    if (trailing !== "") enqueue(trailing);
     // 排空队列后，最后一个 stdout 写回调（或此处）负责退出
     queue.then(() => maybeExit(), () => maybeExit());
   };

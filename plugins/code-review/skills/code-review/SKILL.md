@@ -24,7 +24,7 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 | **Verifier**（验证者） | 另一组独立只读子代理，`voterId` 不同于任何 Detector | 对台账候选按 `REACHABILITY` / `IMPACT` / `DEFENSES` 核验源码并 `record_vote` | 不改文件、不新增 finding；`decisiveLocation` 必须亲自核对 |
 
 - 检测与验证**必须**是相互隔离的只读会话（fresh context），并带不同 `voterId`；允许跨执行器混搭（例如 `pi-worker heavy` 检测、`swarm` 模型验证），全部收敛到同一 `reviewId` 由台账确定性计票。
-- 同一 `voterId` 投满多个透镜不阻断流程，但报告会附 `singleVoterWarnings`，主 Agent 汇报时须如实转述。
+- **三透镜投票独立性**：同一 `voterId` 投满多个透镜不阻断流程，但报告会附 `singleVoterWarnings`，主 Agent 汇报时须如实转述。`high` / `max` 档优先拆出独立 Verifier（或按透镜分派不同 `voterId`，如 `v-reach-*` / `v-impact-*` / `v-def-*`），避免单代理连投三票；至少保证 Verifier 与所有 Detector 不同 `voterId`。
 
 ## 运行时降级指引
 
@@ -33,8 +33,9 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 | `fallbackReason` | 含义 | 处置 |
 | --- | --- | --- |
 | `missing_runtime` | tree-sitter WASM 运行时未安装（返回带 `setupHint`） | **提示用户**在插件目录执行 `bash <plugin_root>/scripts/setup.sh`（幂等）；用户同意后可代为执行，完成后**重新** `code_review_inventory`（旧 `reviewId` 台账作废） |
-| `load_error` | 运行时加载失败（`detail` 为脱敏错误，返回带 `setupHint`） | 同上提示，并建议 `bash <plugin_root>/scripts/setup.sh --force` 重装 |
-| `unsupported_language` | 文件类型不在语言映射内（如 `.idl` / `.proto` / `.yaml` / `.md`） | 正常降级为文本行号兜底，**不提示** `setup.sh` |
+| `load_error` | 运行时 / 语法 wasm 加载阶段失败（`detail` 为脱敏错误，返回带 `setupHint`；如 `.dart` 语法 ABI 高于锁版运行时） | 同上提示，并建议 `bash <plugin_root>/scripts/setup.sh --force` 重装 |
+| `unsupported_language` | 文件类型不在语言映射内（如 `.idl` / `.proto` / `.yaml` / `.md` / `.html`），或锁版运行时已知无法解析该语法（`tree-sitter-bash.wasm` 与 `web-tree-sitter@0.24.2` 不兼容：`.sh` / `.bash` / `.zsh` 按文本行号兜底，`detail` 说明原因） | 正常降级为文本行号兜底，**不提示** `setup.sh` |
+| `traversal_error` | 语法已加载但 `parser.parse` / 树遍历阶段抛错（插件规则缺陷或语法运行时不兼容；`detail` 为脱敏错误，**不附** `setupHint`） | 按文本行号兜底继续审查；在汇报中附 `detail` 反馈给插件维护者，重装依赖无济于事 |
 
 - `<plugin_root>` = 本技能所在插件根目录（本文件位于 `<plugin_root>/skills/code-review/SKILL.md`）。
 - 降级态仍可完成审查（`astMode: "fallback"`，`blast_radius` 退化为文本匹配 `astFiltered: false`），不阻塞流程；但报告须注明 AST 未生效。
@@ -54,7 +55,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 | `base?` / `head?` | 否 | 显式基准；给了就不再做「脏工作区 → 上一提交」回退 |
 | `sinceReviewId?` | 否 | 增量复审：继承上次 finding（`inheritedFindings[]`，保留原 `findingId`） |
 | `includePaths?` / `excludeGlobs?` | 否 | 范围过滤 |
-| `maxSliceTokens?` | 否 | `4000..48000`，默认 `18000` |
+| `maxSliceTokens?` | 否 | `4000..48000`，默认 `9000`；单文件最多拆 `16` 个 part（`MAX_PARTS_PER_FILE`，末尾 part 附 note 标明剩余行范围 `[nextLine..lineCount]` 可按需 `read_file`） |
 | `effort?` | 否 | `low` / `medium` / `high` / `max`，默认 `medium` |
 
 默认基准解析（未传 `base` / `head` / `sinceReviewId`）：工作区 dirty → 对 `HEAD` 的工作区差异 + 未跟踪文件（`isWorkingTree: true`，按快照校验行号）；工作区干净 → `HEAD~1..HEAD`（无提交时对空树）。
@@ -73,7 +74,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 | `includeFullFileIfSmall?` | 否 | 默认 `true`：文件 ≤ 150 行时附完整带行号源码 |
 | `format?` | 否 | `"diff_ast"`（默认，hunk 扩展到完整 AST 节点）/ `"skeleton"`（签名级摘要，audit 叠加层用）/ `"full"`（整文件） |
 
-返回：`estimatedTokens`、`truncated`、`items[]`（`fileRef`、`partId`、`coordinateSpace: "new" | "old"`、`astMode`、`blocks[]`，每个 block 带 1-based 闭区间 `startLine` / `endLine`）、`coverageTargets[]`（本切片对应的 `sliceId` 与各 `partId`，可直接喂给 `mark_coverage`）。`deleted` 文件的行号在 `old` 坐标空间。
+返回：`estimatedTokens`、`truncated`、`items[]`（`fileRef`、`partId`、`coordinateSpace: "new" | "old"`、`astMode`、`blocks[]`，每个 block 带 1-based 闭区间 `startLine` / `endLine`）、`coverageTargets[]`（本切片对应的 `sliceId` 与各 `partId`，可直接喂给 `mark_coverage`）。`deleted` 文件的行号在 `old` 坐标空间。MCP 的 `content[0].text` 为可直接阅读的 Markdown（元信息头 + 带行号代码块），`structuredContent` 为上述结构化对象。
 
 ### `code_review_blast_radius` — 跨仓影响面
 
@@ -85,7 +86,9 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 | `maxMatchesPerSymbol?` | 否 | `1..50`，默认 `20` |
 | `includeGitHistory?` | 否 | 附带 `gitHistory`（键 `${repo}:${path}`） |
 
-返回：`astFiltered`（`false` = 仅文本匹配，降级）、`astRuntimeStatus?`、`reposSearched[]`、`symbols[]`（`name`、`sourceFile`、`signatureChanged`、`oldSignature?` / `newSignature?`、`totalRawMatches`、`truncatedMatches`、`filteredOutNoiseCount`、`callers[]{fileRef, line, enclosingSymbol?, snippet}`）。0 命中返回空 `callers`，不是错误。
+返回：`astFiltered`（`false` = 仅文本匹配，降级）、`astRuntimeStatus?`、`reposSearched[]`、`symbols[]`（`name`、`sourceFile`、`signatureChanged`、`oldSignature?` / `newSignature?`、`totalRawMatches`、`truncatedMatches`、`filteredOutNoiseCount`、`omittedCallersCount`、`callers[]{fileRef, line, enclosingSymbol?, snippet}`）。0 命中返回空 `callers`，不是错误。
+
+输出封顶（避免响应体撑爆宿主上下文）：每个符号每个文件最多保留 `5` 处行号最小的典型调用点；全部 `callers` 合计按 `8000` token 总预算封顶（多符号按剩余符号数公平分配）。被省略时 `truncatedMatches: true` 与 `omittedCallersCount` 如实标记，总预算截断另在顶层返回 `truncatedOutput: true` + `omittedCallersCount`；需看全量时缩小 `symbols` / `repos` 或分批查询。
 
 触发规则：`riskTags` 含 `signature_change` / `deleted_file` / `renamed` 的文件，其变更符号**必查**；`recommendedStrategy.requireBlastRadius` 为 true 时每个切片至少查一次。
 
@@ -93,10 +96,10 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 | `action` | 入参 | 契约 |
 | --- | --- | --- |
-| `mark_coverage` | `reviewId`、`entries: [{ target, repo?, status: "scanned" \| "skipped", reason? }]` | `target` 为 `sliceId` / `partId` / 已登记文件相对路径（文件路径会联动其 `file` 条目与全部 `partId`）；多仓同名路径须给 `repo` 消歧；`skipped` 必须给非空 `reason`（如 `binary` / `generated` / `unsupported_language`）；未知 target 直接报错 |
-| `submit_candidates` | `reviewId`、`passId`、`reviewerModel?`、`findings: [{ repo?, file, startLine, endLine?, title, category, severity, description, evidence, suggestedFix? }]` | `severity`：`info` / `low` / `medium` / `high` / `critical`；机械校验文件属已登记仓、realpath 不越界、`1 <= startLine <= endLine <= lineCount`（committed 按 blob、dirty 按快照），非法项进 `rejected[{index, file, reason}]`；确定性去重：同文件 + 同 `category` + 行区间重叠或相距 ≤ 5 行 + 标题 token Jaccard ≥ 0.4 → 合并入既有 finding（`merged[]`）；`reportedByPasses` 按 `passId` 幂等 |
-| `record_vote` | `reviewId`、`findingId`、`lens`、`verdict`、`decisiveLocation: { repo?, file, line }`、`rationale`、`voterId?` | `lens`：`REACHABILITY` / `IMPACT` / `DEFENSES`；`verdict`：`TRUE_POSITIVE` / `FALSE_POSITIVE`；`decisiveLocation` 必须存在且行号合法（否则拒绝）；同 `(findingId, lens)` 只保留最新票并递增 `revision` |
-| `render_report` | `reviewId`、`requireVerification?`（默认 `true`）、`minSeverity?`、`markResolvedInherited?: [{ findingId, status: "resolved" \| "still_present" \| "dismissed", reason? }]` | 返回 `revisionStamp`、`coverage`、`verifiedFindings[]`、`unverifiedFindings[]`、`filteredFalsePositives`、`singleVoterWarnings[]`、`markdown`、`state`；`pending > 0` 时 markdown 顶部标 `INCOMPLETE_COVERAGE` + 遗漏清单；同状态重复渲染产物完全一致（`renderedAt` 为独立元数据） |
+| `mark_coverage` | `reviewId`、`entries: [{ target, repo?, status: "scanned" \| "skipped", reason? }]` | `target` 为 `sliceId` / `partId` / 已登记文件相对路径（文件路径会联动其 `file` 条目与全部 `partId`；不存在的 `path#partN` 直接报错，不回退为整文件）；多仓同名路径须给 `repo` 消歧；`skipped` 必须给非空 `reason`（如 `binary` / `generated` / `unsupported_language`）；未知 target 报错并附合法 `sliceId` 与最多 10 个待覆盖 `partId` 样例。返回仅 `{ action, summary }`；`files[].coverageStatus` 随之实时回写（全 `skipped` → `skipped`，无 `pending` 且含 `scanned` → `scanned`，否则 `pending`） |
+| `submit_candidates` | `reviewId`、`passId`、`reviewerModel?`、`findings: [{ repo?, file, startLine, endLine?, title, category, severity, description, evidence, suggestedFix? }]` | `file` 为仓库相对路径或已登记仓内绝对路径；`severity`：`info` / `low` / `medium` / `high` / `critical`；机械校验文件属已登记仓、realpath 不越界、`1 <= startLine <= endLine <= lineCount`（committed 按 blob、dirty 按快照），非法项进 `rejected[{index, file, reason}]`；确定性去重：同文件 + 行区间重叠或相距 ≤ 5 行 + 标题 token Jaccard ≥ 0.4 且同 `category`，**或**同文件 + 相距 ≤ 25 行 + 标题 Jaccard ≥ 0.8（不要求 `category` 相同）→ 合并入既有 finding（`merged[]`，严重度取更高、行区间取并集）；`reportedByPasses` 按 `passId` 幂等。返回 `{ action, accepted[](紧凑摘要: findingId / fileRef / startLine / endLine / title / severity / reportedByPasses / verificationStatus), merged, rejected }`，完整内容留在台账 |
+| `record_vote` | `reviewId`、`findingId`、`lens`、`verdict`、`decisiveLocation: { repo?, file, line }`、`rationale`、`voterId?` | `lens`：`REACHABILITY` / `IMPACT` / `DEFENSES`；`verdict`：`TRUE_POSITIVE` / `FALSE_POSITIVE`；`decisiveLocation` 必须存在且行号合法（否则拒绝）；同 `(findingId, lens)` 只保留最新票并递增 `revision`。返回紧凑摘要 `{ action, findingId, lens, verdict, revision, totalVotes, tpVotes, fpVotes, verificationStatus, confidence }` |
+| `render_report` | `reviewId`、`requireVerification?`（默认 `true`）、`minSeverity?`、`markResolvedInherited?: [{ findingId, status: "resolved" \| "still_present" \| "dismissed", reason? }]` | 返回 `{ action, revisionStamp, renderedAt, coverage, verifiedCount, unverifiedCount, verifiedFindings[] / unverifiedFindings[](紧凑摘要，含 `location` 定位串与票数), filteredFalsePositives, singleVoterWarnings, markdown }`；MCP 的 `content[0].text` 直接为 markdown 报告；`pending > 0` 时 markdown 顶部标 `INCOMPLETE_COVERAGE` + 遗漏清单；同状态重复渲染产物完全一致（`renderedAt` 为独立元数据） |
 
 **验证状态机（由台账代码计票，任何提示词都不能覆盖）**：
 
@@ -214,7 +217,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 | 宿主 | Coordinator | Detector 派发 | Verifier 派发 | 并发与隔离 | 收口 |
 | --- | --- | --- | --- | --- | --- |
-| **AGY**（Antigravity） | 主 Agent | 用户选 `pi-worker heavy`：`pi_worker_start(tier: "heavy", readOnly: true, cwd: <repo>, prompt: <Detector 模板>)`，每路一个 task；选 `swarm carbon` / `swarm claude opus 5.5`：向对应只读 worker 下发 Detector 模板 | 另起 `pi_worker_start`（新 task 即新会话）或另一 swarm worker，`voterId` 不同于所有 Detector | `readOnly: true` 同 `cwd` 可并发 2–4 路；swarm 多 worker 并发；首次派发前先 `pi_worker_monitor` 绑定会话；等待回执不轮询 | 主 Agent `render_report` + 按 `executedCommands` / `eventsPath` / `file:line` 核验（见 `pi-worker` skill「磁盘证据核验」） |
+| **AGY**（Antigravity） | 主 Agent | 用户选 `pi-worker heavy`：`pi_worker_start(tier: "heavy", readOnly: true, cwd: <repo>, prompt: <Detector 模板>)`，每路一个 task；选 `swarm carbon` / `swarm claude opus 5.5`：向对应只读 worker 下发 Detector 模板 | 另起 `pi_worker_start`（新 task 即新会话）或另一 swarm worker，`voterId` 不同于所有 Detector；`high` / `max` 优先拆出独立 Verifier 或按透镜分派不同 `voterId` | `readOnly: true` 同 `cwd` 可并发 2–4 路；swarm 多 worker 并发；首次派发前先 `pi_worker_monitor` 绑定会话；等待回执不轮询 | 主 Agent `render_report` + 按 `executedCommands` / `eventsPath` / `file:line` 核验（见 `pi-worker` skill「磁盘证据核验」） |
 | **Pi 主会话** | 主会话 | 按规则先 `subagent({ action: "models" })` + `ask_user_question` 选定审查模型；再 `subagent({ agent: "reviewer", model, task: <Detector 模板>, workflow: "parallel" })` 多路 `shuffleSeed` 并行，或 `workflow: true` 写检测→验证流水线脚本 | 第二阶段再派 `reviewer`（新 run、不同 `voterId`）用 Verifier 模板 | `reviewer` 必须 fresh context（默认不 fork）且 `async: true`（前台子会话不加载 ambient 扩展，拿不到插件 MCP）；`reviewer` 默认 `tools` 不含 MCP，需本机 `subagents.agentOverrides.reviewer.tools` 含 `mcp:code_review__code_review`（即 server `code-review__code-review`，或逐项 `mcp:code_review__code_review/code_review_inventory` 等 4 个）并保留 `read, grep, find, ls`；`reviewer` 不继承 skills，故模板必须自含细则 | 主会话 `render_report` + 核验 `file:line`；经 `subagent_supervisor` 应答子代理提问 |
 | **Qwen Code** | 主模型 | 后台子代理（`run_in_background: true`，派单显式只读约束；可沿用 `/review` 的 `review-agent` 或 `general-purpose`），每路独立 `passId` | 另一组后台子代理，独立 `voterId` | 只读任务并行 2–4 路；`code_review_*` 以实际暴露的工具名为准 | 主模型 `render_report` + 核验后统一回复 |
 

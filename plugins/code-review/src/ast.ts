@@ -11,8 +11,9 @@
  *
  * 分级降级（Spec Section 2）：
  * - `missing_runtime`：`web-tree-sitter` / `tree-sitter-wasms` 未安装或语法文件缺失（MODULE_NOT_FOUND / ERR_MODULE_NOT_FOUND / ENOENT）；
- * - `unsupported_language`：`detectLanguage(filePath) === null`（不附带 setupHint）；
- * - `load_error`：wasm 损坏、ABI 不兼容等其它加载失败（`detail` 脱敏记录错误信息）。
+ * - `unsupported_language`：`detectLanguage(filePath) === null`，或语法在 `RUNTIME_INCOMPATIBLE_LANGUAGES` 中（不附带 setupHint）；
+ * - `load_error`：wasm 损坏、ABI 不兼容等加载阶段失败（`detail` 脱敏记录错误信息，附 setup.sh --force 提示）；
+ * - `traversal_error`：语法已加载，但 `parser.parse` / 树遍历 / 规则执行阶段抛错（插件缺陷或语法运行时不兼容；不附 setupHint，重装依赖无济于事）。
  * 降级后所有接口仍可调用：符号与变更列表为空，区间扩展退化为文本行号，引用过滤全部保留。
  *
  * 约束：
@@ -238,6 +239,46 @@ function fallbackStatus(reason: FallbackReason, error?: unknown): AstRuntimeStat
 function classifyLoadFailure(error: unknown): AstRuntimeStatus {
   const reason: FallbackReason = MODULE_MISSING_CODES.has(errorCode(error) ?? "") ? "missing_runtime" : "load_error";
   return fallbackStatus(reason, error);
+}
+
+/** 语法绑定（`Parser.setLanguage`）失败：如 dart ABI 15 高于锁版运行时支持范围；属于加载阶段，不是遍历阶段异常。 */
+class LanguageBindError extends Error {
+  constructor(cause: unknown) {
+    super(`Parser.setLanguage 失败: ${summarizeError(cause)}`, { cause });
+  }
+}
+
+/**
+ * 树遍历阶段异常：运行时与语法均已成功加载，异常来自 `parser.parse`、树遍历或规则代码本身（如语法 wasm 与锁版运行时不兼容、
+ * 插件规则缺陷）。按 traversal_error 降级且不附 setupHint，避免误导用户重装依赖。
+ */
+function traversalFailure(error: unknown): AstRuntimeStatus {
+  return {
+    astMode: "fallback",
+    fallbackReason: "traversal_error",
+    detail: `AST 解析 / 遍历阶段异常（运行时与语法已加载，无需重装依赖）：${summarizeError(error)}`,
+  };
+}
+
+/** 解析阶段的异常归类：语法绑定失败仍按加载阶段（missing_runtime / load_error）处理，其余为遍历阶段异常。 */
+function classifyParseFailure(error: unknown): AstRuntimeStatus {
+  return error instanceof LanguageBindError ? classifyLoadFailure(error.cause) : traversalFailure(error);
+}
+
+/**
+ * 锁版运行时（web-tree-sitter@0.24.2 + tree-sitter-wasms@0.1.13）已知无法解析的语法：语法 wasm 可加载（ABI 版本 14），
+ * 但 tree-sitter-bash.wasm 的外部扫描器在解析 `[[ "$X" == 0 ]]` 等常见脚本语法时会调用运行时未导出的 env 符号
+ * （isalpha / __assert_fail），web-tree-sitter 的惰性桩抛 `resolved is not a function`。该类语法按 unsupported_language
+ * 显式降级（文本行号兜底），而不是报假 load_error 误导用户执行 setup.sh --force。升级锁版依赖并确认可解析后，删除对应条目即可恢复。
+ */
+export const RUNTIME_INCOMPATIBLE_LANGUAGES: ReadonlySet<string> = new Set(["bash"]);
+
+function incompatibleGrammarStatus(language: string): AstRuntimeStatus {
+  return {
+    astMode: "fallback",
+    fallbackReason: "unsupported_language",
+    detail: `tree-sitter-${language}.wasm 与 web-tree-sitter@0.24.2 运行时不兼容，按不支持语言降级（文本行号兜底，无需重装依赖）`,
+  };
 }
 
 /**
@@ -1150,9 +1191,11 @@ function sliceBlanking(source: string, start: number, end: number, blanks: Array
     .filter(([from, to]) => to > from)
     .sort((a, b) => a[0] - b[0]);
   for (const [from, to] of sorted) {
+    // 嵌套子区间（如类成员函数体内的注释，整体落在已剔除的嵌套函数体内）：已被前面的区间覆盖，不得产生负数 repeat
+    if (to <= cursor) continue;
     if (from > cursor) parts.push(chunk.slice(cursor, from));
     parts.push(" ".repeat(to - Math.max(from, cursor)));
-    cursor = Math.max(cursor, to);
+    cursor = to;
   }
   if (cursor < chunk.length) parts.push(chunk.slice(cursor));
   return parts.join("");
@@ -1212,18 +1255,33 @@ async function prepareParse(filePath: string, content: string, loader: WasmRunti
   if (!language) return { ok: false, status: fallbackStatus("unsupported_language") };
   // .h 按 Spec 映射为 C；但含 ObjC 指令的头文件（iOS 工程常态）按 objc 语法解析，objc 文法是 C 的超集
   if (language === "c" && OBJC_DIRECTIVE.test(content)) language = "objc";
+  if (RUNTIME_INCOMPATIBLE_LANGUAGES.has(language)) return { ok: false, status: incompatibleGrammarStatus(language) };
   const resolved = await resolveRuntime(loader);
   if (!resolved.ok) return resolved;
   return { ok: true, prep: { runtime: resolved.runtime, language, profile: LANGUAGE_PROFILES[language] ?? FALLBACK_PROFILE } };
 }
 
-/** 解析并在回调结束后释放 Tree / Parser（wasm 内存）。 */
-async function withParsedFile<T>(prep: ParsePreparation, content: string, fn: (parsed: ParsedFile) => T): Promise<T> {
-  const language = await loadLanguage(prep.runtime, prep.language);
+type LoadedLanguage = { ok: true; language: TsLanguage } | { ok: false; status: AstRuntimeStatus };
+
+/** 语法 wasm 加载阶段（与解析 / 遍历阶段分离：加载失败才归入 missing_runtime / load_error）。 */
+async function loadLanguageStage(prep: ParsePreparation): Promise<LoadedLanguage> {
+  try {
+    return { ok: true, language: await loadLanguage(prep.runtime, prep.language) };
+  } catch (error) {
+    return { ok: false, status: classifyLoadFailure(error) };
+  }
+}
+
+/** 解析并在回调结束后释放 Tree / Parser（wasm 内存）；调用方须先经 loadLanguageStage 成功加载语法。绑定失败抛 LanguageBindError，其余异常属遍历阶段。 */
+async function withParsedFile<T>(prep: ParsePreparation, language: TsLanguage, content: string, fn: (parsed: ParsedFile) => T): Promise<T> {
   const parser = new prep.runtime.Parser();
   let tree: TsTree | undefined;
   try {
-    parser.setLanguage(language);
+    try {
+      parser.setLanguage(language);
+    } catch (error) {
+      throw new LanguageBindError(error);
+    }
     tree = parser.parse(content);
     return fn({ root: tree.rootNode, source: content, language: prep.language, profile: prep.profile, lineCount: countLines(content) });
   } finally {
@@ -1413,11 +1471,13 @@ export async function getAstRuntimeStatus(options?: AstRuntimeOptions): Promise<
 export async function extractSymbols(filePath: string, content: string, options?: AstRuntimeOptions): Promise<ExtractSymbolsResult> {
   const prepared = await prepareParse(filePath, content, options?.runtimeLoader ?? loadDefaultWasmRuntime);
   if (!prepared.ok) return { ...prepared.status, symbols: [] };
+  const loaded = await loadLanguageStage(prepared.prep);
+  if (!loaded.ok) return { ...loaded.status, symbols: [] };
   try {
-    const symbols = await withParsedFile(prepared.prep, content, (parsed) => extractSymbolsFromTree(parsed, filePath).map((symbol) => symbol.info));
+    const symbols = await withParsedFile(prepared.prep, loaded.language, content, (parsed) => extractSymbolsFromTree(parsed, filePath).map((symbol) => symbol.info));
     return { astMode: "wasm", symbols };
   } catch (error) {
-    return { ...classifyLoadFailure(error), symbols: [] };
+    return { ...classifyParseFailure(error), symbols: [] };
   }
 }
 
@@ -1511,8 +1571,10 @@ export async function analyzeChangedSymbols(
   if (!prepared.ok) return { ...prepared.status, changedSymbols: [] };
   if (oldContent === null && newContent === null) return { astMode: "wasm", changedSymbols: [] };
   if (oldContent !== null && newContent !== null && oldContent === newContent) return { astMode: "wasm", changedSymbols: [] };
+  const loaded = await loadLanguageStage(prepared.prep);
+  if (!loaded.ok) return { ...loaded.status, changedSymbols: [] };
   try {
-    const extract = (content: string) => withParsedFile(prepared.prep, content, (parsed) => extractSymbolsFromTree(parsed, filePath));
+    const extract = (content: string) => withParsedFile(prepared.prep, loaded.language, content, (parsed) => extractSymbolsFromTree(parsed, filePath));
     if (oldContent === null) {
       const newSymbols = await extract(newContent as string);
       return { astMode: "wasm", changedSymbols: newSymbols.map((symbol) => toChangedSymbol(symbol, "added", false, null, "new")) };
@@ -1525,7 +1587,7 @@ export async function analyzeChangedSymbols(
     const newSymbols = await extract(newContent);
     return { astMode: "wasm", changedSymbols: diffSymbolGroups(oldSymbols, newSymbols) };
   } catch (error) {
-    return { ...classifyLoadFailure(error), changedSymbols: [] };
+    return { ...classifyParseFailure(error), changedSymbols: [] };
   }
 }
 
@@ -1678,8 +1740,10 @@ export async function expandHunksToAstRanges(filePath: string, content: string, 
   const prepared = await prepareParse(filePath, content, options?.runtimeLoader ?? loadDefaultWasmRuntime);
   if (!prepared.ok) return { ...prepared.status, ranges: textRanges() };
   if (hunks.length === 0) return { astMode: "wasm", ranges: [] };
+  const loaded = await loadLanguageStage(prepared.prep);
+  if (!loaded.ok) return { ...loaded.status, ranges: textRanges() };
   try {
-    const ranges = await withParsedFile(prepared.prep, content, (parsed) => {
+    const ranges = await withParsedFile(prepared.prep, loaded.language, content, (parsed) => {
       const symbols = extractSymbolsFromTree(parsed, filePath);
       const working = hunks.map((hunk) => {
         const [a, b] = hunkChangedRange(hunk, lineCount);
@@ -1689,7 +1753,7 @@ export async function expandHunksToAstRanges(filePath: string, content: string, 
     });
     return { astMode: "wasm", ranges };
   } catch (error) {
-    return { ...classifyLoadFailure(error), ranges: textRanges() };
+    return { ...classifyParseFailure(error), ranges: textRanges() };
   }
 }
 
@@ -1790,8 +1854,13 @@ export async function filterReferencesWithAst(
     const result = buildResult(() => ({ accept: true }));
     return { ...prepared.status, matches: result.matches, filteredOutCount: result.filteredOutCount };
   }
+  const loaded = await loadLanguageStage(prepared.prep);
+  if (!loaded.ok) {
+    const result = buildResult(() => ({ accept: true }));
+    return { ...loaded.status, matches: result.matches, filteredOutCount: result.filteredOutCount };
+  }
   try {
-    return await withParsedFile(prepared.prep, content, (parsed) => {
+    return await withParsedFile(prepared.prep, loaded.language, content, (parsed) => {
       const symbols = extractSymbolsFromTree(parsed, filePath);
       const offsets = lineStartOffsets(lines);
       return buildResult((line, text) => {
@@ -1804,7 +1873,7 @@ export async function filterReferencesWithAst(
     });
   } catch (error) {
     const result = buildResult(() => ({ accept: true }));
-    return { ...classifyLoadFailure(error), matches: result.matches, filteredOutCount: result.filteredOutCount };
+    return { ...classifyParseFailure(error), matches: result.matches, filteredOutCount: result.filteredOutCount };
   }
 }
 

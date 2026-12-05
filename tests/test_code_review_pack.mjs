@@ -5,7 +5,18 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { DEFAULT_SLICE_TOKENS, MIN_SLICE_TOKENS, buildPartId, canonicalFileKey, deriveShuffleSeeds, estimateTokens } from "../plugins/code-review/src/types.ts";
+import {
+  DEFAULT_BLAST_RADIUS_MAX_TOKENS,
+  DEFAULT_MAX_MATCHES_PER_FILE,
+  DEFAULT_SLICE_TOKENS,
+  MAX_MATCHES_PER_SYMBOL,
+  MAX_PARTS_PER_FILE,
+  MIN_SLICE_TOKENS,
+  buildPartId,
+  canonicalFileKey,
+  deriveShuffleSeeds,
+  estimateTokens,
+} from "../plugins/code-review/src/types.ts";
 import { loadLedger, markCoverage, recordVote, renderReport, submitCandidates } from "../plugins/code-review/src/ledger.ts";
 import { buildInventory, deterministicShuffle, readSlice } from "../plugins/code-review/src/slicer.ts";
 import { analyzeBlastRadius } from "../plugins/code-review/src/blast-radius.ts";
@@ -182,6 +193,107 @@ test("inventory: post-AST token 预算装箱，超大文件拆分为 partId 且�
   // 预算校验：低于下限直接报错
   await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: 3999 }), /maxSliceTokens/);
   await assert.rejects(buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: 48001 }), /maxSliceTokens/);
+});
+
+// ---- 1b. 单文件分片数封顶 MAX_PARTS_PER_FILE，尾部 note 提示剩余行范围 ----
+
+test("inventory: 单文件分片数封顶 MAX_PARTS_PER_FILE=16，末尾 part 附 note 提示剩余行范围可按需 read_file，plan.json 不膨胀", async (t) => {
+  const stateDir = useStateDir(t);
+  assert.equal(MAX_PARTS_PER_FILE, 16);
+  assert.equal(DEFAULT_SLICE_TOKENS, 9000, "默认切片预算下调为 9000");
+  const repo = initRepo(makeTempDir(t, "cr-pack-parts-cap-"));
+  write(repo, "a.ts", "export const a = 1;\n");
+  commitAll(repo, "chore: 基线提交");
+  // ~7200 行大页面：4000 token 预算下每 part 约 300 行，不封顶将拆出 ~24 个 part（真实台账中 monitor.html 曾拆出 60 个）
+  const lineCount = 7200;
+  write(
+    repo,
+    "monitor.html",
+    `${Array.from({ length: lineCount }, (_, index) => `  <div class="row" data-index="${index + 1}">${index + 1}</div>`).join("\n")}\n`,
+  );
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS });
+  const monitor = inventory.files.find((file) => file.fileRef.path === "monitor.html");
+  assert.ok(monitor, "monitor.html 应进入清单");
+  assert.equal(monitor.lineCount, lineCount);
+  assert.equal(monitor.fallbackReason, "unsupported_language", ".html 不在语言映射内，按文本行号兜底");
+  assert.equal(monitor.partIds.length, MAX_PARTS_PER_FILE, `分片数应封顶为 ${MAX_PARTS_PER_FILE}，实际 ${monitor.partIds.length}`);
+  assert.deepEqual(monitor.partIds, Array.from({ length: MAX_PARTS_PER_FILE }, (_, index) => buildPartId("monitor.html", index + 1)));
+  assert.equal(inventory.coverage.total, MAX_PARTS_PER_FILE, "coverage 仅登记封顶后的 partId（diff 模式下未变更的 a.ts 不入清单）");
+
+  // 各 part 按 partId 顺序连续覆盖 1..X；第 16 个 part 携带自身内容 + note，标明 [X+1..lineCount] 可按需 read_file
+  // （MIN_SLICE_TOKENS 预算下每个 part 几乎占满一个切片，需逐切片读取后按 partId 汇总）
+  const items = [];
+  for (const summary of inventory.slices) {
+    const slice = await readSlice({ reviewId: inventory.reviewId, sliceId: summary.sliceId });
+    assert.equal(slice.truncated, false, `${summary.sliceId} 封顶后装箱仍在预算内，不应触发截断`);
+    assert.ok(estimateTokens(renderedText(slice)) <= MIN_SLICE_TOKENS, `${summary.sliceId} 实际渲染文本超出预算`);
+    items.push(...slice.items.filter((item) => item.fileRef.path === "monitor.html"));
+  }
+  items.sort((a, b) => a.partId.localeCompare(b.partId, undefined, { numeric: true }));
+  assert.equal(items.length, MAX_PARTS_PER_FILE);
+  assert.deepEqual(items.map((item) => item.partId), monitor.partIds);
+  // 前导 AST 降级 note 并入 part1，不单独占用一个 partId
+  assert.equal(items[0].blocks.filter((block) => block.kind === "note").length, 1, "part1 应携带 AST 降级 note");
+  assert.ok(items[0].blocks.some((block) => block.kind === "source"), "part1 应同时包含源码内容");
+  const sourceRanges = items.flatMap((item) => item.blocks.filter((block) => block.kind === "source").map((block) => [block.startLine, block.endLine]));
+  sourceRanges.sort((a, b) => a[0] - b[0]);
+  assert.equal(sourceRanges[0][0], 1);
+  const coveredThrough = sourceRanges.at(-1)[1];
+  assert.ok(coveredThrough < lineCount, `封顶后不应覆盖全文（已覆盖至 ${coveredThrough}/${lineCount}）`);
+  for (let index = 1; index < sourceRanges.length; index += 1) {
+    assert.equal(sourceRanges[index][0], sourceRanges[index - 1][1] + 1, "part 之间行号应连续无重叠");
+  }
+  const lastItem = items.at(-1);
+  assert.equal(lastItem.partId, buildPartId("monitor.html", MAX_PARTS_PER_FILE));
+  const notes = lastItem.blocks.filter((block) => block.kind === "note").map((block) => block.content);
+  const remainderNote = notes.find((content) => /MAX_PARTS_PER_FILE/.test(content));
+  assert.ok(remainderNote, `末尾 part 应附分片封顶提示，实际 notes: ${JSON.stringify(notes)}`);
+  assert.match(remainderNote, new RegExp(`\\[${coveredThrough + 1}\\.\\.${lineCount}\\]`), "note 应给出剩余行范围 [nextLine..lineCount]");
+  assert.match(remainderNote, /read_file/);
+  assert.ok(items.slice(0, -1).every((item) => !item.blocks.some((block) => block.kind === "note" && /MAX_PARTS_PER_FILE/.test(block.content))), "仅末尾 part 附封顶提示");
+
+  // plan.json 体积受控（不封顶时可达 MB 级）
+  const planSize = statSync(join(stateDir, `${inventory.reviewId}.plan.json`)).size;
+  assert.ok(planSize < 256 * 1024, `plan.json 应受控（实际 ${planSize} 字节）`);
+
+  // 封顶不影响后续按 partId 标记覆盖与提交 finding
+  const marked = await markCoverage(inventory.reviewId, [{ target: lastItem.partId, status: "scanned" }]);
+  assert.equal(marked.summary.pending, MAX_PARTS_PER_FILE - 1);
+  assert.equal(loadLedger(inventory.reviewId).files.find((file) => file.fileRef.path === "monitor.html").coverageStatus, "pending");
+});
+
+// ---- 1c. audit 叠加层：未变更文件的 astMode / fallbackReason 以实际符号提取结果为准 ----
+
+test("inventory(audit): 未变更的 .sh 文件按 unsupported_language 降级且切片 note 说明原因，.ts 仍为 wasm", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-audit-shell-"));
+  write(repo, "app.ts", "class Service {\n  run(): number {\n    // ok\n    return 1;\n  }\n}\n");
+  write(repo, "scripts/deploy.sh", "#!/usr/bin/env bash\nif [[ \"$FORCE\" == 0 ]] && ready; then\n  echo \"$FORCE\"\nfi\n");
+  write(repo, "README.md", "# docs\n");
+  commitAll(repo, "chore: 基线提交");
+  // 第二次提交只动新文件，使 app.ts / deploy.sh / README.md 成为 audit 叠加层的未变更文件
+  write(repo, "new-file.ts", "export const added = 1;\n");
+  commitAll(repo, "feat: 新增文件");
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "audit" });
+  const byPath = (path) => inventory.files.find((file) => file.fileRef.path === path);
+  assert.equal(byPath("scripts/deploy.sh").status, "modified");
+  assert.equal(byPath("scripts/deploy.sh").addedLines + byPath("scripts/deploy.sh").deletedLines, 0, "deploy.sh 为未变更文件");
+  assert.equal(byPath("app.ts").astMode, "wasm");
+  assert.equal(byPath("app.ts").symbolCount, 2, "类方法内注释不再导致降级");
+  assert.equal(byPath("scripts/deploy.sh").astMode, "fallback");
+  assert.equal(byPath("scripts/deploy.sh").fallbackReason, "unsupported_language", "audit 叠加层不得把 shell 脚本标成 wasm");
+  assert.equal(byPath("scripts/deploy.sh").symbolCount, 0);
+  assert.equal(byPath("README.md").fallbackReason, "unsupported_language");
+  assert.equal(inventory.astRuntimeStatus.astMode, "wasm", "文件级降级不影响全局状态");
+
+  // 切片 note 如实说明降级原因，且不提示 setup.sh
+  const { items } = await sliceContaining(inventory, "scripts/deploy.sh");
+  const notes = items.flatMap((item) => item.blocks.filter((block) => block.kind === "note").map((block) => block.content));
+  assert.ok(notes.some((note) => /AST 降级（unsupported_language）/.test(note)), JSON.stringify(notes));
+  assert.ok(notes.every((note) => !/setup\.sh/.test(note)), "unsupported_language 不附 setup.sh 提示");
+  assert.ok(!notes.some((note) => /astMode=wasm/.test(note)), "不得再说“无可提取的符号（astMode=wasm）”");
 });
 
 // ---- 2. deleted / rename / binary 全链路 + audit skeleton/full ----
@@ -472,6 +584,90 @@ test("blast_radius: 跨仓 rg 命中经 AST 剔除注释/字符串噪声，零�
   assert.equal(truncated.symbols[0].callers.length, 1);
 
   await assert.rejects(analyzeBlastRadius({ reviewId: "r-no-such-review", symbols: ["computeDiscount"] }), /台账|review/);
+});
+
+// ---- 4b. blast_radius：单文件命中封顶 DEFAULT_MAX_MATCHES_PER_FILE，总输出按 DEFAULT_BLAST_RADIUS_MAX_TOKENS 封顶 ----
+
+test("blast_radius: 每文件最多保留 DEFAULT_MAX_MATCHES_PER_FILE 处调用点，总 callers 按 DEFAULT_BLAST_RADIUS_MAX_TOKENS 封顶并返回 truncatedOutput / omittedCallersCount", async (t) => {
+  useStateDir(t);
+  assert.equal(DEFAULT_MAX_MATCHES_PER_FILE, 5);
+  assert.equal(DEFAULT_BLAST_RADIUS_MAX_TOKENS, 8000);
+  const repo = initRepo(makeTempDir(t, "cr-pack-blast-cap-"));
+  // 同一文件内 40 处调用：未封顶时 41 处命中（定义 + 调用）全部进入 callers
+  write(
+    repo,
+    "dense.ts",
+    [
+      "export function hot(): number {",
+      "  return 1;",
+      "}",
+      ...Array.from({ length: 40 }, (_, index) => `export const call${index + 1} = (): number => hot() + ${index + 1};`),
+    ].join("\n") + "\n",
+  );
+  // 50 个文件各 1 处调用，行长 ~600 字符使 snippet 足够大：每处 caller 约 200+ token，50 处远超 8000 token
+  const longTail = "x".repeat(600);
+  for (let index = 1; index <= 50; index += 1) {
+    write(repo, `src/c${String(index).padStart(2, "0")}.ts`, `export const c${index} = (): number => hot() + ${index}; // ${longTail}\n`);
+  }
+  write(repo, "AGENTS.md", "# repo\n");
+  commitAll(repo, "chore: 基线提交");
+
+  const inventory = await buildInventory({ repoPath: repo, mode: "audit" });
+
+  // 单文件封顶 + 总输出封顶：maxMatchesPerSymbol 取上限以免先行截断，仅观察两道新封顶
+  const capped = await analyzeBlastRadius({ reviewId: inventory.reviewId, symbols: ["hot"], repos: [repo], maxMatchesPerSymbol: MAX_MATCHES_PER_SYMBOL });
+  assert.equal(capped.symbols.length, 1);
+  const symbol = capped.symbols[0];
+  assert.equal(symbol.totalRawMatches, 41 + 50, "原始命中数不受封顶影响");
+  assert.equal(symbol.truncatedMatches, true);
+  const perFile = new Map();
+  for (const caller of symbol.callers) perFile.set(caller.fileRef.path, (perFile.get(caller.fileRef.path) ?? 0) + 1);
+  assert.equal(perFile.get("dense.ts"), DEFAULT_MAX_MATCHES_PER_FILE, `dense.ts 最多保留 ${DEFAULT_MAX_MATCHES_PER_FILE} 处，实际 ${perFile.get("dense.ts")}`);
+  assert.ok([...perFile.values()].every((count) => count <= DEFAULT_MAX_MATCHES_PER_FILE), "任何文件均不超过单文件封顶");
+  // 保留的是文件内行号最小的典型调用点：定义 + 前 4 处调用
+  assert.deepEqual(symbol.callers.filter((caller) => caller.fileRef.path === "dense.ts").map((caller) => caller.line), [1, 4, 5, 6, 7]);
+
+  // 总输出封顶：callers 合计 token 不超过预算，顶层标记 truncatedOutput 与全局省略数
+  assert.equal(capped.truncatedOutput, true, "callers 总 token 超预算时应标记 truncatedOutput");
+  assert.ok(symbol.callers.length < 50, `总 token 封顶应截断部分 caller，实际 ${symbol.callers.length}`);
+  assert.ok(typeof capped.omittedCallersCount === "number" && capped.omittedCallersCount > 0);
+  assert.ok(estimateTokens(JSON.stringify(symbol.callers)) <= DEFAULT_BLAST_RADIUS_MAX_TOKENS, "callers 合计 token 不得超预算");
+  assert.equal(symbol.callers.length + capped.omittedCallersCount, 50, "返回数 + 全局省略数 = 单符号 maxMatches 封顶后的 caller 数");
+  assert.equal(symbol.omittedCallersCount, symbol.totalRawMatches - symbol.filteredOutNoiseCount - symbol.callers.length, "符号级省略数包含单文件 / 单符号 / 全局三道封顶");
+
+  // 多符号共享同一全局预算：按剩余符号数公平分配额度，不为每个符号重置 8000
+  write(
+    repo,
+    "second.ts",
+    [
+      "export function cold(): number {",
+      "  return hot() + 2;",
+      "}",
+      ...Array.from({ length: 40 }, (_, index) => `export const k${index + 1} = (): number => cold() + ${index + 1};`),
+    ].join("\n") + "\n",
+  );
+  commitAll(repo, "chore: second symbol");
+  const second = await buildInventory({ repoPath: repo, mode: "audit" });
+  const twoSymbols = await analyzeBlastRadius({ reviewId: second.reviewId, symbols: ["hot", "cold"], repos: [repo], maxMatchesPerSymbol: MAX_MATCHES_PER_SYMBOL });
+  assert.equal(twoSymbols.symbols.length, 2);
+  assert.equal(twoSymbols.truncatedOutput, true);
+  const [hotSymbol, coldSymbol] = twoSymbols.symbols;
+  assert.ok(hotSymbol.callers.length < 50, "hot 只能使用一半左右额度");
+  assert.equal(coldSymbol.callers.length, 5, "cold 的小体量命中在公平份额内全部保留（单文件封顶 5 处）");
+  assert.equal(coldSymbol.omittedCallersCount, 41 - 5);
+  assert.ok(estimateTokens(JSON.stringify(twoSymbols.symbols.flatMap((item) => item.callers))) <= DEFAULT_BLAST_RADIUS_MAX_TOKENS);
+
+  // 未超总预算时不携带 truncatedOutput；单文件封顶仍生效并计入 truncatedMatches / omittedCallersCount
+  const small = await analyzeBlastRadius({ reviewId: second.reviewId, symbols: ["cold"], repos: [repo] });
+  assert.equal(small.truncatedOutput, undefined);
+  assert.equal(small.omittedCallersCount, undefined);
+  assert.equal(small.symbols[0].callers.length, 5);
+  assert.equal(small.symbols[0].omittedCallersCount, 41 - 5);
+  assert.equal(small.symbols[0].truncatedMatches, true, "单文件封顶省略的命中同样标记 truncatedMatches");
+  // 每个符号至少保留 1 处：maxMatchesPerSymbol=1 时仅剩定义行
+  const onlyOne = await analyzeBlastRadius({ reviewId: second.reviewId, symbols: ["cold"], repos: [repo], maxMatchesPerSymbol: 1 });
+  assert.equal(onlyOne.symbols[0].callers.length, 1);
+  assert.equal(onlyOne.symbols[0].omittedCallersCount, 40);
 });
 
 // ---- 5. 增量复审：sinceReviewId 仅基于 committed review ----

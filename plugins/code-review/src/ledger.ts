@@ -10,11 +10,13 @@
  *   锁内 reload → mutate → 写唯一临时文件（`<reviewId>.<pid>.<uuid>.tmp`）→ `renameSync` 原子替换。
  * - 行号真实性校验：dirty review 以已保存快照为准；committed review 以 `git show <headCommit>:<path>`
  *   （deleted 文件走 `baseRef` 下的 `oldFileRef`）为准；非 git 关联仓回退到经 `assertPathWithinRepos` 校验的磁盘文件。
- * - 确定性去重：同文件（canonicalFileKey）+ 同 category + 行区间重叠或间距 <= DEDUP_LINE_GAP + 归一化标题 token
- *   Jaccard >= DEDUP_TITLE_JACCARD；同 passId 重复提交幂等（状态文件字节级不变）。
+ * - 确定性去重：同文件（canonicalFileKey）+ 行区间重叠或间距 <= DEDUP_LINE_GAP + 归一化标题 token Jaccard >= DEDUP_TITLE_JACCARD
+ *   且 category 相同；或同文件 + 行区间间距 <= DEDUP_HIGH_SIMILARITY_LINE_GAP + 标题 Jaccard >= DEDUP_HIGH_SIMILARITY_JACCARD
+ *   （不要求 category 相同，解决仅类别命名不同的逐字同标题漏合并）。同 passId 重复提交幂等（状态文件字节级不变）。
  * - 三透镜投票状态机：0/1 票 → unverified；2/2 或 2/3 TP → verified 且封顶 medium；3/3 → verified high；
  *   totalVotes >= 2 且 tpVotes < 2 → rejected_false_positive。同一非空 voterId 投满多个透镜产生 `singleVoterWarnings`。
- * - 覆盖率：`skipped` 必须带 reason；`pending > 0` 的报告以 `INCOMPLETE_COVERAGE` 标注并给出遗漏清单。
+ * - 覆盖率：`skipped` 必须带 reason；`markCoverage` 后按 coverage[] 实时回写 `files[].coverageStatus`；
+ *   `pending > 0` 的报告以 `INCOMPLETE_COVERAGE` 标注并给出遗漏清单；未知 target 报错附带合法 sliceId / 待覆盖 partId 样例。
  * - `revisionStamp` 为剔除墙钟字段后的确定性内容哈希，`renderedAt` 独立返回、不进入 markdown。
  *
  * 约束：仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法；仅依赖 `node:*` 与 `./types.ts`；
@@ -67,6 +69,8 @@ import type {
   VoteVerdict,
 } from "./types.ts";
 import {
+  DEDUP_HIGH_SIMILARITY_JACCARD,
+  DEDUP_HIGH_SIMILARITY_LINE_GAP,
   DEDUP_LINE_GAP,
   DEDUP_TITLE_JACCARD,
   EFFORT_LEVELS,
@@ -109,6 +113,8 @@ const REVIEW_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const GIT_REF_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_./~^-]*$/;
 const COVERAGE_KINDS: readonly CoverageTargetKind[] = ["slice", "part", "file"];
 const COVERAGE_STATUSES: readonly CoverageStatus[] = ["pending", "scanned", "skipped"];
+/** 未知 coverage target 报错中列出的合法 sliceId / 待覆盖 partId 样例上限。 */
+const COVERAGE_HINT_SAMPLES = 10;
 /** 墙钟字段：参与持久化但不参与确定性内容哈希。 */
 const VOLATILE_STATE_KEYS: ReadonlySet<string> = new Set(["createdAt", "updatedAt", "recordedAt", "receivedAt"]);
 const STATUS_ORDER: Readonly<Record<VerificationStatus, number>> = { verified: 0, unverified: 1, rejected_false_positive: 2 };
@@ -136,7 +142,8 @@ export interface SubmitCandidatesInput {
 export interface SubmitCandidatesResult {
   accepted: StoredFinding[];
   merged: string[];
-  rejected: Array<{ index: number; reason: string }>;
+  /** 被拒候选：`index` 为 findings[] 下标，`file` 为入参原文（可能为空串），`reason` 为拒因。 */
+  rejected: Array<{ index: number; file: string; reason: string }>;
   state: LedgerState;
 }
 
@@ -771,6 +778,8 @@ function resolveCoverageTargets(state: LedgerState, mark: NormalizedCoverageMark
     }
     return direct;
   }
+  // 显式 partId（path#partN）必须精确命中：不存在的分片不得回退为整文件联动而误标全部 part
+  if (parsePartId(mark.target).part !== undefined) throw new Error(unknownCoverageTargetMessage(state, mark.target, repo));
   const fileRef = tryResolveRegisteredFile(state, mark.target, repo);
   if (fileRef) {
     const partPrefix = `${fileRef.path}#part`;
@@ -799,7 +808,46 @@ function resolveCoverageTargets(state: LedgerState, mark: NormalizedCoverageMark
     state.coverage.push(entry);
     return [entry];
   }
-  throw new Error(`未知 coverage target: ${mark.target}${repo ? `@${repo}` : ""}（不在切片 / 分片 / 已登记文件中）`);
+  throw new Error(unknownCoverageTargetMessage(state, mark.target, repo));
+}
+
+/** 未知 target 的报错：附带全部 sliceId 与最多 COVERAGE_HINT_SAMPLES 个待覆盖 partId 样例，减少模型盲试轮次。 */
+function unknownCoverageTargetMessage(state: LedgerState, target: string, repo: string | undefined): string {
+  const multiRepo = allowedRepos(state).length > 1;
+  const label = (entry: CoverageEntry): string => (multiRepo && entry.repo ? `${entry.target} @${entry.repo}` : entry.target);
+  const sliceIds = state.slices.map((item) => item.sliceId).slice(0, COVERAGE_HINT_SAMPLES);
+  const pendingParts = state.coverage.filter((entry) => entry.kind === "part" && entry.status === "pending");
+  const parts = pendingParts.slice(0, COVERAGE_HINT_SAMPLES).map(label);
+  const samples: string[] = [];
+  if (sliceIds.length > 0) samples.push(`合法 sliceId: ${sliceIds.join(", ")}`);
+  if (parts.length > 0) samples.push(`待覆盖 partId 样例（${parts.length}/${pendingParts.length}）: ${parts.join(", ")}`);
+  samples.push("也可直接传已登记文件相对路径以联动其全部分片；多仓同名路径时显式指定 repo");
+  return `未知 coverage target: ${target}${repo ? `@${repo}` : ""}（不在切片 / 分片 / 已登记文件中）。${samples.join("；")}`;
+}
+
+/**
+ * 依据 coverage[] 重算每个登记文件的 coverageStatus：关联条目全 skipped → skipped；无 pending 且含 scanned → scanned；
+ * 存在 pending → pending。没有关联条目的文件保持原状。返回是否有变更。
+ */
+function syncFileCoverageStatus(state: LedgerState): boolean {
+  let changed = false;
+  for (const file of state.files) {
+    const partIds = new Set(Array.isArray(file.partIds) ? file.partIds : []);
+    const related = state.coverage.filter(
+      (entry) => (entry.repo === undefined || entry.repo === file.fileRef.repo) && (partIds.has(entry.target) || entry.target === file.fileRef.path),
+    );
+    if (related.length === 0) continue;
+    const next: CoverageStatus = related.every((entry) => entry.status === "skipped")
+      ? "skipped"
+      : related.some((entry) => entry.status === "pending")
+        ? "pending"
+        : "scanned";
+    if (file.coverageStatus !== next) {
+      file.coverageStatus = next;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export async function markCoverage(reviewId: string, entries: MarkCoverageEntry[]): Promise<MarkCoverageResult> {
@@ -823,6 +871,7 @@ export async function markCoverage(reviewId: string, entries: MarkCoverageEntry[
         changed = true;
       }
     }
+    if (changed && syncFileCoverageStatus(state)) changed = true;
     if (changed) commitMutation(state);
     return { result: { summary: summarizeCoverage(state.coverage), state, changed }, persist: changed };
   });
@@ -865,11 +914,13 @@ function normalizeCategory(category: string): string {
 }
 
 function isDuplicateOf(existing: StoredFinding, ref: FileRef, category: string, startLine: number, endLine: number, tokens: ReadonlySet<string>): boolean {
+  if (canonicalFileKey(existing.fileRef) !== canonicalFileKey(ref)) return false;
+  const gap = intervalGap(existing.startLine, existing.endLine, startLine, endLine);
+  const similarity = jaccard(titleTokens(existing.title), tokens);
+  // 规则 1：同 category + 相邻行 + 标题相近；规则 2：标题高度相似（如逐字相同）+ 行距 <= 25，不要求 category 命名一致
   return (
-    normalizeCategory(existing.category) === normalizeCategory(category) &&
-    canonicalFileKey(existing.fileRef) === canonicalFileKey(ref) &&
-    intervalGap(existing.startLine, existing.endLine, startLine, endLine) <= DEDUP_LINE_GAP &&
-    jaccard(titleTokens(existing.title), tokens) >= DEDUP_TITLE_JACCARD
+    (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) ||
+    (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= DEDUP_HIGH_SIMILARITY_JACCARD)
   );
 }
 
@@ -1026,7 +1077,7 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
     });
     changed = recordRejections(state, passId, rejected) || changed;
     if (changed) commitMutation(state);
-    return { result: { accepted, merged, rejected: rejected.map(({ index, reason }) => ({ index, reason })), state }, persist: changed };
+    return { result: { accepted, merged, rejected, state }, persist: changed };
   });
 }
 
