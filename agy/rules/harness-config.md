@@ -35,7 +35,7 @@ trigger: always_on
 | `heavy` + `readOnly: true` | 独立代码审查、高难度分析等需深度判断的只读工作 | 不修改文件 |
 | `default`（读写） | 跨多文件（>3 个文件）、大文件重构、批量迁移、多轮改测闭环的实现 | 不得因已拿到 `file:line` 锚点就由主 Agent 包揽写入 |
 
-- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③代码验收 Reviewer（无论用户选 `pi-worker heavy`、`swarm carbon` 还是 `swarm claude opus 5.5`）均由主 Agent 先调 `code-review` 插件 `code_review_inventory` 建账切片，再指令独立只读子代理经该插件 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主 Agent `render_report` 收口并核验关键 `file:line`；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
+- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③代码验收 Reviewer（无论用户选 `pi-worker heavy`、`swarm carbon` 还是 `swarm claude opus 5.5`）均由主 Agent 先调 `code-review` 插件 `code_review_inventory` 建账切片，再指令独立只读子代理经该插件 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主 Agent `render_report` 收口并核验关键 `file:line`；若只读子代理（如 AGY Swarm `carbon` / `opus`）未挂载外部 MCP，则通过薄 CLI `node ~/.gemini/config/plugins/code-review/src/cli.ts` 直调同一 `reviewId` 台账（与 MCP 共享 Schema 校验与排他锁），保持 Detector / Verifier 独立上下文，不改由主 Agent 中继；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
 
 ### 3. 计划流路由（`writing-plans` 三阶段显式询问）
 
@@ -59,4 +59,4 @@ trigger: always_on
 ## Swarm 模式
 
 - 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `hydrogen`（含添加 worker 或切换模型）；在 Swarm 模式下使用其他模型（如 `carbon`、`claude`）必须先获得用户显式授权。
-- 在 Swarm 模式下使用 `carbon` 或 Claude 系列模型（含添加 worker 或切换模型）时，仅限用于**只读审查代码或计划**，禁止将其用于编码实现、命令执行、调研探索或其他任何非审查任务。
+- 在 Swarm 模式下使用 `carbon` 或 Claude 系列模型（含添加 worker 或切换模型）时，仅限用于**只读审查代码或计划**，禁止将其用于编码实现、命令执行、调研探索或其他任何非审查任务；唯一豁免是审查流程内允许调用 `node ~/.gemini/config/plugins/code-review/src/cli.ts`（读取切片、查影响面、写审查台账，参数与 MCP 工具一致）以及只读查看源码，仍禁止编码实现、构建测试或其他任何命令执行。

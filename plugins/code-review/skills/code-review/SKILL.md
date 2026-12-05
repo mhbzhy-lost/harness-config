@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: 跨仓通用代码审查与全量模块审计的执行细则——AST 短窗口切片、确定性审查台账、Recall-first 多路检测与三透镜（REACHABILITY / IMPACT / DEFENSES）对抗投票，底层为 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger 四个 MCP 工具。Use when performing a code review of a diff, PR, MR or whole branch, a cross-repo blast-radius analysis, or a full-module audit in any harness (AGY pi-worker / swarm, Pi pi-subagents reviewer, Qwen Code). 触发词：代码审查、审一下、审查 PR/MR、分支验收、跨仓影响面、全量模块审计、审计、审查报告、三透镜投票、覆盖率台账、code review、PR review、MR review、blast radius、audit。
+description: 跨仓通用代码审查与全量模块审计的执行细则——AST 短窗口切片、确定性审查台账、Recall-first 多路检测与三透镜（REACHABILITY / IMPACT / DEFENSES）对抗投票，底层为 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger 四个 MCP 工具（未挂载 MCP 的只读子代理经薄 CLI `src/cli.ts` 直调同一台账）。Use when performing a code review of a diff, PR, MR or whole branch, a cross-repo blast-radius analysis, or a full-module audit in any harness (AGY pi-worker / swarm, Pi pi-subagents reviewer, Qwen Code). 触发词：代码审查、审一下、审查 PR/MR、分支验收、跨仓影响面、全量模块审计、审计、审查报告、三透镜投票、覆盖率台账、code review、PR review、MR review、blast radius、audit。
 ---
 
 # code-review：四阶段审查编排与三透镜验证（执行细则）
@@ -40,6 +40,23 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 - `<plugin_root>` = 本技能所在插件根目录（本文件位于 `<plugin_root>/skills/code-review/SKILL.md`）。
 - 降级态仍可完成审查（`astMode: "fallback"`，`blast_radius` 退化为文本匹配 `astFiltered: false`），不阻塞流程；但报告须注明 AST 未生效。
 - Node.js >= 22.18.0 为硬性下限；`code_review_*` 工具整体不可用时按宿主规则如实报告阻塞，**不静默改为人工通读**。
+
+## MCP 优先、无 MCP 回退 CLI
+
+四个工具既可经 MCP 调用，也可经插件自带薄 CLI 直调（零外部依赖）：CLI 直接复用 server 的 `callTool`，与 MCP 共享同一份 Schema 校验、业务分发与跨进程台账排他锁，读写同一 `reviewId`。只读子代理（如 AGY Swarm `carbon` / Claude 系列 worker）未挂载外部 MCP 时用 CLI，**仍由子代理自身直调同一台账，不改由主 Agent 中继**，Detector / Verifier 保持独立上下文。
+
+```bash
+# 用法：node <plugin_root>/src/cli.ts <tool> [--json '<json>' | --json-file <path>] [--raw-json]
+# 未传 --json / --json-file 且 stdin 非 TTY 时从 stdin 读 JSON；工具名可用短别名 inventory / slice / blast-radius / blast_radius / ledger 或完整名
+node ~/.gemini/config/plugins/code-review/src/cli.ts inventory --json '{"repoPath": "/abs/repo", "mode": "diff", "effort": "high"}'
+node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "r-xxx", "sliceId": "slice-1", "shuffleSeed": 42}'
+node ~/.gemini/config/plugins/code-review/src/cli.ts blast-radius --json '{"reviewId": "r-xxx", "symbols": ["computeDiscount"]}'
+node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "submit_candidates", "reviewId": "r-xxx", "passId": "p1-x", "findings": [...]}'
+node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_vote", "reviewId": "r-xxx", "findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "...", "voterId": "v1-x"}'
+```
+
+- 成功：stdout 输出 `content[0].text`（切片 / 报告为 Markdown，其余为 JSON；`--raw-json` 改为 `structuredContent` 的紧凑 JSON），退出 0；参数错误或工具 `isError`：错误信息在 stderr，退出 1。`--help` 查看全部别名。
+- AGY 侧插件路径为 `~/.gemini/config/plugins/code-review`（由 `init-agy.sh` 软链到仓内 `plugins/code-review`）；其他宿主按各自插件目录替换。
 
 ## MCP 工具速查
 
@@ -109,7 +126,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 | `totalVotes >= 2 && tpVotes >= 2` | `verified` | 3/3 → `high`；2/3 或 2/2 → `medium`（机械封顶） |
 | `totalVotes >= 2 && tpVotes < 2` | `rejected_false_positive` | `low` |
 
-台账落盘于 `~/.local/state/harness-code-review/<reviewId>.json`（可用 `CODE_REVIEW_STATE_DIR` 覆盖）；`reviewId` 仅允许字母、数字、`-`、`_`。
+台账落盘于 `~/.local/state/harness-code-review/<reviewId>.json`（可用 `CODE_REVIEW_STATE_DIR` 覆盖）；`reviewId` 仅允许字母、数字、`-`、`_`。MCP 与 CLI 对同一 `reviewId` 的写入共用跨进程排他锁，可混合使用。
 
 ## Effort 四档与模式叠加
 
@@ -167,7 +184,14 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 ```text
 你是代码审查的独立只读 Detector。passId={{PASS_ID}}，shuffleSeed={{SHUFFLE_SEED}}，reviewerModel="{{REVIEWER_MODEL}}"。
-硬性约束：严禁修改任何文件、严禁 git 写操作、严禁向用户提问；只通过 code-review 插件的 MCP 工具工作（工具全名以宿主 tools 列表为准），需要核对源码时只用只读命令。
+硬性约束：严禁修改任何文件、严禁 git 写操作、严禁向用户提问；只通过 code-review 插件的工具工作，需要核对源码时只用只读命令。
+
+## 工具调用方式（MCP 优先，无 MCP 回退 CLI）
+- 优先用宿主暴露的 code_review_* MCP 工具（工具全名以宿主 tools 列表为准）。
+- 若 tools 列表里没有 code_review_*，改用薄 CLI（与 MCP 共享同一台账与锁，参数完全相同）：
+  node ~/.gemini/config/plugins/code-review/src/cli.ts <inventory|slice|blast-radius|ledger> --json '<参数 JSON>'
+  例：node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "{{REVIEW_ID}}", "sliceId": "slice-1", "shuffleSeed": {{SHUFFLE_SEED}}}'
+  成功时 stdout 即结果（切片 / 报告为 Markdown），失败时 stderr 给出原因且退出 1；--help 查看别名。不得因无 MCP 而改由主 Agent 中继。
 
 ## 台账
 - reviewId: {{REVIEW_ID}}（mode={{MODE}} effort={{EFFORT}}；基准 {{BASE_REF}} → {{HEAD_COMMIT}}，{{WORKING_TREE_NOTE}}）
@@ -193,7 +217,12 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 ### Verifier 模板
 
 ```text
-你是代码审查的独立只读 Verifier，voterId={{VOTER_ID}}（与所有 Detector 不同）。硬性约束：严禁修改任何文件；只通过 code-review 插件的 MCP 工具工作；需要核对源码时只用只读命令；不向用户提问。
+你是代码审查的独立只读 Verifier，voterId={{VOTER_ID}}（与所有 Detector 不同）。硬性约束：严禁修改任何文件；只通过 code-review 插件的工具工作；需要核对源码时只用只读命令；不向用户提问。
+
+## 工具调用方式（MCP 优先，无 MCP 回退 CLI）
+- 优先用宿主暴露的 code_review_* MCP 工具；没有则改用薄 CLI（与 MCP 共享同一台账与锁）：
+  node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_vote", "reviewId": "{{REVIEW_ID}}", "findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "...", "voterId": "{{VOTER_ID}}"}'
+  node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "render_report", "reviewId": "{{REVIEW_ID}}", "requireVerification": false}'  # 读取待验证清单，不改变状态
 
 ## 台账
 - reviewId: {{REVIEW_ID}}（headCommit / 快照: {{HEAD_COMMIT}}，{{WORKING_TREE_NOTE}}）
@@ -217,12 +246,12 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 | 宿主 | Coordinator | Detector 派发 | Verifier 派发 | 并发与隔离 | 收口 |
 | --- | --- | --- | --- | --- | --- |
-| **AGY**（Antigravity） | 主 Agent | 用户选 `pi-worker heavy`：`pi_worker_start(tier: "heavy", readOnly: true, cwd: <repo>, prompt: <Detector 模板>)`，每路一个 task；选 `swarm carbon` / `swarm claude opus 5.5`：向对应只读 worker 下发 Detector 模板 | 另起 `pi_worker_start`（新 task 即新会话）或另一 swarm worker，`voterId` 不同于所有 Detector；`high` / `max` 优先拆出独立 Verifier 或按透镜分派不同 `voterId` | `readOnly: true` 同 `cwd` 可并发 2–4 路；swarm 多 worker 并发；首次派发前先 `pi_worker_monitor` 绑定会话；等待回执不轮询 | 主 Agent `render_report` + 按 `executedCommands` / `eventsPath` / `file:line` 核验（见 `pi-worker` skill「磁盘证据核验」） |
+| **AGY**（Antigravity） | 主 Agent | 用户选 `pi-worker heavy`：`pi_worker_start(tier: "heavy", readOnly: true, cwd: <repo>, prompt: <Detector 模板>)`，每路一个 task；选 `swarm carbon` / `swarm claude opus 5.5`：向对应只读 worker 下发 Detector 模板（worker 未挂载外部 MCP 时经薄 CLI `node ~/.gemini/config/plugins/code-review/src/cli.ts` 直调同一 `reviewId` 台账，不改由主 Agent 中继） | 另起 `pi_worker_start`（新 task 即新会话）或另一 swarm worker，`voterId` 不同于所有 Detector；`high` / `max` 优先拆出独立 Verifier 或按透镜分派不同 `voterId` | `readOnly: true` 同 `cwd` 可并发 2–4 路；swarm 多 worker 并发；首次派发前先 `pi_worker_monitor` 绑定会话；等待回执不轮询 | 主 Agent `render_report` + 按 `executedCommands` / `eventsPath` / `file:line` 核验（见 `pi-worker` skill「磁盘证据核验」） |
 | **Pi 主会话** | 主会话 | 按规则先 `subagent({ action: "models" })` + `ask_user_question` 选定审查模型；再 `subagent({ agent: "reviewer", model, task: <Detector 模板>, workflow: "parallel" })` 多路 `shuffleSeed` 并行，或 `workflow: true` 写检测→验证流水线脚本 | 第二阶段再派 `reviewer`（新 run、不同 `voterId`）用 Verifier 模板 | `reviewer` 必须 fresh context（默认不 fork）且 `async: true`（前台子会话不加载 ambient 扩展，拿不到插件 MCP）；`reviewer` 默认 `tools` 不含 MCP，需本机 `subagents.agentOverrides.reviewer.tools` 含 `mcp:code_review__code_review`（即 server `code-review__code-review`，或逐项 `mcp:code_review__code_review/code_review_inventory` 等 4 个）并保留 `read, grep, find, ls`；`reviewer` 不继承 skills，故模板必须自含细则 | 主会话 `render_report` + 核验 `file:line`；经 `subagent_supervisor` 应答子代理提问 |
-| **Qwen Code** | 主模型 | 后台子代理（`run_in_background: true`，派单显式只读约束；可沿用 `/review` 的 `review-agent` 或 `general-purpose`），每路独立 `passId` | 另一组后台子代理，独立 `voterId` | 只读任务并行 2–4 路；`code_review_*` 以实际暴露的工具名为准 | 主模型 `render_report` + 核验后统一回复 |
+| **Qwen Code** | 主模型 | 后台子代理（`run_in_background: true`，派单显式只读约束；可沿用 `/review` 的 `review-agent` 或 `general-purpose`），每路独立 `passId`；无 MCP 时同 AGY 以 `~/.agents/plugins/code-review/src/cli.ts` 回退 | 另一组后台子代理，独立 `voterId` | 只读任务并行 2–4 路；`code_review_*` 以实际暴露的工具名为准 | 主模型 `render_report` + 核验后统一回复 |
 
 通用前置检查（任一宿主）：
 
-1. `code-review` 插件已链接到该宿主的插件目录（Pi `~/.agents/plugins`、AGY `~/.gemini/config/plugins`，由 `init-pi.sh` / `init-qwen.sh` / `init-agy.sh` 幂等维护）；子代理回报「没有 `code_review_*` 工具」时先修链接，不改用人工通读。
+1. `code-review` 插件已链接到该宿主的插件目录（Pi `~/.agents/plugins`、AGY `~/.gemini/config/plugins`，由 `init-pi.sh` / `init-qwen.sh` / `init-agy.sh` 幂等维护）；子代理回报「没有 `code_review_*` 工具」时先修链接，不改用人工通读；链接正常但该子代理确实拿不到外部 MCP（如 Swarm 只读 worker）时改走薄 CLI。
 2. 子代理的 `cwd` 传仓库根（多仓审查时传主仓根），避免 `file` 相对路径解析错位。
 3. 多个子代理共享同一 `reviewId` 时台账自带跨进程排他锁，主 Agent 不需要串行化投票。

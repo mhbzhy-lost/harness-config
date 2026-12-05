@@ -15,9 +15,14 @@
  * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
  * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用紧凑序列化；`code_review_slice` 直接输出可读 Markdown 切片，
  * `render_report` 直接输出 markdown 报告；台账四个动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
+ * 作为模块被 import 时不启动 stdio 循环（仅直接执行时启动）：薄 CLI `src/cli.ts` 复用导出的 `callTool`，
+ * 与 MCP 共享同一份 Schema 校验、业务分发与跨进程台账锁。
  * 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
  */
 
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MAX_MATCHES_PER_SYMBOL,
   DEFAULT_MAX_MATCHES_PER_FILE,
@@ -191,7 +196,8 @@ const INHERITED_RESOLUTION_SCHEMA: JsonSchema = {
   additionalProperties: false,
 };
 
-const TOOLS: readonly ToolDefinition[] = [
+/** 工具定义（tools/list 与 tools/call 共用）；导出供薄 CLI 与测试自检。 */
+export const TOOLS: readonly ToolDefinition[] = [
   {
     name: "code_review_inventory",
     description: [
@@ -692,8 +698,8 @@ async function dispatchTool(name: ToolName, args: Record<string, unknown>): Prom
   }
 }
 
-/** 唯一的工具调用入口：统一 Schema 校验、业务分发与错误结构转换。 */
-async function callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+/** 唯一的工具调用入口：MCP `tools/call` 与薄 CLI 共用（同一份 Schema 校验、业务分发与错误结构）。 */
+export async function callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
   const tool = TOOLS.find((candidate) => candidate.name === name);
   if (!tool) {
     return errorResult({ code: "UNKNOWN_TOOL", tool: name, message: `未知工具 "${name}"，本服务仅提供：${TOOL_NAMES.join(" / ")}` });
@@ -938,4 +944,14 @@ if (TOOLS.length !== TOOL_NAMES.length) {
   throw new Error(`server 自检失败：工具定义数量 ${TOOLS.length} 与 TOOL_NAMES ${TOOL_NAMES.length} 不一致`);
 }
 
-startStdioLoop();
+/** 仅在直接执行（`node src/server.ts`）时启动 stdio 循环；被 cli.ts / 测试 import 时不监听 stdin、不退出进程。 */
+const executedDirectly = (() => {
+  try {
+    const entry = process.argv[1];
+    return typeof entry === "string" && entry !== "" && realpathSync(resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (executedDirectly) startStdioLoop();
