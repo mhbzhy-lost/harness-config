@@ -7,7 +7,9 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 
 > **分层**：本技能只写执行细则（工具契约、派单模板、阶段流、跨 Harness 适配）；**编排权威**（何时必须走本插件、派给谁、何时让用户选模型）在宿主规则——AGY 见 `agy/rules/harness-config.md`「子代理路由」，Pi 见 `pi/GLOBAL.md`「Pi 主会话工作流与子代理路由」。两者冲突以宿主规则为准。
 >
-> **一句话流程**：主 Agent `code_review_inventory` 建账切片 → 独立只读 Detector 经 `code_review_slice` / `code_review_blast_radius` 自主深挖并 `submit_candidates` + `mark_coverage` → 另一组独立只读 Verifier 三透镜 `record_vote` → 主 Agent `render_report` 确定性裁决并核验 `file:line`。**所有结论只认台账，不认子代理自述。**
+> **一句话流程**：主 Agent `code_review_inventory` 建账切片 → 独立只读 Detector 经 `code_review_slice(sliceIds 批量)` / `code_review_blast_radius` 自主深挖，收尾用一次 `submit_candidates(…, coverageEntries)` 同时交候选并闭合覆盖 → 另一组独立只读 Verifier 用一次 `record_votes` 批量投三透镜（纯 `low` / `info` 候选在 `low` / `medium` 档免起 Verifier，主 Agent 快核收口）→ 主 Agent `render_report` 确定性裁决并核验 `file:line`。**所有结论只认台账，不认子代理自述。**
+>
+> **轮次预算（高思考模型必读）**：每个子代理的每一轮思考都很贵，编排以「压缩 turn 数」为第一目标——Detector 读切片用 `sliceIds` 一次拉多个小切片、收尾一次 `submit_candidates + coverageEntries`；Verifier 一次 `record_votes` 投完所有票，**禁止**逐条串行 `record_vote`。
 
 ## 致谢与设计来源
 
@@ -20,8 +22,8 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 | 角色 | 由谁担任 | 职责 | 红线 |
 | --- | --- | --- | --- |
 | **Coordinator** | 主 Agent / 主会话 | 调 `code_review_inventory` 建账；按 `recommendedStrategy` 派单；收口 `render_report`；核验关键 `file:line`；统一向用户汇报 | 禁止直接盲读整仓 diff 自称完成审查；禁止绕过台账自称「高置信度」；未经用户同意不代为执行 `setup.sh` |
-| **Detector**（检测者） | 独立只读子代理，每路一个，`passId` 各异 | 经 `code_review_slice` / `code_review_blast_radius` Recall-first 自主深挖；`submit_candidates` + `mark_coverage` 写回同一 `reviewId` | 不改文件、不投票、不 `render_report`；不通读整仓源码 |
-| **Verifier**（验证者） | 另一组独立只读子代理，`voterId` 不同于任何 Detector | 对台账候选按 `REACHABILITY` / `IMPACT` / `DEFENSES` 核验源码并 `record_vote` | 不改文件、不新增 finding；`decisiveLocation` 必须亲自核对 |
+| **Detector**（检测者） | 独立只读子代理，每路一个，`passId` 各异 | 经 `code_review_slice(sliceIds)` / `code_review_blast_radius` Recall-first 自主深挖；收尾一次 `submit_candidates(…, coverageEntries)` 写回同一 `reviewId` | 不改文件、不投票、不 `render_report`；不通读整仓源码；不逐条 `mark_coverage` |
+| **Verifier**（验证者） | 另一组独立只读子代理，`voterId` 不同于任何 Detector | 对台账候选按 `REACHABILITY` / `IMPACT` / `DEFENSES` 核验源码并一次 `record_votes` 批量投票 | 不改文件、不新增 finding；`decisiveLocation` 必须亲自核对；**禁止逐条串行 `record_vote`** |
 
 - 检测与验证**必须**是相互隔离的只读会话（fresh context），并带不同 `voterId`；允许跨执行器混搭（例如 `pi-worker heavy` 检测、`swarm` 模型验证），全部收敛到同一 `reviewId` 由台账确定性计票。
 - **三透镜投票独立性**：同一 `voterId` 投满多个透镜不阻断流程，但报告会附 `singleVoterWarnings`，主 Agent 汇报时须如实转述。`high` / `max` 档优先拆出独立 Verifier（或按透镜分派不同 `voterId`，如 `v-reach-*` / `v-impact-*` / `v-def-*`），避免单代理连投三票；至少保证 Verifier 与所有 Detector 不同 `voterId`。
@@ -49,9 +51,14 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 # 用法：node <plugin_root>/src/cli.ts <tool> [--json '<json>' | --json-file <path>] [--raw-json]
 # 未传 --json / --json-file 且 stdin 非 TTY 时从 stdin 读 JSON；工具名可用短别名 inventory / slice / blast-radius / blast_radius / ledger 或完整名
 node ~/.gemini/config/plugins/code-review/src/cli.ts inventory --json '{"repoPath": "/abs/repo", "mode": "diff", "effort": "high"}'
-node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "r-xxx", "sliceId": "slice-1", "shuffleSeed": 42}'
+# 批量读多个小切片（一次调用，可选 maxTokens 总预算，默认 min(48000, maxSliceTokens*2, 18000)）
+node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "r-xxx", "sliceIds": ["slice-1", "slice-2", "slice-3"], "shuffleSeed": 42}'
 node ~/.gemini/config/plugins/code-review/src/cli.ts blast-radius --json '{"reviewId": "r-xxx", "symbols": ["computeDiscount"]}'
-node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "submit_candidates", "reviewId": "r-xxx", "passId": "p1-x", "findings": [...]}'
+# Detector 收尾：候选 + 覆盖闭合一次完成（同一次锁，任一 coverage 非法整批报错不落盘）
+node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "submit_candidates", "reviewId": "r-xxx", "passId": "p1-x", "findings": [...], "coverageEntries": [{"target": "slice-1", "status": "scanned"}, {"target": "slice-2", "status": "scanned"}]}'
+# Verifier：一次批量投三透镜（voterId 由顶层继承；单条非法进 rejected[]，其余票照常入账）
+node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_votes", "reviewId": "r-xxx", "voterId": "v1-x", "votes": [{"findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "IMPACT", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "DEFENSES", "verdict": "FALSE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 7}, "rationale": "..."}]}'
+# 单票 record_vote 仍 100% 兼容（仅用于补票 / 覆盖同 lens）
 node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_vote", "reviewId": "r-xxx", "findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "...", "voterId": "v1-x"}'
 ```
 
@@ -77,21 +84,24 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 默认基准解析（未传 `base` / `head` / `sinceReviewId`）：工作区 dirty → 对 `HEAD` 的工作区差异 + 未跟踪文件（`isWorkingTree: true`，按快照校验行号）；工作区干净 → `HEAD~1..HEAD`（无提交时对空树）。
 
-关键返回：`reviewId`、`baseRef`、`headCommit`、`isWorkingTree`、`astRuntimeStatus`、`files[]`（`fileRef{repo,path}`、`status`、`isBinary`、`lineCount`、`astMode`、`fallbackReason?`、`riskTags[]`、`changedSymbols[]`、`partIds[]`、`coverageStatus`、`skipReason?`）、`slices[]`（`sliceId`、`parts[]`、`format`、`estimatedTokens`、`lineCount`、`riskTags`、`truncated`）、`contextFiles[]`、`coverage`、`inheritedFindings?`、`recommendedStrategy`、`totalChangedLines`、`totalEstimatedTokens`。
+关键返回：`reviewId`、`baseRef`、`headCommit`、`isWorkingTree`、`astRuntimeStatus`、`files[]`（`fileRef{repo,path}`、`status`、`isBinary`、`isGitlink?`、`lineCount`、`astMode`、`fallbackReason?`、`riskTags[]`、`changedSymbols[]`、`partIds[]`、`coverageStatus`、`skipReason?`（`binary` / `gitlink`））、`slices[]`（`sliceId`、`parts[]`、`format`、`estimatedTokens`、`lineCount`、`riskTags`、`truncated`）、`contextFiles[]`、`coverage`、`inheritedFindings?`、`recommendedStrategy`、`totalChangedLines`、`coreChangedLines`、`coreChangedFileCount`、`totalEstimatedTokens`。git submodule / 嵌套仓（gitlink）自动记 `coverageStatus: "skipped"`（`skipReason: "gitlink"`），不读内容、不计行数、不会因读目录崩溃。
 
 `recommendedStrategy`：`passes`（检测路数）、`shuffleSeeds[]`（与 `passes` 对应、由 `reviewId` 确定性派生）、`requireBlastRadius`（`high` / `max` 为 true）、`sweepPass`（`max`）、`auditOverlay`（`audit`）、`autoContracted`、`note?`。**派单直接照此执行，不自定路数。**
 
-### `code_review_slice` — 读取切片
+### `code_review_slice` — 读取切片（单读 / 批量）
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `reviewId` | 是 | |
-| `sliceId` | 是 | 来自 `inventory.slices[]` |
-| `shuffleSeed?` | 否 | 传本路 `shuffleSeeds[i]`：决定 items / blocks 呈现顺序（多路多样性的来源） |
-| `includeFullFileIfSmall?` | 否 | 默认 `true`：文件 ≤ 150 行时附完整带行号源码 |
+| `sliceId` / `sliceIds` | 至少一个（互斥） | `sliceId` 单切片；`sliceIds` 批量：`1..8` 个 `sliceId`（去重保序），一次调用取回多个切片 |
+| `shuffleSeed?` | 否 | 传本路 `shuffleSeeds[i]`：决定 items / blocks 呈现顺序（多路多样性的来源；批量时对各切片统一生效） |
+| `includeFullFileIfSmall?` | 否 | 默认 `true`：文件 ≤ 150 行时附完整带行号源码（`diff` 模式下被修改的**测试文件**例外：只保留 hunk + AST 扩展块，防止单测文件撑爆切片） |
 | `format?` | 否 | `"diff_ast"`（默认，hunk 扩展到完整 AST 节点）/ `"skeleton"`（签名级摘要，audit 叠加层用）/ `"full"`（整文件） |
+| `maxTokens?` | 否 | 仅批量生效：整份输出总预算，`4000..48000`，默认 `min(48000, maxSliceTokens×2, 18000)`；超出按顺序截断并标 `truncated` |
 
-返回：`estimatedTokens`、`truncated`、`items[]`（`fileRef`、`partId`、`coordinateSpace: "new" | "old"`、`astMode`、`blocks[]`，每个 block 带 1-based 闭区间 `startLine` / `endLine`）、`coverageTargets[]`（本切片对应的 `sliceId` 与各 `partId`，可直接喂给 `mark_coverage`）。`deleted` 文件的行号在 `old` 坐标空间。MCP 的 `content[0].text` 为可直接阅读的 Markdown（元信息头 + 带行号代码块），`structuredContent` 为上述结构化对象。
+返回（单切片）：`estimatedTokens`、`truncated`、`items[]`（`fileRef`、`partId`、`coordinateSpace: "new" | "old"`、`astMode`、`blocks[]`，每个 block 带 1-based 闭区间 `startLine` / `endLine`）、`coverageTargets[]`（本切片对应的 `sliceId` 与各 `partId`，可直接喂给 `submit_candidates(coverageEntries)` / `mark_coverage`）。`deleted` 文件的行号在 `old` 坐标空间。MCP 的 `content[0].text` 为可直接阅读的 Markdown（元信息头 + 带行号代码块），`structuredContent` 为上述结构化对象。
+
+返回（批量 `sliceIds`）：`{ reviewId, sliceIds[], shuffleSeed, estimatedTokens, truncated, maxTokens, slices[] }`，`slices[]` 顺序与 `sliceIds` 一致、每项即单切片结构；`content[0].text` 为紧凑 Markdown 分节（每节附自己的 `sliceId` 与 `coverageTargets`，被预算截断 / 省略的切片在末尾「预算截断说明」列出，需单独补读）。
 
 ### `code_review_blast_radius` — 跨仓影响面
 
@@ -113,9 +123,10 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 | `action` | 入参 | 契约 |
 | --- | --- | --- |
-| `mark_coverage` | `reviewId`、`entries: [{ target, repo?, status: "scanned" \| "skipped", reason? }]` | `target` 为 `sliceId` / `partId` / 已登记文件相对路径（文件路径会联动其 `file` 条目与全部 `partId`；不存在的 `path#partN` 直接报错，不回退为整文件）；多仓同名路径须给 `repo` 消歧；`skipped` 必须给非空 `reason`（如 `binary` / `generated` / `unsupported_language`）；未知 target 报错并附合法 `sliceId` 与最多 10 个待覆盖 `partId` 样例。返回仅 `{ action, summary }`；`files[].coverageStatus` 随之实时回写（全 `skipped` → `skipped`，无 `pending` 且含 `scanned` → `scanned`，否则 `pending`） |
-| `submit_candidates` | `reviewId`、`passId`、`reviewerModel?`、`findings: [{ repo?, file, startLine, endLine?, title, category, severity, description, evidence, suggestedFix? }]` | `file` 为仓库相对路径或已登记仓内绝对路径；`severity`：`info` / `low` / `medium` / `high` / `critical`；机械校验文件属已登记仓、realpath 不越界、`1 <= startLine <= endLine <= lineCount`（committed 按 blob、dirty 按快照），非法项进 `rejected[{index, file, reason}]`；确定性去重：同文件 + 行区间重叠或相距 ≤ 5 行 + 标题 token Jaccard ≥ 0.4 且同 `category`，**或**同文件 + 相距 ≤ 25 行 + 标题 Jaccard ≥ 0.8（不要求 `category` 相同）→ 合并入既有 finding（`merged[]`，严重度取更高、行区间取并集）；`reportedByPasses` 按 `passId` 幂等。返回 `{ action, accepted[](紧凑摘要: findingId / fileRef / startLine / endLine / title / severity / reportedByPasses / verificationStatus), merged, rejected }`，完整内容留在台账 |
-| `record_vote` | `reviewId`、`findingId`、`lens`、`verdict`、`decisiveLocation: { repo?, file, line }`、`rationale`、`voterId?` | `lens`：`REACHABILITY` / `IMPACT` / `DEFENSES`；`verdict`：`TRUE_POSITIVE` / `FALSE_POSITIVE`；`decisiveLocation` 必须存在且行号合法（否则拒绝）；同 `(findingId, lens)` 只保留最新票并递增 `revision`。返回紧凑摘要 `{ action, findingId, lens, verdict, revision, totalVotes, tpVotes, fpVotes, verificationStatus, confidence }` |
+| `mark_coverage` | `reviewId`、`entries: [{ target, repo?, status: "scanned" \| "skipped", reason? }]` | `target` 为 `sliceId` / `partId` / 已登记文件相对路径（文件路径会联动其 `file` 条目与全部 `partId`；不存在的 `path#partN` 直接报错，不回退为整文件）；多仓同名路径须给 `repo` 消歧；`skipped` 必须给非空 `reason`（如 `binary` / `generated` / `unsupported_language`）；未知 target 报错并附合法 `sliceId` 与最多 10 个待覆盖 `partId` 样例。返回仅 `{ action, summary }`；`files[].coverageStatus` 随之实时回写（全 `skipped` → `skipped`，无 `pending` 且含 `scanned` → `scanned`，否则 `pending`）。Detector 优先改用 `submit_candidates(coverageEntries)` 一次完成，无需单独调本动作 |
+| `submit_candidates` | `reviewId`、`passId`、`reviewerModel?`、`findings: [{ repo?, file, startLine, endLine?, title, category, severity, description, evidence, suggestedFix? }]`、`coverageEntries?` | `file` 为仓库相对路径或已登记仓内绝对路径；`severity`：`info` / `low` / `medium` / `high` / `critical`；机械校验文件属已登记仓、realpath 不越界、`1 <= startLine <= endLine <= lineCount`（committed 按 blob、dirty 按快照），非法项进 `rejected[{index, file, reason}]`；确定性去重：同文件 + 行区间重叠或相距 ≤ 5 行 + 标题 token Jaccard ≥ 0.4 且同 `category`，**或**同文件 + 相距 ≤ 25 行 + 标题 Jaccard ≥ 0.8（不要求 `category` 相同）→ 合并入既有 finding；**跨 passId** 额外放宽：相距 ≤ 3 行且共享至少 1 个 ≥ 4 字符的代码标识符（如 `buildDualBasePrompt` / `LAYOUT_SPECS`）→ 合并，相距 ≤ 25 行且 Jaccard ≥ 0.75 → 合并（同 pass 保持严格门槛，不误合同一 pass 故意报的不同缺陷）；合并后严重度取更高、行区间取并集；`reportedByPasses` 按 `passId` 幂等。`coverageEntries` 与 `entries` 同形，在同一次锁内**先写候选再标覆盖**；任一条非法（未知 target / `skipped` 无 `reason`）整批报错、候选也不落盘（不留半写状态）。返回 `{ action, accepted[](紧凑摘要: findingId / fileRef / startLine / endLine / title / severity / reportedByPasses / verificationStatus), merged, rejected, coverageSummary? }`（仅传了非空 `coverageEntries` 时附 `coverageSummary: { total, scanned, skipped, pending, pendingTargets }`），完整内容留在台账 |
+| `record_vote` | `reviewId`、`findingId`、`lens`、`verdict`、`decisiveLocation: { repo?, file, line }`、`rationale`、`voterId?` | 单票（仅用于补票 / 覆盖同 lens，**不要用它串行投全部票**）。`lens`：`REACHABILITY` / `IMPACT` / `DEFENSES`；`verdict`：`TRUE_POSITIVE` / `FALSE_POSITIVE`；`decisiveLocation` 必须存在且行号合法（否则拒绝）；同 `(findingId, lens)` 只保留最新票并递增 `revision`。返回紧凑摘要 `{ action, findingId, lens, verdict, revision, totalVotes, tpVotes, fpVotes, verificationStatus, confidence }` |
+| `record_votes` | `reviewId`、`votes: [{ findingId, lens, verdict, decisiveLocation, rationale, voterId? }]`（`1..100` 条）、`voterId?` | **Verifier 唯一推荐投票方式**：单次锁内逐条校验并写入全部合法票，整批只提交一次；单条非法（`findingId` 不存在 / 行号越界 / `lens` 非法等）记入 `rejected[{index, findingId, lens, reason}]`，不阻断同批其他票（全部非法时返回 `recorded: []` + 全部 `rejected`，台账不变）；票级 `voterId` 缺省继承顶层。返回 `{ action, recorded[](每项与 record_vote 摘要同形), rejected }`，不回传 `state`。与 `record_vote` 互通：同 `(findingId, lens)` 后写覆盖先写 |
 | `render_report` | `reviewId`、`requireVerification?`（默认 `true`）、`minSeverity?`、`markResolvedInherited?: [{ findingId, status: "resolved" \| "still_present" \| "dismissed", reason? }]` | 返回 `{ action, revisionStamp, renderedAt, coverage, verifiedCount, unverifiedCount, verifiedFindings[] / unverifiedFindings[](紧凑摘要，含 `location` 定位串与票数), filteredFalsePositives, singleVoterWarnings, markdown }`；MCP 的 `content[0].text` 直接为 markdown 报告；`pending > 0` 时 markdown 顶部标 `INCOMPLETE_COVERAGE` + 遗漏清单；同状态重复渲染产物完全一致（`renderedAt` 为独立元数据） |
 
 **验证状态机（由台账代码计票，任何提示词都不能覆盖）**：
@@ -137,7 +148,9 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 | `high` | 2（可异构模型） | **是** | 否 | 核心模块、跨仓公共接口变更 |
 | `max` | 3 | **是** | 是 | 安全审计、发布前整分支验收；`high` / `critical` 候选须尝试执行项目自带测试或最小反证（只读） |
 
-- **小变更自动收缩**：`diff` 模式下非二进制总变更 `< 200` 行且 `<= 3` 个文件 → `autoContracted: true`，`passes` 收缩为 1、单次读窗口。**只收缩检测路数，不降验证标准**：三透镜投票、状态机与覆盖率闭合要求完全不变。
+- **小变更自动收缩**：`diff` 模式下以**核心源码**（非测试、非文档、非二进制）口径判定——核心源码变更 `< 200` 行且 `<= 4` 个文件，或没有任何核心源码变更（纯测试 / 文档 / 配置）且非二进制文件 `<= 6` 个 → `autoContracted: true`，`passes` 收缩为 1、单次读窗口；大量单测 / 文档改动不再阻止收缩（`totalChangedLines` 仍统计全部非二进制文件，`coreChangedLines` / `coreChangedFileCount` 为收缩依据）。**只收缩检测路数，不降验证标准**：三透镜投票、状态机与覆盖率闭合要求完全不变。
+- **纯 `low` / `info` 候选门控（省掉重型三透镜 Verifier）**：在 `low` / `medium` 档，Detector 全部候选的最高严重度 `<= low`（无 `medium` / `high` / `critical`）时，**免起独立三透镜 Verifier**，主 Agent 直接对每条候选读 `file:line` 快核后在汇报中原样给出（它们本就被状态机判为 `unverified`，不计入 verified）；一旦出现 `medium+` 候选，或处于 `high` / `max` 档（发版前整分支验收），**必须**起独立三透镜 Verifier 并用一次 `record_votes` 投完。
+- **高思考模型选型**：`carbon-high` 等高推理模型每轮代价高，日常增量改动优先 `effort=low` 或依赖 `autoContracted` 单路 + 批量接口（`sliceIds` / `submit_candidates(coverageEntries)` / `record_votes`），把 turn 数压到个位数；仅在发版前整分支验收、安全审计时开 `high` / `max`。
 - **`mode: "audit"` 叠加层**：在对应 effort 路数之上，对 `includePaths` 范围内**未变更文件**建立全覆盖台账（`slices` 含 `skeleton` 格式），流程为 `skeleton` 威胁/缺陷假设 → `full` 分片精审 → 补盲 Sweep；覆盖率按目录/文件闭合，不得只审变更文件。
 - **异构模型**：`high` / `max` 的多路检测与验证可由不同执行器承担（如一路 `pi-worker heavy`、一路 `swarm`），只需写同一 `reviewId`。
 
@@ -155,16 +168,17 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 - 每路一个独立只读子代理，使用下方 **Detector 模板**，显式传入 `reviewId`、切片清单、`shuffleSeed`、`passId`、`reviewerModel`。
 - **无固定 checklist**：不给子代理「检查 X/Y/Z」清单，让它从变更符号出发自主追线索（调用方、被调方、类型/接口变更、错误处理路径、并发与资源释放、输入校验边界），先用 `code_review_blast_radius` 查跨仓调用方，再读对应切片或用只读命令核对源码。
+- **批量读切片**：`estimatedTokens` 之和不超默认总预算（`min(48000, maxSliceTokens×2, 18000)`）的小切片用一次 `code_review_slice(sliceIds: [...])` 全部拉回，不要逐个 `sliceId` 串行；超预算时按预算分组批量读，或对单个大切片单独读。
 - **抑噪音**：纯风格/排版/命名偏好、注释拼写、编译器或 lint 已能捕获的告警、无具体失败路径的「建议」一律不提交。
 - **宽进**：只要能指出具体失败路径（输入 → 代码路径 → 错误结果）就作为候选提交，由 Stage 3 严出。
-- 子代理必须 `submit_candidates` 并 `mark_coverage`（`scanned` 或带 `reason` 的 `skipped`），把分配切片从 `pending` 清零；**不投票**。
-- Detector 返回后主 Agent 只核对：`mark_coverage` 是否清零、`rejected[]` 是否有需补正的坐标错误（可让同路 `passId` 重提，幂等）。
+- 子代理收尾**一次** `submit_candidates(…, coverageEntries: [...])`：候选与覆盖率闭合在同一调用完成（`coverageEntries` 为分配切片的 `sliceId` / `partId` → `scanned`，确实无法审查的 → `skipped` + `reason`）；**不投票**。响应 `coverageSummary.pending` 必须为 0（仅就本路分配的切片而言）。
+- Detector 返回后主 Agent 只核对：`coverageSummary` / `coverage.pending` 是否清零、`rejected[]` 是否有需补正的坐标错误（可让同路 `passId` 重提，幂等）。
 
-### Stage 3 — 独立只读 Verifier：三透镜对抗投票
+### Stage 3 — 独立只读 Verifier：三透镜对抗投票（`medium+` 候选或 `high` / `max` 档）
 
-- 另派独立验证子代理（fresh context、`voterId` 不同于所有 Detector），使用下方 **Verifier 模板**；可先 `render_report(requireVerification: false)` 读取最新台账获取待验证 `findingId` 清单（该调用不改变状态）。
+- **门控**：`low` / `medium` 档且全部候选最高严重度 `<= low` → 不起 Verifier，主 Agent 逐条读 `file:line` 快核后在汇报中原样转述（保持 `unverified`）；否则另派独立验证子代理（fresh context、`voterId` 不同于所有 Detector），使用下方 **Verifier 模板**；可先 `render_report(requireVerification: false)` 读取最新台账获取待验证 `findingId` 清单（该调用不改变状态）。
 - 对每个 finding 独立重新核验源码后分别投三票：`REACHABILITY`（决定性位置在 `headCommit` / 快照下是否存在、是否可触发）、`IMPACT`（成立时的实际影响是否与 `severity` 相称）、`DEFENSES`（上游校验、捕获、测试、开关等既有防御是否使其不成立 → `FALSE_POSITIVE`）。
-- 每票 `decisiveLocation` 必须是验证者亲自核对过的 `file:line`；行号非法会被台账拒绝，不得凭 Detector 的 `evidence` 直接投票。
+- **一次 `record_votes` 提交全部票**（全部 finding × 三透镜拼成一个 `votes[]`，顶层 `voterId`；`> 100` 条时按 100 分批）：每票 `decisiveLocation` 必须是验证者亲自核对过的 `file:line`；响应 `rejected[]` 中的票按 `reason` 修正后用同一 `record_votes` 重提（已入账的票不必重投，同 lens 重投只覆盖）。**禁止**逐条串行 `record_vote`。
 - `max` 档：对 `high` / `critical` 候选尝试运行项目自带测试或最小反证命令（只读）再投票。
 - Verifier 不新增 finding；发现的新问题写入返回，由主 Agent 决定是否追加一路 Detector（新 `passId`）。
 
@@ -190,7 +204,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 - 优先用宿主暴露的 code_review_* MCP 工具（工具全名以宿主 tools 列表为准）。
 - 若 tools 列表里没有 code_review_*，改用薄 CLI（与 MCP 共享同一台账与锁，参数完全相同）：
   node ~/.gemini/config/plugins/code-review/src/cli.ts <inventory|slice|blast-radius|ledger> --json '<参数 JSON>'
-  例：node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "{{REVIEW_ID}}", "sliceId": "slice-1", "shuffleSeed": {{SHUFFLE_SEED}}}'
+  例：node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "{{REVIEW_ID}}", "sliceIds": ["slice-1", "slice-2"], "shuffleSeed": {{SHUFFLE_SEED}}}'
   成功时 stdout 即结果（切片 / 报告为 Markdown），失败时 stderr 给出原因且退出 1；--help 查看别名。不得因无 MCP 而改由主 Agent 中继。
 
 ## 台账
@@ -200,18 +214,17 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 - {{BLAST_RADIUS_RULE}}
 
 ## 工作流（Recall-first，无固定 checklist）
-1. 对每个 sliceId 调 code_review_slice(reviewId, sliceId, shuffleSeed)；文件 ≤150 行时会附完整源码；行号均为 1-based 闭区间。
+1. 批量读切片：把分配给你的 sliceId 按总预算分组（各切片 estimatedTokens 之和 <= 18000 一组），每组一次 code_review_slice(reviewId, sliceIds=[...], shuffleSeed) 拉回；单个大切片才用 sliceId 单读。文件 ≤150 行时会附完整源码（diff 模式下的测试文件只给 hunk）；行号均为 1-based 闭区间。
 2. 从变更符号出发自主追线索：调 code_review_blast_radius(reviewId, sliceId 或 symbols) 查跨仓调用方；对可疑调用方再取其切片或用只读命令核对源码。不要等待指令，不要询问用户。
 3. 宽进严出的「宽进」：只要能写出具体失败路径（输入 → 代码路径 → 错误结果）就作为候选提交。
 4. 抑制噪音：纯风格/排版/命名偏好、注释拼写、编译器或 lint 已能捕获的告警、没有具体失败路径的建议，一律不提交。
-5. 提交候选：code_review_ledger(action="submit_candidates", reviewId, passId="{{PASS_ID}}", reviewerModel="{{REVIEWER_MODEL}}", findings=[...])。每条 finding：file（仓库相对路径，多仓时附 repo）、startLine/endLine（不得超过 headCommit 或快照行数）、title、category、severity（info|low|medium|high|critical）、description（失败场景）、evidence（引用的源码片段 + file:line）、suggestedFix。返回的 rejected[] 按 reason 修正后用同一 passId 重提（幂等）。
-6. 闭合覆盖：code_review_ledger(action="mark_coverage", reviewId, entries=[...])：每个 sliceId / partId 标 scanned；确实无法审查的标 skipped 并给非空 reason（binary / generated / unsupported_language）。分配给你的切片必须全部离开 pending。
-7. 不要 record_vote，不要 render_report。
+5. 收尾一次调用同时交候选 + 闭合覆盖（禁止拆成 submit_candidates + mark_coverage 两次）：code_review_ledger(action="submit_candidates", reviewId, passId="{{PASS_ID}}", reviewerModel="{{REVIEWER_MODEL}}", findings=[...], coverageEntries=[...])。每条 finding：file（仓库相对路径，多仓时附 repo）、startLine/endLine（不得超过 headCommit 或快照行数）、title、category、severity（info|low|medium|high|critical）、description（失败场景）、evidence（引用的源码片段 + file:line）、suggestedFix。coverageEntries：分配给你的每个 sliceId / partId 标 scanned；确实无法审查的标 skipped 并给非空 reason（binary / generated / unsupported_language）。返回的 rejected[] 按 reason 修正后用同一 passId 重提（幂等）；若 coverageEntries 报错则整批未落盘，修正后整批重提。
+6. 不要 record_vote / record_votes，不要 render_report。
 
 ## 返回给主 Agent
 - 提交结果：各 finding 的 title + findingId + accepted / merged / rejected 情况
-- mark_coverage 结果与当前 pending 数
-- 实际调用过的工具清单（slice / blast_radius / 只读命令）
+- coverageSummary（pending 必须为 0）
+- 实际调用过的工具清单（slice 批次 / blast_radius / 只读命令）
 ```
 
 ### Verifier 模板
@@ -221,7 +234,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 
 ## 工具调用方式（MCP 优先，无 MCP 回退 CLI）
 - 优先用宿主暴露的 code_review_* MCP 工具；没有则改用薄 CLI（与 MCP 共享同一台账与锁）：
-  node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_vote", "reviewId": "{{REVIEW_ID}}", "findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "...", "voterId": "{{VOTER_ID}}"}'
+  node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_votes", "reviewId": "{{REVIEW_ID}}", "voterId": "{{VOTER_ID}}", "votes": [{"findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "IMPACT", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "DEFENSES", "verdict": "FALSE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 7}, "rationale": "..."}]}'
   node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "render_report", "reviewId": "{{REVIEW_ID}}", "requireVerification": false}'  # 读取待验证清单，不改变状态
 
 ## 台账
@@ -230,16 +243,17 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 - effort={{EFFORT}}
 
 ## 工作流（三透镜对抗验证，独立于 Detector 的结论重新核验）
-对每个 findingId 分别投三票，每票都先亲自读到决定性代码：
+先把全部待验证 finding 逐一核完源码，再把全部票拼成一个 votes[] 一次提交：
 - REACHABILITY：decisiveLocation 所在代码在 headCommit / 快照下是否真实存在、是否可被触发（调用链是否可达、分支条件是否成立）。
 - IMPACT：若成立，实际影响是否与 severity 相称（数据丢失 / 安全 / 崩溃 / 行为回归 vs 仅理论 / 风格）。
 - DEFENSES：是否已有防御使其不成立（上游校验、异常捕获、测试覆盖、feature flag、默认关闭）——有则 FALSE_POSITIVE。
-每票调用 code_review_ledger(action="record_vote", reviewId, findingId, lens, verdict="TRUE_POSITIVE"|"FALSE_POSITIVE", decisiveLocation={repo?, file, line}, rationale, voterId="{{VOTER_ID}}")。decisiveLocation 必须是你核对过的 file:line；行号非法会被拒绝，不得照抄 Detector 的 evidence。
+每个 finding 产生三票 {findingId, lens, verdict="TRUE_POSITIVE"|"FALSE_POSITIVE", decisiveLocation={repo?, file, line}, rationale}，decisiveLocation 必须是你亲自核对过的 file:line（行号非法会被拒绝，不得照抄 Detector 的 evidence）。
+提交：code_review_ledger(action="record_votes", reviewId, voterId="{{VOTER_ID}}", votes=[...全部票...])——**一次调用投完，禁止逐条 record_vote 串行**；超过 100 条时按 100 条一批。响应 rejected[] 中的非法票按 reason 修正后用同一 action 重提（已入账的票不必重投；同 lens 重投只覆盖）。
 {{MAX_EFFORT_RULE}}
 不要新增 finding（新发现写入返回，由主 Agent 决定是否另开一路 Detector）；不要 mark_coverage。
 
 ## 返回给主 Agent
-每个 finding 的三票结论 + decisiveLocation + 一句 rationale；实际读过的文件与行号。
+record_votes 的 recorded / rejected 摘要：每个 finding 的三票结论 + decisiveLocation + 一句 rationale；实际读过的文件与行号。
 ```
 
 ## 跨 Harness 编排适配

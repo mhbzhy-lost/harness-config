@@ -29,6 +29,9 @@ import {
   MAX_MATCHES_PER_SYMBOL,
   MAX_SLICE_TOKENS,
   MIN_MATCHES_PER_SYMBOL,
+  MAX_BATCH_SLICE_IDS,
+  MAX_BATCH_SLICE_TOKENS,
+  MAX_RECORD_VOTES,
   MIN_SLICE_TOKENS,
   REVIEW_MODES,
   SLICE_FORMATS,
@@ -386,10 +389,18 @@ test("test_mcp_initialize_and_tools_list_schemas", { timeout: TEST_TIMEOUT_MS },
     assert.equal(inventory.annotations.readOnlyHint, false, "inventory 落盘台账，不是只读");
     assert.equal(inventory.annotations.idempotentHint, false, "每次 inventory 生成新 reviewId");
 
-    assert.deepEqual(slice.inputSchema.required, ["reviewId", "sliceId"]);
-    assert.deepEqual(Object.keys(slice.inputSchema.properties).sort(), ["format", "includeFullFileIfSmall", "reviewId", "shuffleSeed", "sliceId"]);
+    assert.deepEqual(slice.inputSchema.required, ["reviewId"]);
+    assert.deepEqual(Object.keys(slice.inputSchema.properties).sort(), ["format", "includeFullFileIfSmall", "maxTokens", "reviewId", "shuffleSeed", "sliceId", "sliceIds"]);
     assert.deepEqual(slice.inputSchema.properties.format.enum, [...SLICE_FORMATS]);
     assert.equal(slice.inputSchema.properties.includeFullFileIfSmall.type, "boolean");
+    // sliceId / sliceIds 至少提供一个（anyOf），sliceIds 1..8 项，maxTokens 限定在 MIN..MAX 切片预算内
+    assert.deepEqual(slice.inputSchema.anyOf.map((branch) => branch.required?.[0]).sort(), ["sliceId", "sliceIds"]);
+    assert.equal(slice.inputSchema.properties.sliceIds.type, "array");
+    assert.equal(slice.inputSchema.properties.sliceIds.minItems, 1);
+    assert.equal(slice.inputSchema.properties.sliceIds.maxItems, MAX_BATCH_SLICE_IDS);
+    assert.equal(slice.inputSchema.properties.sliceIds.items.type, "string");
+    assert.deepEqual(numericBounds(slice.inputSchema.properties.maxTokens, "maxTokens"), [MIN_SLICE_TOKENS, MAX_SLICE_TOKENS]);
+    assert.ok(slice.inputSchema.properties.maxTokens.description.includes(String(MAX_BATCH_SLICE_TOKENS)), "maxTokens 说明应写明默认总预算上限");
     assert.deepEqual(numericBounds(slice.inputSchema.properties.shuffleSeed, "shuffleSeed"), [0, 0xffffffff]);
     assert.match(slice.inputSchema.properties.reviewId.pattern, /\[A-Za-z0-9\]/);
     assert.equal(slice.annotations.readOnlyHint, true);
@@ -412,8 +423,8 @@ test("test_mcp_initialize_and_tools_list_schemas", { timeout: TEST_TIMEOUT_MS },
 
     assert.deepEqual(ledger.inputSchema.required, ["action", "reviewId"]);
     assert.deepEqual(Object.keys(ledger.inputSchema.properties).sort(), [
-      "action", "decisiveLocation", "entries", "findingId", "findings", "lens", "markResolvedInherited", "minSeverity", "passId", "rationale",
-      "requireVerification", "reviewId", "reviewerModel", "verdict", "voterId",
+      "action", "coverageEntries", "decisiveLocation", "entries", "findingId", "findings", "lens", "markResolvedInherited", "minSeverity", "passId", "rationale",
+      "requireVerification", "reviewId", "reviewerModel", "verdict", "voterId", "votes",
     ]);
     const props = ledger.inputSchema.properties;
     assert.deepEqual(props.action.enum, [...LEDGER_ACTIONS]);
@@ -431,12 +442,24 @@ test("test_mcp_initialize_and_tools_list_schemas", { timeout: TEST_TIMEOUT_MS },
     assert.deepEqual(Object.keys(props.decisiveLocation.properties).sort(), ["file", "line", "repo"]);
     assert.deepEqual(props.minSeverity.enum, [...FINDING_SEVERITIES]);
     assert.equal(props.requireVerification.type, "boolean");
+    // record_votes：votes 1..100 项，每项字段与 record_vote 一致；submit_candidates 可顺带 coverageEntries（与 mark_coverage 的 entries 同形）
+    assert.equal(props.votes.type, "array");
+    assert.equal(props.votes.minItems, 1);
+    assert.equal(props.votes.maxItems, MAX_RECORD_VOTES);
+    assert.deepEqual(props.votes.items.required, ["findingId", "lens", "verdict", "decisiveLocation", "rationale"]);
+    assert.deepEqual(Object.keys(props.votes.items.properties).sort(), ["decisiveLocation", "findingId", "lens", "rationale", "verdict", "voterId"]);
+    assert.deepEqual(props.votes.items.properties.lens.enum, [...VOTE_LENSES]);
+    assert.deepEqual(props.votes.items.properties.verdict.enum, [...VOTE_VERDICTS]);
+    assert.deepEqual([props.coverageEntries.type, props.coverageEntries.items], [props.entries.type, props.entries.items], "coverageEntries 条目与 mark_coverage 的 entries 同 schema");
+    assert.equal(props.coverageEntries.description.includes("submit_candidates"), true);
     // 按 action 的必填字段以 if/then 表达
     const conditional = new Map((ledger.inputSchema.allOf ?? []).map((rule) => [rule.if?.properties?.action?.const, rule.then?.required]));
     assert.deepEqual(conditional.get("mark_coverage"), ["entries"]);
     assert.deepEqual(conditional.get("submit_candidates"), ["passId", "findings"]);
     assert.deepEqual(conditional.get("record_vote"), ["findingId", "lens", "verdict", "decisiveLocation", "rationale"]);
+    assert.deepEqual(conditional.get("record_votes"), ["votes"]);
     assert.equal(conditional.get("render_report"), undefined);
+    assert.ok(LEDGER_ACTIONS.includes("record_vote") && LEDGER_ACTIONS.includes("record_votes"), "record_vote 保留且新增 record_votes");
     assert.equal(ledger.annotations.readOnlyHint, false);
     assert.equal(ledger.annotations.destructiveHint, false, "台账只写状态目录，不改动被审仓库");
 
@@ -862,13 +885,28 @@ test("test_mcp_rejects_invalid_args_and_unknown_tools_cleanly", { timeout: TEST_
       ["code_review_inventory", { mode: "diff" }, ["repoPath"], /必填/],
       ["code_review_inventory", {}, ["repoPath", "mode"], /必填/],
       ["code_review_inventory", undefined, ["repoPath", "mode"], /必填/],
-      ["code_review_slice", { reviewId: "r-x" }, ["sliceId"], /必填/],
+      ["code_review_slice", { reviewId: "r-x" }, [], /sliceId 或 sliceIds/],
+      ["code_review_slice", { reviewId: "r-x", sliceIds: [] }, ["sliceIds"], /至少 1 项/],
+      ["code_review_slice", { reviewId: "r-x", sliceIds: Array.from({ length: MAX_BATCH_SLICE_IDS + 1 }, (_, index) => `s-${index}`) }, ["sliceIds"], /最多 8 项/],
+      ["code_review_slice", { reviewId: "r-x", sliceIds: [1] }, ["sliceIds[0]"], /string.*number/],
+      ["code_review_slice", { reviewId: "r-x", sliceId: "s", sliceIds: ["s", ""] }, ["sliceIds[1]"], /minLength|长度/],
+      ["code_review_slice", { reviewId: "r-x", sliceId: "s", maxTokens: MIN_SLICE_TOKENS - 1 }, ["maxTokens"], /4000\.\.48000/],
+      ["code_review_slice", { reviewId: "r-x", sliceId: "s", maxTokens: MAX_SLICE_TOKENS + 1 }, ["maxTokens"], /4000\.\.48000/],
       ["code_review_blast_radius", { reviewId: "r-x" }, [], /sliceId 或 symbols/],
       ["code_review_ledger", { reviewId: "r-x" }, ["action"], /必填/],
       // 按 action 的必填字段（if/then）
       ["code_review_ledger", { action: "mark_coverage", reviewId: "r-x" }, ["entries"], /action=mark_coverage/],
       ["code_review_ledger", { action: "submit_candidates", reviewId: "r-x" }, ["passId", "findings"], /action=submit_candidates/],
       ["code_review_ledger", { action: "record_vote", reviewId: "r-x", lens: "IMPACT" }, ["findingId", "verdict", "decisiveLocation", "rationale"], /action=record_vote/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x" }, ["votes"], /action=record_votes/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: [] }, ["votes"], /至少 1 项/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: Array.from({ length: MAX_RECORD_VOTES + 1 }, () => ({ ...validVote, action: undefined, reviewId: undefined })) }, ["votes"], /最多 100 项/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: [{ ...validVote, action: undefined, reviewId: undefined, lens: "STYLE" }] }, ["votes[0].lens"], /REACHABILITY \/ IMPACT \/ DEFENSES/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: [{ ...validVote, action: undefined, reviewId: undefined, decisiveLocation: undefined, rationale: undefined }] }, ["votes[0].decisiveLocation", "votes[0].rationale"], /必填/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: [{ ...validVote, action: undefined, reviewId: undefined, verdict: undefined, voter: "x" }] }, ["votes[0].verdict", "votes[0].voter"], /必填[\s\S]*未知属性|未知属性[\s\S]*必填/],
+      ["code_review_ledger", { action: "record_votes", reviewId: "r-x", votes: ["REACHABILITY"] }, ["votes[0]"], /object.*string/],
+      ["code_review_ledger", { action: "submit_candidates", reviewId: "r-x", passId: "p", findings: [], coverageEntries: [{ target: "a.ts", status: "maybe" }] }, ["coverageEntries[0].status"], /scanned \/ skipped/],
+      ["code_review_ledger", { action: "submit_candidates", reviewId: "r-x", passId: "p", findings: [], coverageEntries: "a.ts" }, ["coverageEntries"], /array.*string/],
       // 越界数值
       ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: 100 }, ["maxSliceTokens"], /4000\.\.48000/],
       ["code_review_inventory", { ...inventoryArgs, maxSliceTokens: 48001 }, ["maxSliceTokens"], /4000\.\.48000/],
@@ -884,7 +922,7 @@ test("test_mcp_rejects_invalid_args_and_unknown_tools_cleanly", { timeout: TEST_
       ["code_review_inventory", { ...inventoryArgs, mode: "full" }, ["mode"], /diff \/ audit/],
       ["code_review_inventory", { ...inventoryArgs, effort: "ultra" }, ["effort"], /low \/ medium \/ high \/ max/],
       ["code_review_slice", { reviewId: "r-x", sliceId: "s", format: "diff" }, ["format"], /diff_ast \/ skeleton \/ full/],
-      ["code_review_ledger", { action: "delete_everything", reviewId: "r-x" }, ["action"], /mark_coverage \/ submit_candidates \/ record_vote \/ render_report/],
+      ["code_review_ledger", { action: "delete_everything", reviewId: "r-x" }, ["action"], /mark_coverage \/ submit_candidates \/ record_vote \/ record_votes \/ render_report/],
       ["code_review_ledger", { ...validVote, lens: "STYLE" }, ["lens"], /REACHABILITY \/ IMPACT \/ DEFENSES/],
       ["code_review_ledger", { ...validVote, verdict: "MAYBE" }, ["verdict"], /TRUE_POSITIVE \/ FALSE_POSITIVE/],
       ["code_review_ledger", { action: "mark_coverage", reviewId: "r-x", entries: [{ target: "a.ts", status: "done" }] }, ["entries[0].status"], /scanned \/ skipped/],
@@ -965,6 +1003,131 @@ test("test_mcp_rejects_invalid_args_and_unknown_tools_cleanly", { timeout: TEST_
 
     assert.ok(client.alive());
     assert.equal(client.stderr, "", `入参错误只应产生结构化 isError，不应输出到 stderr:\n${client.stderr}`);
+  } finally {
+    await client.close();
+  }
+});
+
+// ---- 4. 批量原语：sliceIds 一次读多切片、submit_candidates 顺带 coverageEntries、record_votes 一次投全部透镜 ----
+
+test("test_mcp_batch_primitives_sliceIds_coverageEntries_and_record_votes_cut_turns", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  const stateDir = makeTempDir(t, "cr-server-state-batch-");
+  const repo = initRepo(makeTempDir(t, "cr-server-repo-batch-"));
+  const files = ["pricing.ts", "cart.ts", "shipping.ts", "promo.ts"];
+  const source = (name) => `${Array.from({ length: 300 }, (_, index) => `export const ${name}${index + 1} = ${index + 1};`).join("\n")}\n`;
+  // 每 5 行改 1 行：AST 扩展块覆盖整个文件，每个文件都超过 MIN_SLICE_TOKENS → 各成一个切片
+  const mutateEvery = (text) => text.replace(/= (\d+);/g, (match, value) => (Number(value) % 5 === 0 ? `= ${Number(value) * 10};` : match));
+  for (const name of files) write(repo, name, source(name.split(".")[0]));
+  commitAll(repo, "chore: 基线");
+  for (const name of files) write(repo, name, mutateEvery(source(name.split(".")[0])));
+
+  const client = await startServer(t, { stateDir });
+  try {
+    await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cr-batch", version: "0" } });
+    await client.notify("notifications/initialized", {});
+
+    // ① 批量读切片：一次调用取回全部切片，总输出受 maxTokens 预算保护，content.text 为分节 Markdown
+    const inventory = (await client.callTool("code_review_inventory", { repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS })).structuredContent;
+    assert.ok(inventory.slices.length >= 2, `应装成多个切片（实际 ${inventory.slices.length}）`);
+    const reviewId = inventory.reviewId;
+    const sliceIds = inventory.slices.map((slice) => slice.sliceId);
+    const batch = await client.callTool("code_review_slice", { reviewId, sliceIds, shuffleSeed: 42 });
+    assert.equal(batch.isError, undefined, batch.content[0].text.slice(0, 500));
+    const data = batch.structuredContent;
+    assert.equal(data.reviewId, reviewId);
+    assert.deepEqual(data.sliceIds, sliceIds);
+    assert.equal(data.slices.length, sliceIds.length);
+    assert.equal(data.shuffleSeed, 42);
+    assert.equal(data.maxTokens, Math.min(MAX_SLICE_TOKENS, MIN_SLICE_TOKENS * 2, MAX_BATCH_SLICE_TOKENS));
+    assert.equal(data.maxTokens, MAX_BATCH_SLICE_TOKENS - 10000, "默认 maxSliceTokens=4000 → 总预算 8000");
+    assert.ok(data.estimatedTokens <= data.maxTokens);
+    assert.equal(data.truncated, true, "4 个 MIN 切片超过 8000 总预算，必须被截断保护");
+    const text = batch.content[0].text;
+    assert.match(text, /^# code_review_slice/m);
+    for (const slice of data.slices) {
+      assert.ok(text.includes(`\`${slice.sliceId}\``), `Markdown 应分节并附 sliceId ${slice.sliceId}`);
+      assert.ok(text.includes(slice.coverageTargets[0]), "Markdown 应附各切片的 coverageTargets");
+    }
+    assert.equal((text.match(/^## /gm) ?? []).length, sliceIds.length + 1, "每个切片一个分节 + 截断说明一节");
+    assert.match(text, /截断|预算/);
+    // 单 sliceId 100% 兼容：structuredContent 仍是单个 SliceResult（无 slices 键）
+    const single = (await client.callTool("code_review_slice", { reviewId, sliceId: sliceIds[0], shuffleSeed: 42 })).structuredContent;
+    assert.equal(single.sliceId, sliceIds[0]);
+    assert.equal("slices" in single, false);
+    assert.equal("maxTokens" in single, false, "单切片不附带批量预算字段");
+    assert.deepEqual(single, data.slices[0] , "未截断的首个切片与单独读取一致");
+    // 同时给 sliceId 与 sliceIds：结构化 TOOL_ERROR，进程存活
+    const both = await client.callTool("code_review_slice", { reviewId, sliceId: sliceIds[0], sliceIds: [sliceIds[0]] });
+    expectErrorCode(both, { code: "TOOL_ERROR", tool: "code_review_slice", message: /sliceId 与 sliceIds|只能提供一个/ });
+
+    // ② Detector 收尾：一次 submit_candidates 同时交候选 + 闭合全部覆盖
+    const finding = (file, line) => ({ file, startLine: line, endLine: line, title: `${file} 第 ${line} 行常量被改为 100`, category: "correctness", severity: "high", description: "常量被改动", evidence: `${file}:${line}` });
+    const submitted = (
+      await client.callTool("code_review_ledger", {
+        action: "submit_candidates",
+        reviewId,
+        passId: "p1-batch",
+        findings: [finding("pricing.ts", 1), finding("cart.ts", 2)],
+        coverageEntries: sliceIds.map((sliceId) => ({ target: sliceId, status: "scanned" })),
+      })
+    ).structuredContent;
+    assert.equal(submitted.action, "submit_candidates");
+    assert.equal(submitted.accepted.length, 2);
+    assert.deepEqual(Object.keys(submitted).sort(), ["accepted", "action", "coverageSummary", "merged", "rejected"], "传了 coverageEntries 时响应附 coverageSummary");
+    assert.deepEqual(submitted.coverageSummary, { total: inventory.coverage.total, scanned: inventory.coverage.total, skipped: 0, pending: 0, pendingTargets: [] });
+    const [f1, f2] = submitted.accepted.map((item) => item.findingId);
+    // 非法 coverageEntries → 整批 TOOL_ERROR，候选不落盘
+    const badCoverage = await client.callTool("code_review_ledger", {
+      action: "submit_candidates",
+      reviewId,
+      passId: "p2-batch",
+      findings: [finding("shipping.ts", 3)],
+      coverageEntries: [{ target: sliceIds[0], status: "scanned" }, { target: "no-such", status: "scanned" }],
+    });
+    expectErrorCode(badCoverage, { code: "TOOL_ERROR", tool: "code_review_ledger", message: /未知 coverage target: no-such/ });
+    let report = (await client.callTool("code_review_ledger", { action: "render_report", reviewId })).structuredContent;
+    assert.equal(report.unverifiedFindings.length + report.verifiedFindings.length, 2, "被拒批次的候选不得落盘");
+
+    // ③ Verifier：一次 record_votes 投满全部透镜，单条非法票进 rejected 不阻断其他票，voterId 由顶层继承
+    const votes = [
+      { findingId: f1, lens: "REACHABILITY", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 1 }, rationale: "调用方可达" },
+      { findingId: f1, lens: "IMPACT", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 1 }, rationale: "影响价格" },
+      { findingId: f1, lens: "DEFENSES", verdict: "FALSE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 9999 }, rationale: "越界票" },
+      { findingId: f2, lens: "REACHABILITY", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "cart.ts", line: 2 }, rationale: "调用方可达", voterId: "explicit-voter" },
+    ];
+    const voted = (await client.callTool("code_review_ledger", { action: "record_votes", reviewId, voterId: "verifier-batch", votes })).structuredContent;
+    assert.equal(voted.action, "record_votes");
+    assert.deepEqual(Object.keys(voted).sort(), ["action", "recorded", "rejected"], "record_votes 不回传 state");
+    assert.deepEqual(
+      voted.recorded.map((item) => [item.findingId, item.lens, item.verdict, item.revision, item.totalVotes, item.tpVotes, item.fpVotes, item.verificationStatus, item.confidence]),
+      [
+        [f1, "REACHABILITY", "TRUE_POSITIVE", 1, 1, 1, 0, "unverified", "unverified"],
+        [f1, "IMPACT", "TRUE_POSITIVE", 1, 2, 2, 0, "verified", "medium"],
+        [f2, "REACHABILITY", "TRUE_POSITIVE", 1, 1, 1, 0, "unverified", "unverified"],
+      ],
+    );
+    assert.equal(voted.rejected.length, 1);
+    assert.deepEqual([voted.rejected[0].index, voted.rejected[0].findingId, voted.rejected[0].lens], [2, f1, "DEFENSES"]);
+    assert.match(voted.rejected[0].reason, /行号越界/);
+    const state = JSON.parse(readFileSync(join(stateDir, `${reviewId}.json`), "utf8"));
+    const stored = (id) => state.findings.find((item) => item.findingId === id);
+    assert.equal(stored(f1).votes.REACHABILITY.voterId, "verifier-batch", "缺省继承顶层 voterId");
+    assert.equal(stored(f2).votes.REACHABILITY.voterId, "explicit-voter");
+    assert.equal(stored(f1).votes.DEFENSES, undefined);
+    // 单票 record_vote 仍可用并与批量互通：补第三票 → f1 三透镜 2/3 TP → verified medium
+    const third = (await client.callTool("code_review_ledger", { action: "record_vote", reviewId, findingId: f1, lens: "DEFENSES", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 1 }, rationale: "无防线", voterId: "v3" })).structuredContent;
+    assert.deepEqual([third.totalVotes, third.tpVotes, third.verificationStatus, third.confidence], [3, 3, "verified", "high"]);
+
+    // ④ 收口：覆盖已全部闭合，报告无 INCOMPLETE_COVERAGE
+    report = (await client.callTool("code_review_ledger", { action: "render_report", reviewId })).structuredContent;
+    assert.deepEqual([report.coverage.pending, report.coverage.scanned, report.coverage.total], [0, inventory.coverage.total, inventory.coverage.total]);
+    assert.ok(!report.markdown.includes("INCOMPLETE_COVERAGE"));
+    assert.deepEqual([report.verifiedFindings.length, report.unverifiedFindings.length], [1, 1]);
+    // verifier-batch 一个人投了 f1 的两个透镜 → 照常触发单投票者警告（批量接口不绕过透镜独立性检查）
+    assert.equal(report.singleVoterWarnings.length, 1, JSON.stringify(report.singleVoterWarnings));
+    assert.match(report.singleVoterWarnings[0], /verifier-batch.*2 个透镜/);
+    assert.ok(client.alive());
+    assert.equal(client.stderr, "", `批量原语不应产生 stderr 噪声:\n${client.stderr}`);
   } finally {
     await client.close();
   }

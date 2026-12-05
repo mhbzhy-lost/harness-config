@@ -10,6 +10,8 @@
  *   node <plugin_root>/src/cli.ts <tool> [--json '<json>' | --json-file <path>] [--raw-json]
  *   未传 --json / --json-file 且 stdin 非 TTY 时，从 stdin 读取 JSON（允许尾行无换行；为空视为 `{}`）。
  * 工具名支持短别名（inventory / slice / blast-radius / blast_radius / ledger）与完整名（code_review_*）。
+ * 批量原语与 MCP 完全一致：`slice` 可传 `sliceIds` 一次读多个切片；`ledger` 的 `submit_candidates` 可顺带 `coverageEntries`，
+ * `record_votes` 可一次提交全部三透镜投票（Verifier 禁止逐条 `record_vote` 串行）。
  * 输出：成功时把 `result.content[0].text`（`--raw-json` 时为 `JSON.stringify(result.structuredContent)`）写到 stdout 并退出 0；
  *      参数错误或 `result.isError` 时把错误信息写到 stderr 并退出 1。stdout 只承载结果，不输出诊断。
  *
@@ -39,6 +41,11 @@ const USAGE = [
   "",
   "工具（短别名 → MCP 工具名；完整名 code_review_* 同样可用）：",
   ...Object.entries(ALIASES).map(([alias, name]) => `  ${alias.padEnd(14)} → ${name}`),
+  "",
+  "批量原语（压缩轮次，推荐）：",
+  "  slice   --json '{\"reviewId\":\"r-...\",\"sliceIds\":[\"slice-1\",\"slice-2\"]}'   一次读多个切片（可选 maxTokens 总预算）",
+  "  ledger  --json '{\"action\":\"submit_candidates\",...,\"coverageEntries\":[{\"target\":\"slice-1\",\"status\":\"scanned\"}]}'   候选 + 覆盖闭合一次完成",
+  "  ledger  --json '{\"action\":\"record_votes\",\"reviewId\":\"r-...\",\"voterId\":\"v\",\"votes\":[{\"findingId\":\"F-...\",\"lens\":\"IMPACT\",\"verdict\":\"TRUE_POSITIVE\",\"decisiveLocation\":{\"file\":\"a.ts\",\"line\":1},\"rationale\":\"...\"}]}'   一次批量投票",
   "",
   "选项：",
   "  --json <json>      直接给出参数 JSON（单引号包裹，避免 shell 展开）",

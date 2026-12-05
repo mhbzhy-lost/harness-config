@@ -12,7 +12,11 @@
  *   （deleted 文件走 `baseRef` 下的 `oldFileRef`）为准；非 git 关联仓回退到经 `assertPathWithinRepos` 校验的磁盘文件。
  * - 确定性去重：同文件（canonicalFileKey）+ 行区间重叠或间距 <= DEDUP_LINE_GAP + 归一化标题 token Jaccard >= DEDUP_TITLE_JACCARD
  *   且 category 相同；或同文件 + 行区间间距 <= DEDUP_HIGH_SIMILARITY_LINE_GAP + 标题 Jaccard >= DEDUP_HIGH_SIMILARITY_JACCARD
- *   （不要求 category 相同，解决仅类别命名不同的逐字同标题漏合并）。同 passId 重复提交幂等（状态文件字节级不变）。
+ *   （不要求 category 相同，解决仅类别命名不同的逐字同标题漏合并）。不同 passId 的候选额外放宽：行距 <= 25 时 Jaccard 门槛降为
+ *   DEDUP_CROSS_PASS_JACCARD，行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享 >= 1 个完整代码标识符（驼峰 / 下划线 / 点号复合标识符）即合并；
+ *   同 passId 保持严格门槛。同 passId 重复提交幂等（状态文件字节级不变）。
+ * - 批量接口：`record_votes` 在单次锁内逐条校验并写入全部合法票（非法票进 rejected，整批一次 revision）；`submit_candidates` 可顺带
+ *   `coverageEntries` 与候选同锁写入（先候选后覆盖，任一条非法整批不落盘）。
  * - 三透镜投票状态机：0/1 票 → unverified；2/2 或 2/3 TP → verified 且封顶 medium；3/3 → verified high；
  *   totalVotes >= 2 且 tpVotes < 2 → rejected_false_positive。同一非空 voterId 投满多个透镜产生 `singleVoterWarnings`。
  * - 覆盖率：`skipped` 必须带 reason；`markCoverage` 后按 coverage[] 实时回写 `files[].coverageStatus`；
@@ -69,6 +73,8 @@ import type {
   VoteVerdict,
 } from "./types.ts";
 import {
+  DEDUP_CROSS_PASS_JACCARD,
+  DEDUP_CROSS_PASS_LINE_GAP,
   DEDUP_HIGH_SIMILARITY_JACCARD,
   DEDUP_HIGH_SIMILARITY_LINE_GAP,
   DEDUP_LINE_GAP,
@@ -78,6 +84,7 @@ import {
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_SCHEMA_VERSION,
+  MAX_RECORD_VOTES,
   REVIEW_MODES,
   VOTE_LENSES,
   VOTE_VERDICTS,
@@ -137,6 +144,8 @@ export interface SubmitCandidatesInput {
   passId: string;
   reviewerModel?: string;
   findings: CandidateFindingInput[];
+  /** 可选：与候选在同一次锁内顺带标记的 coverage 条目（与 mark_coverage 的 entries 同形）；任意一条非法则整批报错且不落盘。 */
+  coverageEntries?: MarkCoverageEntry[];
 }
 
 export interface SubmitCandidatesResult {
@@ -144,6 +153,8 @@ export interface SubmitCandidatesResult {
   merged: string[];
   /** 被拒候选：`index` 为 findings[] 下标，`file` 为入参原文（可能为空串），`reason` 为拒因。 */
   rejected: Array<{ index: number; file: string; reason: string }>;
+  /** 仅当入参提供了非空 coverageEntries 时附带的覆盖率汇总。 */
+  coverageSummary?: CoverageSummary;
   state: LedgerState;
 }
 
@@ -154,6 +165,36 @@ export interface RecordVoteInput {
   decisiveLocation: DecisiveLocationInput;
   rationale: string;
   voterId?: string;
+}
+
+/** record_votes 的单条投票：字段与 record_vote 一致，`voterId` 缺省时继承顶层默认。 */
+export type RecordVotesEntry = RecordVoteInput;
+
+export interface RecordVotesInput {
+  /** 1..MAX_RECORD_VOTES 项。 */
+  votes: RecordVotesEntry[];
+  /** 顶层默认投票者标识，票级 voterId 缺省时继承。 */
+  voterId?: string;
+}
+
+/** 单条投票入账后的紧凑摘要（record_vote 与 record_votes 共用）。 */
+export interface RecordVoteSummary {
+  findingId: string;
+  lens: VoteLens;
+  verdict: VoteVerdict;
+  revision: number;
+  totalVotes: number;
+  tpVotes: number;
+  fpVotes: number;
+  verificationStatus: VerificationStatus;
+  confidence: ConfidenceLevel;
+}
+
+export interface RecordVotesResult {
+  /** 已入账的投票（按入参顺序）。 */
+  recorded: RecordVoteSummary[];
+  /** 非法票：`index` 为 votes[] 下标，不阻断同批其他合法票。 */
+  rejected: Array<{ index: number; findingId: string; lens: string; reason: string }>;
 }
 
 export interface InheritedResolutionInput {
@@ -850,28 +891,34 @@ function syncFileCoverageStatus(state: LedgerState): boolean {
   return changed;
 }
 
+/** 在已持锁的 state 上应用一组 coverage 标记（不 commit、不 persist）；任一 target 未知即抛错，调用方据此放弃整批写入。 */
+function applyCoverageMarks(state: LedgerState, marks: readonly NormalizedCoverageMark[]): boolean {
+  const now = nowIso();
+  let changed = false;
+  const touched = new Set<CoverageEntry>();
+  for (const mark of marks) {
+    for (const entry of resolveCoverageTargets(state, mark)) {
+      if (touched.has(entry)) continue;
+      touched.add(entry);
+      const nextReason = mark.status === "skipped" ? mark.reason : undefined;
+      if (entry.status === mark.status && (entry.reason ?? undefined) === nextReason) continue;
+      entry.status = mark.status;
+      if (nextReason) entry.reason = nextReason;
+      else delete entry.reason;
+      entry.updatedAt = now;
+      changed = true;
+    }
+  }
+  if (changed && syncFileCoverageStatus(state)) changed = true;
+  return changed;
+}
+
 export async function markCoverage(reviewId: string, entries: MarkCoverageEntry[]): Promise<MarkCoverageResult> {
   assertValidReviewId(reviewId);
   if (!Array.isArray(entries)) throw new Error("entries 必须是数组");
   const marks = entries.map(validateCoverageMark);
   return withReviewLock(reviewId, (state) => {
-    const now = nowIso();
-    let changed = false;
-    const touched = new Set<CoverageEntry>();
-    for (const mark of marks) {
-      for (const entry of resolveCoverageTargets(state, mark)) {
-        if (touched.has(entry)) continue;
-        touched.add(entry);
-        const nextReason = mark.status === "skipped" ? mark.reason : undefined;
-        if (entry.status === mark.status && (entry.reason ?? undefined) === nextReason) continue;
-        entry.status = mark.status;
-        if (nextReason) entry.reason = nextReason;
-        else delete entry.reason;
-        entry.updatedAt = now;
-        changed = true;
-      }
-    }
-    if (changed && syncFileCoverageStatus(state)) changed = true;
+    const changed = applyCoverageMarks(state, marks);
     if (changed) commitMutation(state);
     return { result: { summary: summarizeCoverage(state.coverage), state, changed }, persist: changed };
   });
@@ -881,17 +928,67 @@ export async function markCoverage(reviewId: string, entries: MarkCoverageEntry[
 // candidate 去重与入账
 // ---------------------------------------------------------------------------
 
-/** 归一化标题 token：拉丁 / 数字按词，CJK 连续段按字符二元组（兼容中英文混排标题）。 */
-function titleTokens(title: string): Set<string> {
-  const text = title.normalize("NFKC").toLowerCase();
+/** 归一化标题 token：CJK 连续段按字符二元组；拉丁 / 数字 / 下划线 / 点号组成的运行同时保留完整标识符与拆词。 */
+interface TitleTokens {
+  /** 参与 Jaccard 的全部 token（完整标识符 + 拆词 + CJK bigram）。 */
+  tokens: Set<string>;
+  /** >= 4 字符且含驼峰边界 / 下划线 / 点号的完整代码标识符（小写），用于跨 pass 共享标识符判定。 */
+  identifiers: Set<string>;
+}
+
+const IDENTIFIER_PATTERN = /[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*/g;
+const LOWER_DIGIT = /[a-z0-9]/;
+const UPPER = /[A-Z]/;
+const LOWER = /[a-z]/;
+
+/** 按下划线 / 点号与驼峰边界（aB、HTTPServer、a2）拆分标识符，保留原始大小写。 */
+function splitIdentifierWords(raw: string): string[] {
+  const words: string[] = [];
+  for (const segment of raw.split(/[._]/)) {
+    let start = 0;
+    for (let index = 1; index < segment.length; index += 1) {
+      const prev = segment[index - 1];
+      const cur = segment[index];
+      const next = segment[index + 1] ?? "";
+      const boundary = (LOWER_DIGIT.test(prev) && UPPER.test(cur)) || (UPPER.test(prev) && UPPER.test(cur) && LOWER.test(next));
+      if (boundary) {
+        words.push(segment.slice(start, index));
+        start = index;
+      }
+    }
+    if (start < segment.length) words.push(segment.slice(start));
+  }
+  return words.filter((word) => word !== "");
+}
+
+function titleTokens(title: string): TitleTokens {
+  const text = title.normalize("NFKC");
   const tokens = new Set<string>();
-  for (const match of text.matchAll(/[a-z0-9_]+/g)) tokens.add(match[0]);
+  const identifiers = new Set<string>();
+  const markIdentifier = (raw: string): boolean => {
+    const words = splitIdentifierWords(raw);
+    const compound = words.length > 1 || raw.includes("_") || raw.includes(".");
+    const whole = raw.toLowerCase();
+    if (compound && whole.length >= 4) identifiers.add(whole);
+    for (const word of words) {
+      const lower = word.toLowerCase();
+      if (lower !== whole) tokens.add(lower);
+    }
+    return compound;
+  };
+  for (const match of text.matchAll(IDENTIFIER_PATTERN)) {
+    const raw = match[0];
+    tokens.add(raw.toLowerCase());
+    if (!markIdentifier(raw)) continue;
+    // 点号分段（如 LAYOUT_SPECS.starter 中的 LAYOUT_SPECS）也视为可共享的完整标识符
+    for (const segment of raw.split(".")) if (segment !== raw) markIdentifier(segment);
+  }
   for (const match of text.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu)) {
     const run = match[0];
     if (run.length === 1) tokens.add(run);
     for (let index = 0; index + 1 < run.length; index += 1) tokens.add(run.slice(index, index + 2));
   }
-  return tokens;
+  return { tokens, identifiers };
 }
 
 function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
@@ -900,6 +997,11 @@ function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   let intersection = 0;
   for (const token of a) if (b.has(token)) intersection += 1;
   return intersection / (a.size + b.size - intersection);
+}
+
+function sharesIdentifier(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const identifier of a) if (b.has(identifier)) return true;
+  return false;
 }
 
 /** 两个闭区间的行间距：重叠或相邻为 0。 */
@@ -913,15 +1015,22 @@ function normalizeCategory(category: string): string {
   return category.trim().toLowerCase();
 }
 
-function isDuplicateOf(existing: StoredFinding, ref: FileRef, category: string, startLine: number, endLine: number, tokens: ReadonlySet<string>): boolean {
+/**
+ * 确定性去重：
+ * - 规则 1（所有 pass，严格）：同文件 + 同 category + 行距 <= DEDUP_LINE_GAP + 标题 Jaccard >= DEDUP_TITLE_JACCARD；
+ * - 规则 2（所有 pass）：行距 <= DEDUP_HIGH_SIMILARITY_LINE_GAP + 标题高度相似（不要求 category）；跨 pass 门槛放宽到 DEDUP_CROSS_PASS_JACCARD；
+ * - 规则 3（仅不同 passId）：行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享至少 1 个完整代码标识符。
+ * 同 pass 保留严格门槛，避免同一 pass 故意报的同位置不同缺陷被误合并。
+ */
+function isDuplicateOf(existing: StoredFinding, ref: FileRef, category: string, startLine: number, endLine: number, tokens: TitleTokens, passId: string): boolean {
   if (canonicalFileKey(existing.fileRef) !== canonicalFileKey(ref)) return false;
   const gap = intervalGap(existing.startLine, existing.endLine, startLine, endLine);
-  const similarity = jaccard(titleTokens(existing.title), tokens);
-  // 规则 1：同 category + 相邻行 + 标题相近；规则 2：标题高度相似（如逐字相同）+ 行距 <= 25，不要求 category 命名一致
-  return (
-    (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) ||
-    (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= DEDUP_HIGH_SIMILARITY_JACCARD)
-  );
+  const existingTokens = titleTokens(existing.title);
+  const similarity = jaccard(existingTokens.tokens, tokens.tokens);
+  if (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) return true;
+  const crossPass = !existing.reportedByPasses.includes(passId);
+  if (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= (crossPass ? DEDUP_CROSS_PASS_JACCARD : DEDUP_HIGH_SIMILARITY_JACCARD)) return true;
+  return crossPass && gap <= DEDUP_CROSS_PASS_LINE_GAP && sharesIdentifier(existingTokens.identifiers, tokens.identifiers);
 }
 
 function allocateFindingId(state: LedgerState, ref: FileRef, category: string, startLine: number, endLine: number, title: string): string {
@@ -978,7 +1087,7 @@ function ingestCandidate(
   const category = raw.category.trim();
   const tokens = titleTokens(raw.title);
   const now = nowIso();
-  const match = state.findings.find((existing) => isDuplicateOf(existing, ref, category, startLine, endLine as number, tokens));
+  const match = state.findings.find((existing) => isDuplicateOf(existing, ref, category, startLine, endLine as number, tokens, context.passId));
   if (match) {
     let changed = false;
     if (!match.reportedByPasses.includes(context.passId)) {
@@ -1058,6 +1167,9 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
   const reviewerModel = normalizeOptionalString(input.reviewerModel, "reviewerModel");
   const context = { passId, ...(reviewerModel ? { reviewerModel } : {}) };
   const findings = [...input.findings] as CandidateFindingInput[];
+  // coverageEntries 形态校验在锁外完成；target 解析在锁内进行，任一条未知即抛错 → 整批（含候选）不落盘
+  if (input.coverageEntries !== undefined && !Array.isArray(input.coverageEntries)) throw new Error("coverageEntries 必须是数组");
+  const coverageMarks = ((input.coverageEntries ?? []) as MarkCoverageEntry[]).map(validateCoverageMark);
   return withReviewLock(reviewId, (state) => {
     const accepted: StoredFinding[] = [];
     const merged: string[] = [];
@@ -1076,8 +1188,14 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
       }
     });
     changed = recordRejections(state, passId, rejected) || changed;
+    let coverageChanged = false;
+    if (coverageMarks.length > 0) coverageChanged = applyCoverageMarks(state, coverageMarks);
+    changed = changed || coverageChanged;
     if (changed) commitMutation(state);
-    return { result: { accepted, merged, rejected, state }, persist: changed };
+    return {
+      result: { accepted, merged, rejected, ...(coverageMarks.length > 0 ? { coverageSummary: summarizeCoverage(state.coverage) } : {}), state },
+      persist: changed,
+    };
   });
 }
 
@@ -1106,44 +1224,120 @@ function deriveVerification(finding: StoredFinding): { verificationStatus: Verif
   return { verificationStatus: "rejected_false_positive", confidence: "low" };
 }
 
-export async function recordVote(reviewId: string, input: RecordVoteInput): Promise<StoredFinding> {
-  assertValidReviewId(reviewId);
-  if (!input || typeof input !== "object") throw new Error("recordVote 入参不能为空");
+/** 投票入参的形态校验（不触碰台账）：任何字段非法都抛错，record_vote 直接外抛，record_votes 转为 rejected。 */
+interface NormalizedVote {
+  findingId: string;
+  lens: VoteLens;
+  verdict: VoteVerdict;
+  decisiveLocation: DecisiveLocationInput;
+  rationale: string;
+  voterId?: string;
+}
+
+function validateVoteInput(input: RecordVoteInput, defaultVoterId?: string): NormalizedVote {
+  if (!input || typeof input !== "object") throw new Error("vote 必须是对象");
   const findingId = assertNonEmptyString(input.findingId, "findingId");
   if (!VOTE_LENSES.includes(input.lens)) throw new Error(`lens 非法: ${String(input.lens)}（仅允许 ${VOTE_LENSES.join(" / ")}）`);
   if (!VOTE_VERDICTS.includes(input.verdict)) throw new Error(`verdict 非法: ${String(input.verdict)}（仅允许 ${VOTE_VERDICTS.join(" / ")}）`);
   const rationale = assertNonEmptyString(input.rationale, "rationale");
-  const voterId = normalizeOptionalString(input.voterId, "voterId");
+  const voterId = normalizeOptionalString(input.voterId, "voterId") ?? defaultVoterId;
   if (!input.decisiveLocation || typeof input.decisiveLocation !== "object") throw new Error("decisiveLocation 不能为空");
   const line = input.decisiveLocation.line;
   if (!Number.isInteger(line) || (line as number) < 1) throw new Error(`decisiveLocation 行号非法: ${String(line)}（须为 >= 1 的整数）`);
+  return {
+    findingId,
+    lens: input.lens,
+    verdict: input.verdict,
+    decisiveLocation: input.decisiveLocation,
+    rationale,
+    ...(voterId ? { voterId } : {}),
+  };
+}
+
+/** 在已持锁的 state 上写入一票（finding 不存在 / 行号越界抛错）；不 commit，由调用方决定提交次数。返回更新后的 finding。 */
+function applyVoteToState(state: LedgerState, vote: NormalizedVote): StoredFinding {
+  const finding = state.findings.find((item) => item.findingId === vote.findingId);
+  if (!finding) throw new Error(`finding 不存在: ${vote.findingId}`);
+  const ref = resolveRegisteredFileRef(state, { repo: vote.decisiveLocation.repo, file: vote.decisiveLocation.file });
+  const lineCount = lookupLineCount(state, ref);
+  if (lineCount === null) throw new Error(`无法确定 decisiveLocation 文件行数: ${canonicalFileKey(ref)}`);
+  const line = vote.decisiveLocation.line as number;
+  if (line > Math.max(1, lineCount)) {
+    throw new Error(`decisiveLocation 行号越界: ${line} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
+  }
+  finding.votes ??= {};
+  const previous = finding.votes[vote.lens];
+  const record: VoteRecord = {
+    lens: vote.lens,
+    verdict: vote.verdict,
+    decisiveLocation: { fileRef: ref, line },
+    rationale: vote.rationale,
+    ...(vote.voterId ? { voterId: vote.voterId } : {}),
+    recordedAt: nowIso(),
+    revision: (previous?.revision ?? 0) + 1,
+  };
+  finding.votes[vote.lens] = record;
+  const derived = deriveVerification(finding);
+  finding.verificationStatus = derived.verificationStatus;
+  finding.confidence = derived.confidence;
+  finding.updatedAt = nowIso();
+  return finding;
+}
+
+/** 投票后的紧凑摘要：与 record_vote 的 MCP 响应同形；仅可在该 lens 已有投票记录后调用。 */
+export function voteSummary(finding: StoredFinding, lens: VoteLens): RecordVoteSummary {
+  const record = finding.votes?.[lens];
+  if (!record) throw new Error(`voteSummary: finding ${finding.findingId} 在透镜 ${lens} 下没有投票记录`);
+  const { totalVotes, tpVotes, fpVotes } = voteTotals(finding);
+  return {
+    findingId: finding.findingId,
+    lens,
+    verdict: record.verdict,
+    revision: record?.revision ?? 0,
+    totalVotes,
+    tpVotes,
+    fpVotes,
+    verificationStatus: finding.verificationStatus,
+    confidence: finding.confidence,
+  };
+}
+
+export async function recordVote(reviewId: string, input: RecordVoteInput): Promise<StoredFinding> {
+  assertValidReviewId(reviewId);
+  const vote = validateVoteInput(input);
   return withReviewLock(reviewId, (state) => {
-    const finding = state.findings.find((item) => item.findingId === findingId);
-    if (!finding) throw new Error(`finding 不存在: ${findingId}`);
-    const ref = resolveRegisteredFileRef(state, { repo: input.decisiveLocation.repo, file: input.decisiveLocation.file });
-    const lineCount = lookupLineCount(state, ref);
-    if (lineCount === null) throw new Error(`无法确定 decisiveLocation 文件行数: ${canonicalFileKey(ref)}`);
-    if ((line as number) > Math.max(1, lineCount)) {
-      throw new Error(`decisiveLocation 行号越界: ${line} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
-    }
-    finding.votes ??= {};
-    const previous = finding.votes[input.lens];
-    const record: VoteRecord = {
-      lens: input.lens,
-      verdict: input.verdict,
-      decisiveLocation: { fileRef: ref, line: line as number },
-      rationale,
-      ...(voterId ? { voterId } : {}),
-      recordedAt: nowIso(),
-      revision: (previous?.revision ?? 0) + 1,
-    };
-    finding.votes[input.lens] = record;
-    const derived = deriveVerification(finding);
-    finding.verificationStatus = derived.verificationStatus;
-    finding.confidence = derived.confidence;
-    finding.updatedAt = nowIso();
+    const finding = applyVoteToState(state, vote);
     commitMutation(state);
     return { result: finding, persist: true };
+  });
+}
+
+/**
+ * 批量投票：单次 withReviewLock 内逐条校验并写入全部合法票；单条非法（finding 不存在 / 行号越界 / 字段非法）记入 rejected，
+ * 不阻断同批其他票。整批只提交一次 revision；全部非法时不写盘。入参 votes 必须为 1..MAX_RECORD_VOTES 项数组。
+ */
+export async function recordVotes(reviewId: string, input: RecordVotesInput): Promise<RecordVotesResult> {
+  assertValidReviewId(reviewId);
+  if (!input || typeof input !== "object") throw new Error("recordVotes 入参不能为空");
+  if (!Array.isArray(input.votes) || input.votes.length < 1 || input.votes.length > MAX_RECORD_VOTES) {
+    throw new Error(`votes 必须为 1..${MAX_RECORD_VOTES} 项的非空数组（实际 ${Array.isArray(input.votes) ? input.votes.length : typeof input.votes}）`);
+  }
+  const defaultVoterId = normalizeOptionalString(input.voterId, "voterId");
+  const votes = [...input.votes] as RecordVotesEntry[];
+  return withReviewLock(reviewId, (state) => {
+    const recorded: RecordVoteSummary[] = [];
+    const rejected: RecordVotesResult["rejected"] = [];
+    votes.forEach((raw, index) => {
+      const label = { findingId: typeof raw?.findingId === "string" ? raw.findingId : "", lens: typeof raw?.lens === "string" ? raw.lens : "" };
+      try {
+        const vote = validateVoteInput(raw, defaultVoterId);
+        recorded.push(voteSummary(applyVoteToState(state, vote), vote.lens));
+      } catch (error) {
+        rejected.push({ index, ...label, reason: (error as Error).message });
+      }
+    });
+    if (recorded.length > 0) commitMutation(state);
+    return { result: { recorded, rejected }, persist: recorded.length > 0 };
   });
 }
 

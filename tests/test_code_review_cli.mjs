@@ -218,7 +218,7 @@ test("cli: 别名与完整名等价；--json / --json-file / stdin（含尾行�
   assert.equal(expectOk(t, stateDir, ["slice"], { stdin: JSON.stringify({ reviewId, sliceId }) }), sliceText);
   assert.equal(expectOk(t, stateDir, ["slice"], { stdin: `\n  ${JSON.stringify({ reviewId, sliceId })}  \n\n` }), sliceText);
   // stdin 为空视为 {}：由 schema 校验报缺字段，而不是崩溃
-  expectFail(t, stateDir, ["slice"], { stdin: "" }, /入参校验失败（共 2 处）[\s\S]*reviewId: 缺少必填字段[\s\S]*sliceId: 缺少必填字段/);
+  expectFail(t, stateDir, ["slice"], { stdin: "" }, /入参校验失败（共 2 处）[\s\S]*sliceId 或 sliceIds 至少提供一个[\s\S]*reviewId: 缺少必填字段/);
   // stdin 非对象 JSON
   expectFail(t, stateDir, ["slice"], { stdin: "[1,2]" }, /stdin 必须是 JSON 对象（实际 array）/);
   expectFail(t, stateDir, ["slice"], { stdin: "{\"reviewId\":" }, /stdin 不是合法 JSON/);
@@ -334,6 +334,84 @@ test("cli: ledger 别名完成 submit / vote / mark_coverage / render_report，�
   expectFail(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "render_report", reviewId: "r-not-exist" })], /执行失败[\s\S]*台账不存在/);
   expectFail(t, stateDir, ["inventory", "--json", JSON.stringify({ repoPath: repo, mode: "nope" })], /入参校验失败[\s\S]*mode: /);
   assert.equal(loadLedger(reviewId).revision, before, "失败调用不得改写台账");
+});
+
+// ---- 2b. 批量原语经薄 CLI 直调 ----
+
+test("cli: slice 支持 sliceIds 批量读取，ledger 支持 submit_candidates(coverageEntries) 与 record_votes 一次提交，帮助文本提及批量用法", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  const { stateDir, repo } = setupRepo(t);
+  assert.ok(expectOk(t, stateDir, ["--help"]).includes("sliceIds") && expectOk(t, stateDir, ["--help"]).includes("record_votes"), "帮助应提及 sliceIds / record_votes 批量用法");
+  const inventory = JSON.parse(expectOk(t, stateDir, ["inventory", "--raw-json", "--json", JSON.stringify({ repoPath: repo, mode: "diff", maxSliceTokens: 4000 })]));
+  const { reviewId } = inventory;
+  assert.equal(inventory.slices.length, 1, "小变更装进单个切片");
+  const [sliceId] = inventory.slices.map((slice) => slice.sliceId);
+
+  // 批量读：Markdown 分节 + --raw-json 为 BatchSliceResult
+  const batchText = expectOk(t, stateDir, ["slice", "--json", JSON.stringify({ reviewId, sliceIds: [sliceId] })]);
+  assert.match(batchText, /^# code_review_slice/);
+  assert.ok(batchText.includes(`\`${sliceId}\``));
+  const batch = JSON.parse(expectOk(t, stateDir, ["slice", "--raw-json", "--json", JSON.stringify({ reviewId, sliceIds: [sliceId] })]));
+  assert.deepEqual([batch.reviewId, batch.sliceIds.length, batch.slices.length, batch.truncated], [reviewId, 1, 1, false]);
+  assert.ok(batch.maxTokens > 0);
+  expectFail(t, stateDir, ["slice", "--json", JSON.stringify({ reviewId, sliceIds: [] })], {}, /sliceIds.*至少 1 项/);
+  expectFail(t, stateDir, ["slice", "--json", JSON.stringify({ reviewId, sliceId, sliceIds: [sliceId] })], {}, /sliceId 与 sliceIds|只能提供一个/);
+
+  // 一次提交候选 + 闭合覆盖
+  const submitted = JSON.parse(
+    expectOk(
+      t,
+      stateDir,
+      [
+        "ledger",
+        "--json",
+        JSON.stringify({
+          action: "submit_candidates",
+          reviewId,
+          passId: "cli-detector",
+          findings: [
+            { file: "pricing.ts", startLine: 2, endLine: 2, title: "rate 未经范围校验直接相乘", category: "correctness", severity: "high", description: "rate 可大于 1", evidence: "return price * rate;" },
+            { file: "pricing.ts", startLine: 2, endLine: 2, title: "rate 未做范围校验直接相乘", category: "correctness", severity: "medium", description: "同位置相近标题", evidence: "return price * rate;" },
+          ],
+          coverageEntries: [{ target: sliceId, status: "scanned" }],
+        }),
+      ],
+    ),
+  );
+  assert.deepEqual(Object.keys(submitted).sort(), ["accepted", "action", "coverageSummary", "merged", "rejected"]);
+  assert.equal(submitted.accepted.length, 1, "同 pass 同位置相近标题按既有规则合并");
+  assert.deepEqual([submitted.coverageSummary.pending, submitted.coverageSummary.scanned], [0, 1]);
+  const findingId = submitted.accepted[0].findingId;
+
+  // record_votes：三透镜一次提交（CLI 子进程），非法票进 rejected
+  const voted = JSON.parse(
+    expectOk(
+      t,
+      stateDir,
+      [
+        "ledger",
+        "--json",
+        JSON.stringify({
+          action: "record_votes",
+          reviewId,
+          voterId: "cli-verifier",
+          votes: [
+            { findingId, lens: "REACHABILITY", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 2 }, rationale: "调用方可达" },
+            { findingId, lens: "IMPACT", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 2 }, rationale: "影响价格" },
+            { findingId: "F-missing", lens: "DEFENSES", verdict: "TRUE_POSITIVE", decisiveLocation: { file: "pricing.ts", line: 2 }, rationale: "不存在的 finding" },
+          ],
+        }),
+      ],
+    ),
+  );
+  assert.deepEqual(Object.keys(voted).sort(), ["action", "recorded", "rejected"]);
+  assert.deepEqual(voted.recorded.map((item) => [item.lens, item.totalVotes, item.verificationStatus]), [["REACHABILITY", 1, "unverified"], ["IMPACT", 2, "verified"]]);
+  assert.deepEqual([voted.rejected.length, voted.rejected[0].index, voted.rejected[0].findingId], [1, 2, "F-missing"]);
+  const state = loadLedger(reviewId);
+  assert.equal(state.findings.length, 1);
+  assert.deepEqual(Object.keys(state.findings[0].votes).sort(), ["IMPACT", "REACHABILITY"]);
+  assert.ok(state.findings[0].votes.REACHABILITY.voterId === "cli-verifier");
+  expectFail(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "record_votes", reviewId, votes: [] })], {}, /votes.*至少 1 项/);
+  expectFail(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "record_votes", reviewId })], {}, /votes: action=record_votes 时缺少必填字段/);
 });
 
 // ---- 3. 模块语义 ----

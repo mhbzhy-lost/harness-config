@@ -7,11 +7,12 @@
  * - 一切磁盘读取前先经 `assertPathWithinRepos` 做 realpath 边界校验，阻断 `../` 与 file/dir 软链逃逸；
  * - 文件路径统一输出为相对仓库根（repoPath）的 POSIX 路径：git 命令使用 `--relative`，blob 读取使用 `<rev>:./path`，
  *   因此 repoPath 为外层 git 仓库子目录时仍能正确限定范围；
- * - 行数统计绝不产生 NaN：numstat 为 `-`（binary）的一律记 0 并置 `isBinary`。
+ * - 行数统计绝不产生 NaN：numstat 为 `-`（binary）的一律记 0 并置 `isBinary`；
+ * - git submodule（`--raw` mode 160000）与工作区嵌套仓标记 `isGitlink`，以目录为整体登记、不计行数，绝不当作普通文件读取目录。
  */
 
 import { execFileSync } from "node:child_process";
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, type Stats } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, type Stats } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
   EMPTY_TREE_HASH,
@@ -280,7 +281,12 @@ export function resolveGitRefs(repoPath: string, opts: ResolveGitRefsOptions = {
 
 function resolveExplicitRefs(repo: string, opts: ResolveGitRefsOptions): GitRefs {
   if (opts.sinceCommit !== undefined && opts.base !== undefined && opts.base !== opts.sinceCommit) {
-    throw new Error("base 与 sinceCommit 不能同时指定为不同的值");
+    // base 与 sinceCommit 可能一个是短 hash / 分支名、一个是完整 SHA：先归一化为完整提交 SHA 再比较
+    const baseSha = opts.base === EMPTY_TREE_HASH ? EMPTY_TREE_HASH : requireCommit(repo, opts.base, "base");
+    const sinceSha = requireCommit(repo, opts.sinceCommit, "sinceCommit");
+    if (baseSha !== sinceSha) {
+      throw new Error(`base 与 sinceCommit 不能同时指定为不同的提交（base=${opts.base} → ${baseSha}，sinceCommit=${opts.sinceCommit} → ${sinceSha}）：增量复审请省略 base 或保持一致`);
+    }
   }
   const baseOpt = opts.sinceCommit ?? opts.base ?? "HEAD";
   const baseLabel = opts.sinceCommit !== undefined ? "sinceCommit" : "base";
@@ -323,6 +329,8 @@ export interface DiffFileEntry {
   addedLines: number;
   deletedLines: number;
   isBinary: boolean;
+  /** git submodule / 嵌套仓（gitlink）：以目录为整体登记，不读取内容、不计行数。 */
+  isGitlink?: boolean;
 }
 
 export interface ListOptions {
@@ -415,9 +423,72 @@ function mapChangeStatus(statusCode: string): FileChangeStatus {
   }
 }
 
+/** git 对象 mode：gitlink（submodule）固定为 160000。 */
+const GITLINK_MODE = "160000";
+
+interface RawRecord {
+  srcMode: string;
+  dstMode: string;
+  path: string;
+  oldPath?: string;
+}
+
+/** 解析 `git diff --raw -z`：`:<srcMode> <dstMode> <srcSha> <dstSha> <status>\0path\0`，rename/copy 为 `...\0old\0new\0`。 */
+function parseRawZ(output: string): RawRecord[] {
+  const fields = output.split("\0");
+  const records: RawRecord[] = [];
+  let i = 0;
+  while (i < fields.length) {
+    const meta = fields[i++];
+    if (meta === "") continue;
+    const parts = meta.split(" ");
+    if (parts.length < 5 || !parts[0].startsWith(":")) throw new Error(`无法解析 git diff --raw 输出: ${JSON.stringify(meta)}`);
+    const status = parts[4];
+    const first = fields[i++];
+    if (first === undefined) throw new Error(`无法解析 git diff --raw 输出: ${JSON.stringify(meta)}`);
+    const srcMode = parts[0].slice(1);
+    const dstMode = parts[1];
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const second = fields[i++];
+      if (second === undefined) throw new Error(`无法解析 git diff --raw 输出: ${JSON.stringify(meta)}`);
+      records.push({ srcMode, dstMode, path: normalizeRepoRelPath(second), oldPath: normalizeRepoRelPath(first) });
+    } else {
+      records.push({ srcMode, dstMode, path: normalizeRepoRelPath(first) });
+    }
+  }
+  return records;
+}
+
+/** 本次 diff 中任一侧 mode 为 160000 的路径集合（含 rename 旧路径）。 */
+function listGitlinkPaths(repo: string, revArgs: readonly string[]): Set<string> {
+  const raw = runGit(repo, [...DIFF_COMMON_ARGS, "-z", "--raw", "--no-abbrev", ...revArgs]);
+  const gitlinks = new Set<string>();
+  for (const record of parseRawZ(raw.stdout)) {
+    if (record.srcMode !== GITLINK_MODE && record.dstMode !== GITLINK_MODE) continue;
+    gitlinks.add(record.path);
+    if (record.oldPath !== undefined) gitlinks.add(record.oldPath);
+  }
+  return gitlinks;
+}
+
+/**
+ * 嵌套仓根：相对路径的某个祖先目录（不含仓库根本身）含独立 `.git`（目录或 gitdir 指针文件）时返回最外层祖先；否则 undefined。
+ * git 对未注册的嵌套仓按整体对待（status 显示为单个目录），此处同样不展开其内部文件。
+ */
+function nestedRepoRoot(repo: string, relPath: string): string | undefined {
+  const segments = relPath.split("/");
+  let dir = "";
+  for (const segment of segments.slice(0, -1)) {
+    dir = dir === "" ? segment : `${dir}/${segment}`;
+    if (existsSync(join(repo, dir, ".git"))) return dir;
+  }
+  return undefined;
+}
+
 /**
  * 列出 `refs` 范围内的文件级差异（含 rename 检测与 untracked 文件）。
  * 工作区评审中每个文件在落盘读取前都做越界校验，遇到指向仓库外的 file/dir 软链时整体拒绝（抛出含"越界"的 Error）。
+ * git submodule（`--raw` 中 mode 160000）与工作区嵌套仓标记 `isGitlink`，以目录为整体登记且不计行数，调用方绝不按普通文件读取。
  */
 export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions = {}): DiffFileEntry[] {
   const repo = canonicalRepoRoot(repoPath);
@@ -426,6 +497,7 @@ export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions
   const revArgs = diffRevArgs(refs);
   const nameStatus = runGit(repo, [...DIFF_COMMON_ARGS, "-z", "--name-status", ...revArgs]);
   const numstat = parseNumstatZ(runGit(repo, [...DIFF_COMMON_ARGS, "-z", "--numstat", ...revArgs]).stdout);
+  const gitlinks = listGitlinkPaths(repo, revArgs);
 
   const entries: DiffFileEntry[] = [];
   for (const rec of parseNameStatusZ(nameStatus.stdout)) {
@@ -436,13 +508,16 @@ export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions
       if (rec.oldPath !== undefined) assertFileWithinRepo(repo, rec.oldPath);
     }
     const stats = numstat.get(rec.path);
-    const isBinary = stats !== undefined && (stats.added === null || stats.deleted === null);
+    // gitlink 的 numstat 对新增子模块给出 1/0、指针变更给出 1/1（而非 -/-），不能据此当作文本
+    const isGitlink = gitlinks.has(rec.path) || (rec.oldPath !== undefined && gitlinks.has(rec.oldPath));
+    const isBinary = !isGitlink && stats !== undefined && (stats.added === null || stats.deleted === null);
     const entry: DiffFileEntry = {
       path: rec.path,
       status: mapChangeStatus(rec.statusCode),
-      addedLines: stats?.added ?? 0,
-      deletedLines: stats?.deleted ?? 0,
+      addedLines: isGitlink ? 0 : (stats?.added ?? 0),
+      deletedLines: isGitlink ? 0 : (stats?.deleted ?? 0),
       isBinary,
+      ...(isGitlink ? { isGitlink: true } : {}),
     };
     if (rec.oldPath !== undefined) entry.oldPath = rec.oldPath;
     entries.push(entry);
@@ -454,9 +529,19 @@ export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions
 function listUntrackedFiles(repo: string, includes: readonly string[], excludes: readonly RegExp[]): DiffFileEntry[] {
   const others = runGit(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
   const entries: DiffFileEntry[] = [];
+  const nestedRepos = new Set<string>();
   for (const raw of others.stdout.split("\0")) {
     if (raw === "") continue;
     const path = normalizeRepoRelPath(raw);
+    // 未注册的嵌套仓：内部文件按整体跳过，仅以仓根登记一条 gitlink
+    const nested = nestedRepoRoot(repo, path);
+    if (nested !== undefined) {
+      if (!includeMatches(nested, includes) || excludeMatches(nested, excludes)) continue;
+      if (nestedRepos.has(nested)) continue;
+      nestedRepos.add(nested);
+      entries.push({ path: nested, status: "untracked", addedLines: 0, deletedLines: 0, isBinary: false, isGitlink: true });
+      continue;
+    }
     if (!includeMatches(path, includes) || excludeMatches(path, excludes)) continue;
     const real = assertFileWithinRepo(repo, path);
     const self = lstatSelf(join(repo, path));
@@ -516,7 +601,7 @@ export function parseFileDiffHunks(repoPath: string, file: DiffFileEntry, refs: 
   const repo = canonicalRepoRoot(repoPath);
   const path = normalizeRepoRelPath(file.path);
   const oldPath = file.oldPath === undefined ? undefined : normalizeRepoRelPath(file.oldPath);
-  if (file.isBinary) return { hunks: [], rawDiff: "" };
+  if (file.isBinary || file.isGitlink) return { hunks: [], rawDiff: "" };
   if (file.status === "untracked") return synthesizeAddedDiff(repo, path);
   const pathspecs = [`:(literal)${path}`];
   if (oldPath !== undefined) pathspecs.push(`:(literal)${oldPath}`);
@@ -634,6 +719,8 @@ export interface AuditFileEntry {
   /** 相对仓库根的 POSIX 路径。 */
   path: string;
   isBinary: boolean;
+  /** git submodule（索引中 mode 160000，磁盘上为目录）/ 未注册嵌套仓：以目录为整体登记，不展开、不读取。 */
+  isGitlink?: boolean;
 }
 
 /** git 仓库：tracked + 未忽略的 untracked；非 git 目录返回 null 以便回退到磁盘遍历。 */
@@ -665,7 +752,7 @@ function listWalkCandidates(repo: string): string[] {
 /**
  * 审计模式枚举仓库内当前存在于磁盘的源码文件（按路径排序）：
  * 排除默认噪声与 excludeGlobs；每个候选都做 realpath 边界校验，`../`、指向仓库外的 file/dir 软链一律静默排除（不读取、不列出），
- * 工作区已删除的 tracked 文件与软链本身也跳过。
+ * 工作区已删除的 tracked 文件与软链本身也跳过；git submodule 与未注册嵌套仓以 `isGitlink` 整体登记（不展开内部文件）。
  */
 export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditFileEntry[] {
   const repo = canonicalRepoRoot(repoPath);
@@ -683,6 +770,14 @@ export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditF
       continue;
     }
     if (!includeMatches(path, includes) || excludeMatches(path, excludes)) continue;
+    // 未注册嵌套仓：内部文件按整体跳过，仅以仓根登记一条 gitlink
+    const nested = nestedRepoRoot(repo, path);
+    if (nested !== undefined) {
+      if (seen.has(nested)) continue;
+      seen.add(nested);
+      entries.push({ path: nested, isBinary: false, isGitlink: true });
+      continue;
+    }
     let real: string;
     try {
       real = assertFileWithinRepo(repo, path);
@@ -694,6 +789,13 @@ export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditF
       stat = lstatSync(join(repo, path));
     } catch {
       continue; // 工作区已删除
+    }
+    // tracked 条目在磁盘上是目录 → 只能是 gitlink（submodule 指针），不读取、不递归
+    if (stat.isDirectory()) {
+      if (seen.has(real)) continue;
+      seen.add(real);
+      entries.push({ path, isBinary: false, isGitlink: true });
+      continue;
     }
     if (!stat.isFile() || seen.has(real)) continue;
     seen.add(real);

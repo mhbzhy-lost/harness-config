@@ -31,7 +31,10 @@ import {
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_ACTIONS,
+  MAX_BATCH_SLICE_IDS,
+  MAX_BATCH_SLICE_TOKENS,
   MAX_MATCHES_PER_SYMBOL,
+  MAX_RECORD_VOTES,
   MAX_SLICE_TOKENS,
   MIN_MATCHES_PER_SYMBOL,
   MIN_SLICE_TOKENS,
@@ -51,15 +54,18 @@ import {
   type VoteLens,
   type VoteVerdict,
 } from "./types.ts";
-import { buildInventory, readSlice, type ReadSliceParams } from "./slicer.ts";
+import { buildInventory, defaultBatchSliceBudget, readSlice, readSlices, type BatchSliceResult, type ReadSliceParams } from "./slicer.ts";
 import { analyzeBlastRadius, type BlastRadiusParams } from "./blast-radius.ts";
 import {
   markCoverage,
   recordVote,
+  recordVotes,
   renderReport,
   submitCandidates,
+  voteSummary,
   type InheritedResolutionInput,
   type MarkCoverageEntry,
+  type RecordVotesEntry,
 } from "./ledger.ts";
 
 assertSupportedNodeVersion();
@@ -196,6 +202,21 @@ const INHERITED_RESOLUTION_SCHEMA: JsonSchema = {
   additionalProperties: false,
 };
 
+/** record_votes 的单条投票：字段与 record_vote 一致，voterId 缺省时继承顶层 voterId。 */
+const VOTE_ENTRY_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    findingId: str("要投票的 findingId"),
+    lens: { type: "string", enum: VOTE_LENSES, description: "透镜 REACHABILITY / IMPACT / DEFENSES" },
+    verdict: { type: "string", enum: VOTE_VERDICTS, description: "TRUE_POSITIVE / FALSE_POSITIVE" },
+    decisiveLocation: { ...DECISIVE_LOCATION_SCHEMA, description: "验证者亲自核对过的决定性代码位置" },
+    rationale: str("一句话依据"),
+    voterId: str("投票者标识（缺省继承顶层 voterId）；须不同于所有 Detector 的 passId，同一 voterId 投满多透镜会触发 singleVoterWarnings"),
+  },
+  required: ["findingId", "lens", "verdict", "decisiveLocation", "rationale"],
+  additionalProperties: false,
+};
+
 /** 工具定义（tools/list 与 tools/call 共用）；导出供薄 CLI 与测试自检。 */
 export const TOOLS: readonly ToolDefinition[] = [
   {
@@ -237,19 +258,34 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: "code_review_slice",
     description: [
       "读取切片内容（Detector 阅读用）：按 shuffleSeed 确定性重排条目并渲染（dirty 读快照、committed 读登记 blob），行号均为 1-based 闭区间；deleted 文件为 old 坐标空间。",
-      "format：diff_ast（默认，hunk 扩展到完整语法节点）/ skeleton（签名级摘要）/ full（整文件）；文件 ≤ 150 行时默认附完整带行号源码。",
-      "返回 estimatedTokens、truncated、items[]（fileRef / partId / blocks[]）与 coverageTargets[]（可直接喂给 code_review_ledger 的 mark_coverage）。",
+      "批量：传 sliceIds（1..8 个）一次取回多个切片，content[0].text 为分节 Markdown（每节附 sliceId 与 coverageTargets），总输出按 maxTokens（默认 min(48000, maxSliceTokens*2, 18000)）截断保护；传单个 sliceId 时行为不变。",
+      "format：diff_ast（默认，hunk 扩展到完整语法节点）/ skeleton（签名级摘要）/ full（整文件）；文件 ≤ 150 行时默认附完整带行号源码（diff 模式下的测试文件除外）。",
+      "返回 estimatedTokens、truncated、items[]（fileRef / partId / blocks[]）与 coverageTargets[]（可直接喂给 code_review_ledger 的 submit_candidates(coverageEntries) / mark_coverage）。",
     ].join("\n"),
     inputSchema: {
       type: "object",
       properties: {
         reviewId: reviewIdSchema("code_review_inventory 返回的 reviewId"),
-        sliceId: str("inventory.slices[] 中的 sliceId"),
+        sliceId: str("inventory.slices[] 中的 sliceId（单个读取；与 sliceIds 只能提供一个）"),
+        sliceIds: {
+          type: "array",
+          items: str("inventory.slices[] 中的 sliceId"),
+          minItems: 1,
+          maxItems: MAX_BATCH_SLICE_IDS,
+          description: `批量读取：1..${MAX_BATCH_SLICE_IDS} 个 sliceId（去重保序），一次调用取回多个切片以压缩轮次`,
+        },
         shuffleSeed: { type: "integer", minimum: 0, maximum: 0xffffffff, description: "32 位非负整数，传本路 recommendedStrategy.shuffleSeeds[i]；缺省按 reviewId 派生" },
         includeFullFileIfSmall: { type: "boolean", description: "默认 true：文件 ≤ 150 行时附完整带行号源码" },
         format: { type: "string", enum: SLICE_FORMATS, description: '渲染格式："diff_ast"（默认）/ "skeleton" / "full"' },
+        maxTokens: {
+          type: "integer",
+          minimum: MIN_SLICE_TOKENS,
+          maximum: MAX_SLICE_TOKENS,
+          description: `仅批量读取生效：整份输出的总 token 预算，缺省 min(${MAX_SLICE_TOKENS}, maxSliceTokens*2, ${MAX_BATCH_SLICE_TOKENS})，超出部分按顺序截断并标 truncated`,
+        },
       },
-      required: ["reviewId", "sliceId"],
+      required: ["reviewId"],
+      anyOf: [{ required: ["sliceId"] }, { required: ["sliceIds"] }],
       additionalProperties: false,
     },
     annotations: { title: "读取切片", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -287,8 +323,9 @@ export const TOOLS: readonly ToolDefinition[] = [
     description: [
       "审查台账（按 action 分派，per-review 跨进程排他锁，所有结论只认台账）：",
       "mark_coverage：把 sliceId / partId / 文件标为 scanned 或 skipped（skipped 必须给 reason），返回 coverage 汇总；",
-      "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并；",
+      "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并；可顺带 coverageEntries 在同一次锁内闭合覆盖（响应附 coverageSummary），Detector 收尾一次调用完成；",
       "record_vote：Verifier 三透镜（REACHABILITY / IMPACT / DEFENSES）投票 TRUE_POSITIVE / FALSE_POSITIVE，decisiveLocation 必须亲自核对；同 (findingId, lens) 只保留最新票；",
+      "record_votes：一次批量提交全部投票（1..100 条，字段与 record_vote 相同，voterId 可由顶层继承），单条非法进 rejected[] 不阻断其他票——Verifier 必须用它代替逐条 record_vote；",
       "render_report：由代码计票出报告（verified / unverified / 单投票者警告 / INCOMPLETE_COVERAGE），返回 revisionStamp 与 markdown，同状态重复渲染产物一致。",
     ].join("\n"),
     inputSchema: {
@@ -302,13 +339,21 @@ export const TOOLS: readonly ToolDefinition[] = [
         passId: str("submit_candidates：检测路标识（如 p1-pi-worker），同 passId 重提幂等"),
         reviewerModel: str("submit_candidates：检测模型名（记录到 reportedByPasses / reviewerModels）"),
         findings: { type: "array", items: FINDING_INPUT_SCHEMA, description: "submit_candidates：候选 finding 数组" },
-        // record_vote
+        coverageEntries: { type: "array", items: COVERAGE_ENTRY_SCHEMA, description: "submit_candidates：可选，顺带标记的 coverage 条目（与 entries 同形），与候选同锁写入；任一条非法则整批报错不落盘，响应附 coverageSummary" },
+        // record_vote / record_votes
         findingId: str("record_vote：要投票的 findingId"),
         lens: { type: "string", enum: VOTE_LENSES, description: "record_vote：透镜 REACHABILITY / IMPACT / DEFENSES" },
         verdict: { type: "string", enum: VOTE_VERDICTS, description: "record_vote：TRUE_POSITIVE / FALSE_POSITIVE" },
         decisiveLocation: { ...DECISIVE_LOCATION_SCHEMA, description: "record_vote：验证者亲自核对过的决定性代码位置" },
         rationale: str("record_vote：一句话依据"),
-        voterId: str("record_vote：投票者标识，须不同于所有 Detector 的 passId；同一 voterId 投满多透镜会触发 singleVoterWarnings"),
+        voterId: str("record_vote / record_votes：投票者标识，须不同于所有 Detector 的 passId；record_votes 中作为缺省 voterId 被各票继承；同一 voterId 投满多透镜会触发 singleVoterWarnings"),
+        votes: {
+          type: "array",
+          items: VOTE_ENTRY_SCHEMA,
+          minItems: 1,
+          maxItems: MAX_RECORD_VOTES,
+          description: `record_votes：一次提交的投票数组（1..${MAX_RECORD_VOTES} 条），单条非法进 rejected[] 不阻断其他票`,
+        },
         // render_report
         requireVerification: { type: "boolean", description: "render_report：默认 true，被否决的 finding 不进入列表仅计数" },
         minSeverity: { type: "string", enum: FINDING_SEVERITIES, description: "render_report：低于该严重度的 finding 不进入报告（默认 info）" },
@@ -323,6 +368,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         requiredWhen("mark_coverage", ["entries"]),
         requiredWhen("submit_candidates", ["passId", "findings"]),
         requiredWhen("record_vote", ["findingId", "lens", "verdict", "decisiveLocation", "rationale"]),
+        requiredWhen("record_votes", ["votes"]),
       ],
       additionalProperties: false,
     },
@@ -332,7 +378,7 @@ export const TOOLS: readonly ToolDefinition[] = [
 
 const INSTRUCTIONS = [
   "code-review：跨仓通用代码审查，底层四工具 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger，完整流程见 code-review 技能。",
-  "顺序：① code_review_inventory 建账，记下 reviewId，按返回的 recommendedStrategy（passes / shuffleSeeds）派单；② 各路只读 Detector 用 code_review_slice（各路传自己的 shuffleSeed）与 code_review_blast_radius 深挖，再 code_review_ledger(submit_candidates / mark_coverage) 写回同一 reviewId；③ 另一组独立 Verifier 用 code_review_ledger(record_vote) 投三透镜，decisiveLocation 必须亲自核对；④ code_review_ledger(render_report) 收口。",
+  "顺序：① code_review_inventory 建账，记下 reviewId，按返回的 recommendedStrategy（passes / shuffleSeeds / autoContracted）派单；② 各路只读 Detector 用 code_review_slice（小切片优先 sliceIds 批量读，各路传自己的 shuffleSeed）与 code_review_blast_radius 深挖，收尾用 code_review_ledger(submit_candidates + coverageEntries) 一次完成候选提交与覆盖闭合；③ 独立 Verifier 用 code_review_ledger(record_votes) 一次批量投三透镜（禁止逐条 record_vote 串行），decisiveLocation 必须亲自核对；④ code_review_ledger(render_report) 收口。",
   "所有结论只认台账，不认子代理自述；coverage 仍有 pending 时报告会标 INCOMPLETE_COVERAGE，不得宣称完整。",
   "入参不合法或业务失败会返回 isError: true 与 structuredContent.error（code / message / details），按提示修正后重试即可，服务不会因此退出。",
 ].join("\n");
@@ -560,6 +606,38 @@ export function renderSliceMarkdown(slice: SliceResult): string {
   lines.push(`- truncated: ${slice.truncated}`);
   lines.push(`- coverageTargets: ${slice.coverageTargets.map((target) => `\`${target}\``).join(", ")}`);
   lines.push("");
+  lines.push(...renderSliceItems(slice));
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+/** code_review_slice 批量读取（sliceIds）的 content.text：总览头 + 每个切片一个分节（附自己的 sliceId 与 coverageTargets），末尾按需附截断说明。 */
+export function renderBatchSliceMarkdown(batch: BatchSliceResult): string {
+  const lines: string[] = [`# code_review_slice 批量读取 \`${batch.reviewId}\``, ""];
+  lines.push(`- reviewId: \`${batch.reviewId}\``);
+  lines.push(`- sliceIds: ${batch.sliceIds.map((id) => `\`${id}\``).join(", ")}`);
+  lines.push(`- shuffleSeed: ${batch.shuffleSeed}`);
+  lines.push(`- estimatedTokens: ${batch.estimatedTokens}`);
+  lines.push(`- maxTokens: ${batch.maxTokens}`);
+  lines.push(`- truncated: ${batch.truncated}`);
+  lines.push("");
+  for (const slice of batch.slices) {
+    lines.push(`## \`${slice.sliceId}\`（format: ${slice.format}，estimatedTokens: ${slice.estimatedTokens}，truncated: ${slice.truncated}）`, "");
+    lines.push(`- sliceId: \`${slice.sliceId}\``);
+    lines.push(`- coverageTargets: ${slice.coverageTargets.map((target) => `\`${target}\``).join(", ")}`);
+    lines.push("");
+    lines.push(...renderSliceItems(slice));
+  }
+  if (batch.truncated) {
+    const cut = batch.slices.filter((slice) => slice.truncated).map((slice) => `\`${slice.sliceId}\``);
+    lines.push("## 预算截断说明", "");
+    lines.push(`> 总输出已按 maxTokens=${batch.maxTokens} 预算截断：${cut.join(", ")} 的内容不完整（被截断或整体省略），请单独读取对应切片。`, "");
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+/** 单个切片的条目渲染（与 renderSliceMarkdown 的 items 部分一致）。 */
+function renderSliceItems(slice: SliceResult): string[] {
+  const lines: string[] = [];
   for (const item of slice.items) {
     for (const block of item.blocks) {
       switch (block.kind) {
@@ -581,7 +659,7 @@ export function renderSliceMarkdown(slice: SliceResult): string {
       }
     }
   }
-  return lines.join("\n").trimEnd() + "\n";
+  return lines;
 }
 
 function errorResult(body: ToolErrorBody): ToolResult {
@@ -608,46 +686,33 @@ async function dispatchLedger(args: Record<string, unknown>): Promise<{ data: un
       return { data: { action, summary } };
     }
     case "submit_candidates": {
-      const { accepted, merged, rejected } = await submitCandidates(reviewId, {
+      const coverageEntries = args.coverageEntries as MarkCoverageEntry[] | undefined;
+      const { accepted, merged, rejected, coverageSummary } = await submitCandidates(reviewId, {
         passId: args.passId as string,
         ...(args.reviewerModel !== undefined ? { reviewerModel: args.reviewerModel as string } : {}),
         findings: args.findings as CandidateFindingInput[],
+        ...(coverageEntries !== undefined ? { coverageEntries } : {}),
       });
-      return { data: { action, accepted: accepted.map(findingSummary), merged, rejected } };
+      return { data: { action, accepted: accepted.map(findingSummary), merged, rejected, ...(coverageSummary ? { coverageSummary } : {}) } };
     }
     case "record_vote": {
+      const lens = args.lens as VoteLens;
       const finding = await recordVote(reviewId, {
         findingId: args.findingId as string,
-        lens: args.lens as VoteLens,
+        lens,
         verdict: args.verdict as VoteVerdict,
         decisiveLocation: args.decisiveLocation as DecisiveLocationInput,
         rationale: args.rationale as string,
         ...(args.voterId !== undefined ? { voterId: args.voterId as string } : {}),
       });
-      const record = finding.votes[args.lens as VoteLens];
-      let totalVotes = 0;
-      let tpVotes = 0;
-      let fpVotes = 0;
-      for (const vote of Object.values(finding.votes)) {
-        if (!vote) continue;
-        totalVotes += 1;
-        if (vote.verdict === "TRUE_POSITIVE") tpVotes += 1;
-        else if (vote.verdict === "FALSE_POSITIVE") fpVotes += 1;
-      }
-      return {
-        data: {
-          action,
-          findingId: finding.findingId,
-          lens: args.lens as VoteLens,
-          verdict: args.verdict as VoteVerdict,
-          revision: record?.revision ?? 0,
-          totalVotes,
-          tpVotes,
-          fpVotes,
-          verificationStatus: finding.verificationStatus,
-          confidence: finding.confidence,
-        },
-      };
+      return { data: { action, ...voteSummary(finding, lens) } };
+    }
+    case "record_votes": {
+      const { recorded, rejected } = await recordVotes(reviewId, {
+        votes: args.votes as RecordVotesEntry[],
+        ...(args.voterId !== undefined ? { voterId: args.voterId as string } : {}),
+      });
+      return { data: { action, recorded, rejected } };
     }
     case "render_report": {
       const report = await renderReport(reviewId, {
@@ -686,6 +751,10 @@ async function dispatchTool(name: ToolName, args: Record<string, unknown>): Prom
     case "code_review_inventory":
       return { data: await buildInventory(args as unknown as InventoryParams) };
     case "code_review_slice": {
+      if (args.sliceIds !== undefined) {
+        const batch = await readSlices(args as unknown as ReadSliceParams);
+        return { data: batch, text: renderBatchSliceMarkdown(batch) };
+      }
       const slice = await readSlice(args as unknown as ReadSliceParams);
       return { data: slice, text: renderSliceMarkdown(slice) };
     }

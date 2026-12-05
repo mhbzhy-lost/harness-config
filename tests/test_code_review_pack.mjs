@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -9,17 +9,23 @@ import {
   DEFAULT_BLAST_RADIUS_MAX_TOKENS,
   DEFAULT_MAX_MATCHES_PER_FILE,
   DEFAULT_SLICE_TOKENS,
+  MAX_BATCH_SLICE_IDS,
+  MAX_BATCH_SLICE_TOKENS,
   MAX_MATCHES_PER_SYMBOL,
   MAX_PARTS_PER_FILE,
+  MAX_SLICE_TOKENS,
   MIN_SLICE_TOKENS,
   buildPartId,
   canonicalFileKey,
   deriveShuffleSeeds,
   estimateTokens,
+  isDocFilePath,
+  isTestFilePath,
 } from "../plugins/code-review/src/types.ts";
 import { loadLedger, markCoverage, recordVote, renderReport, submitCandidates } from "../plugins/code-review/src/ledger.ts";
-import { buildInventory, deterministicShuffle, readSlice } from "../plugins/code-review/src/slicer.ts";
+import { buildInventory, deterministicShuffle, readSlice, readSlices } from "../plugins/code-review/src/slicer.ts";
 import { analyzeBlastRadius } from "../plugins/code-review/src/blast-radius.ts";
+import { renderBatchSliceMarkdown } from "../plugins/code-review/src/server.ts";
 
 // ---- 测试辅助（测试内直接用 execFileSync 参数数组驱动 git，不经 shell）----
 
@@ -450,7 +456,7 @@ test("slice: shuffleSeed 决定 items 顺序且同 seed 可复现；dirty review
   assert.equal(inventory.slices.length, 1, "5 个小文件应装进同一切片");
   const sliceId = inventory.slices[0].sliceId;
   assert.equal(inventory.slices[0].parts.length, 5);
-  assert.equal(inventory.recommendedStrategy.autoContracted, false, "5 个文件超过 SMALL_DIFF_FILES=3，不收缩");
+  assert.equal(inventory.recommendedStrategy.autoContracted, false, "5 个核心源码文件超过 SMALL_DIFF_FILES=4，不收缩");
   assert.equal(inventory.recommendedStrategy.passes, 2);
 
   const first = await readSlice({ reviewId: inventory.reviewId, sliceId, shuffleSeed: 7 });
@@ -901,4 +907,219 @@ test("blast_radius: 关联仓 README.md 等不支持语言的命中（unsupporte
   assert.ok(hitPaths.includes("src/checkout.ts"));
   assert.equal(result.astFiltered, true, "单文件 unsupported_language 不得拉低全局 astFiltered");
   assert.equal(result.astRuntimeStatus, undefined, "单文件 unsupported_language 不得写入顶层 astRuntimeStatus");
+});
+
+// ---- 9. 测试 / 文档降权：autoContracted 以核心源码口径判定；diff 模式测试文件不整文件展开 ----
+
+function numberedSource(count, prefix) {
+  return Array.from({ length: count }, (_, index) => `export const ${prefix}${index + 1} = ${index + 1};`).join("\n") + "\n";
+}
+
+/** 真实子模块：独立源仓 + `git submodule add`（file 协议需显式放行），返回子模块在主仓内的相对路径。 */
+function addSubmodule(t, repo, relPath) {
+  const source = initRepo(makeTempDir(t, "cr-pack-sub-src-"));
+  write(source, "x.txt", "x\n");
+  commitAll(source, "chore: 子模块源仓基线");
+  execFileSync("git", ["-c", "protocol.file.allow=always", "submodule", "add", "-q", source, relPath], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return relPath;
+}
+
+test("inventory: 测试 / 文档降权——autoContracted 以核心源码口径（coreChangedLines / coreChangedFileCount）判定，diff 模式测试文件不整文件展开", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-core-"));
+  write(repo, "src/a.ts", numberedSource(40, "a"));
+  write(repo, "src/b.ts", numberedSource(40, "b"));
+  write(repo, "tests/a.test.ts", numberedSource(60, "ta"));
+  write(repo, "docs/README.md", "# a\n");
+  write(repo, "docs/guide.txt", "guide\n");
+  commitAll(repo, "chore: 基线");
+
+  // 改动：2 个源码文件各改 3 行 + 3 个测试文件 + 2 个文档 → 非二进制 7 个文件（旧口径 > 3 不收缩），核心源码仅 2 个 / 6 行 → 收缩
+  write(repo, "src/a.ts", numberedSource(40, "a").replace("a1 = 1;", "a1 = 100;").replace("a2 = 2;", "a2 = 200;").replace("a3 = 3;", "a3 = 300;"));
+  write(repo, "src/b.ts", numberedSource(40, "b").replace("b1 = 1;", "b1 = 100;").replace("b2 = 2;", "b2 = 200;").replace("b3 = 3;", "b3 = 300;"));
+  write(repo, "tests/a.test.ts", numberedSource(60, "ta").replace("ta1 = 1;", "ta1 = 100;"));
+  write(repo, "tests/b.spec.ts", numberedSource(80, "tb"));
+  write(repo, "src/__tests__/c.ts", numberedSource(50, "tc"));
+  write(repo, "docs/README.md", "# a\n\nmore\n");
+  write(repo, "docs/guide.txt", "guide\nmore\n");
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff" });
+  assert.equal(inventory.files.length, 7);
+  assert.equal(isTestFilePath("tests/a.test.ts"), true);
+  assert.equal(isTestFilePath("src/__tests__/c.ts"), true);
+  assert.equal(isDocFilePath("docs/README.md"), true);
+  assert.equal(inventory.coreChangedFileCount, 2, "只有 src/a.ts 与 src/b.ts 计入核心源码");
+  assert.equal(inventory.coreChangedLines, 12, "核心源码变更行数为 added + deleted（2 个文件各改 3 行）");
+  assert.equal(inventory.totalChangedLines, inventory.files.reduce((sum, file) => sum + file.addedLines + file.deletedLines, 0), "totalChangedLines 仍统计全部非二进制文件");
+  assert.ok(inventory.totalChangedLines > 140 && inventory.totalChangedLines > inventory.coreChangedLines, JSON.stringify(inventory.files.map((file) => [file.fileRef.path, file.addedLines, file.deletedLines])));
+  assert.equal(inventory.recommendedStrategy.autoContracted, true, "核心源码 < 200 行且 <= 4 个文件 → 收缩为单路");
+  assert.equal(inventory.recommendedStrategy.passes, 1);
+  assert.match(inventory.recommendedStrategy.note ?? "", /核心源码/);
+
+  // diff 模式下被修改的小测试文件：仅保留 hunk + AST 扩展块，不再整文件展开；非测试小文件仍整文件展开
+  const testSlice = await sliceContaining(inventory, "tests/a.test.ts");
+  assert.ok(testSlice.items.length > 0);
+  for (const item of testSlice.items) {
+    assert.ok(item.blocks.some((block) => block.kind === "diff"), "测试文件应保留 diff hunk");
+    assert.ok(
+      !item.blocks.some((block) => block.kind === "source" && block.startLine === 1 && block.endLine === item.lineCount),
+      `测试文件 ${item.partId} 不得整文件展开（${item.lineCount} 行）`,
+    );
+  }
+  assert.ok(!renderedText(testSlice.slice).includes("ta60 = 60;"), "未变更的测试尾部不应进入切片");
+  const srcSlice = await sliceContaining(inventory, "src/a.ts");
+  const srcItem = srcSlice.items.find((item) => item.fileRef.path === "src/a.ts");
+  assert.ok(srcItem.blocks.some((block) => block.kind === "source" && block.startLine === 1 && block.endLine === srcItem.lineCount), "非测试小文件仍整文件展开");
+  // 新增的测试文件全部内容都是审查对象，仍为 full 整文件输出
+  const addedTest = await sliceContaining(inventory, "tests/b.spec.ts");
+  assert.ok(addedTest.items.every((item) => item.blocks.some((block) => block.kind === "source" && block.startLine === 1 && block.endLine === item.lineCount)));
+
+  // 纯测试 / 文档改动：核心源码 0 个文件，非二进制 <= 6 → 收缩；7 个 → 不收缩
+  const docsOnly = initRepo(makeTempDir(t, "cr-pack-docs-only-"));
+  write(docsOnly, "src/app.ts", numberedSource(10, "app"));
+  commitAll(docsOnly, "chore: 基线");
+  for (let index = 1; index <= 6; index += 1) write(docsOnly, `tests/t${index}.test.ts`, numberedSource(10, `t${index}`));
+  const six = await buildInventory({ repoPath: docsOnly, mode: "diff" });
+  assert.equal([six.files.length, six.coreChangedFileCount, six.coreChangedLines, six.recommendedStrategy.autoContracted, six.recommendedStrategy.passes].join(","), "6,0,0,true,1");
+  write(docsOnly, "tests/t7.test.ts", numberedSource(10, "t7"));
+  const seven = await buildInventory({ repoPath: docsOnly, mode: "diff" });
+  assert.equal([seven.files.length, seven.coreChangedFileCount, seven.recommendedStrategy.autoContracted].join(","), "7,0,false", "纯测试改动超过 6 个文件不再收缩");
+  // 核心源码 5 个文件（行数 < 200）→ 不收缩
+  const fiveCore = initRepo(makeTempDir(t, "cr-pack-five-core-"));
+  write(fiveCore, "a.ts", numberedSource(5, "a"));
+  commitAll(fiveCore, "chore: 基线");
+  for (const name of ["b", "c", "d", "e", "f"]) write(fiveCore, `${name}.ts`, numberedSource(3, name));
+  const five = await buildInventory({ repoPath: fiveCore, mode: "diff" });
+  assert.equal([five.coreChangedFileCount, five.totalChangedLines, five.recommendedStrategy.autoContracted, five.recommendedStrategy.passes].join(","), "5,15,false,2");
+});
+
+// ---- 10. sliceIds 批量读取：分节 Markdown、总预算保护、单 sliceId 兼容 ----
+
+test("slice: sliceIds 批量读取多个切片，按切片拼接并施加总 token 预算（默认 min(MAX_SLICE_TOKENS, maxSliceTokens*2, 18000)），单 sliceId 行为不变", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-batch-"));
+  const names = ["alpha", "bravo", "charlie", "delta"];
+  // 每 5 行改 1 行：AST 扩展块覆盖整个 400 行文件，单个文件即超过 MIN_SLICE_TOKENS 预算 → 每个文件各成一个切片
+  const mutateEvery = (source, step) => source.replace(/= (\d+);/g, (match, value) => (Number(value) % step === 0 ? `= ${Number(value) * 10};` : match));
+  for (const name of names) write(repo, `${name}.ts`, numberedSource(400, name));
+  commitAll(repo, "chore: 基线");
+  for (const name of names) write(repo, `${name}.ts`, mutateEvery(numberedSource(400, name), 5));
+  const inventory = await buildInventory({ repoPath: repo, mode: "diff", maxSliceTokens: MIN_SLICE_TOKENS });
+  assert.ok(inventory.slices.length >= 3, `应装成多个切片（实际 ${inventory.slices.length}）`);
+  const ids = inventory.slices.slice(0, 3).map((slice) => slice.sliceId);
+
+  // 默认预算：min(48000, 4000*2, 18000) = 8000，足以容纳两个 MIN 切片
+  const batch = await readSlices({ reviewId: inventory.reviewId, sliceIds: ids.slice(0, 2), shuffleSeed: 7 });
+  assert.equal(batch.reviewId, inventory.reviewId);
+  assert.deepEqual(batch.sliceIds, ids.slice(0, 2));
+  assert.equal(batch.slices.length, 2);
+  assert.equal(batch.maxTokens, Math.min(MAX_SLICE_TOKENS, MIN_SLICE_TOKENS * 2, MAX_BATCH_SLICE_TOKENS));
+  assert.equal(batch.maxTokens, 8000);
+  assert.equal(batch.estimatedTokens, batch.slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0));
+  assert.ok(batch.estimatedTokens <= batch.maxTokens);
+  assert.deepEqual(batch.slices.map((slice) => slice.sliceId), ids.slice(0, 2));
+  for (const slice of batch.slices) assert.ok(slice.coverageTargets.includes(slice.sliceId), "每个切片附自己的 coverageTargets");
+  // 未截断时，批量中的每个切片与单独读取完全一致
+  assert.equal(batch.truncated, false);
+  for (const [index, slice] of batch.slices.entries()) assert.deepEqual(slice, await readSlice({ reviewId: inventory.reviewId, sliceId: ids[index], shuffleSeed: 7 }));
+
+  // 预算保护：3 个切片超过默认 8000 → 截断并标记，总 estimatedTokens 不超过预算；显式 maxTokens 放宽后不再截断
+  const capped = await readSlices({ reviewId: inventory.reviewId, sliceIds: ids, shuffleSeed: 7 });
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.estimatedTokens <= capped.maxTokens);
+  assert.ok(capped.slices.some((slice) => slice.truncated), "至少一个切片被截断");
+  assert.deepEqual(capped.slices.map((slice) => slice.sliceId), ids, "截断不改变切片顺序与数量");
+  const wide = await readSlices({ reviewId: inventory.reviewId, sliceIds: ids, shuffleSeed: 7, maxTokens: MAX_SLICE_TOKENS });
+  assert.equal(wide.maxTokens, MAX_SLICE_TOKENS);
+  assert.equal(wide.truncated, false);
+  assert.equal(wide.slices.length, 3);
+  // sliceIds 去重且保持顺序
+  const deduped = await readSlices({ reviewId: inventory.reviewId, sliceIds: [ids[0], ids[1], ids[0]] });
+  assert.deepEqual(deduped.sliceIds, [ids[0], ids[1]]);
+  // Markdown 分节：每个切片都有自己的 sliceId 与 coverageTargets
+  const markdown = renderBatchSliceMarkdown(capped);
+  assert.match(markdown, /^# code_review_slice/m);
+  for (const slice of capped.slices) {
+    assert.ok(markdown.includes(`\`${slice.sliceId}\``), `Markdown 应提及 ${slice.sliceId}`);
+    for (const target of slice.coverageTargets.slice(0, 1)) assert.ok(markdown.includes(target));
+  }
+  assert.equal((markdown.match(/^## /gm) ?? []).length, capped.slices.length + (capped.truncated ? 1 : 0), "每个切片一个分节，截断时追加一节说明");
+
+  // 非法入参
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: [] }), /sliceIds/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: "slice-1" }), /sliceIds/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: Array.from({ length: MAX_BATCH_SLICE_IDS + 1 }, (_, index) => `slice-${index}`) }), /sliceIds/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: ["slice-999"] }), /slice-999/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: [ids[0], "slice-999"] }), /slice-999/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceId: ids[0], sliceIds: [ids[0]] }), /sliceId 与 sliceIds|只能提供一个/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId }), /sliceId|sliceIds/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: [ids[0]], shuffleSeed: -1 }), /shuffleSeed/);
+  await assert.rejects(readSlices({ reviewId: inventory.reviewId, sliceIds: [ids[0]], maxTokens: MIN_SLICE_TOKENS - 1 }), /maxTokens/);
+  // 单 sliceId 路径 100% 兼容：默认 maxTokens 不影响单切片
+  const single = await readSlice({ reviewId: inventory.reviewId, sliceId: ids[0], shuffleSeed: 7, maxTokens: MAX_SLICE_TOKENS });
+  assert.equal(single.sliceId, ids[0]);
+  assert.deepEqual(single, await readSlice({ reviewId: inventory.reviewId, sliceId: ids[0], shuffleSeed: 7 }));
+});
+
+// ---- 11. gitlink（submodule）安全跳过 ----
+
+test("inventory: gitlink（submodule / 嵌套仓）在 diff 与 audit 模式下自动跳过并记 skipReason=gitlink，不因读取目录崩溃", async (t) => {
+  useStateDir(t);
+  const repo = initRepo(makeTempDir(t, "cr-pack-gitlink-"));
+  write(repo, "a.ts", "export const a = 1;\n");
+  commitAll(repo, "chore: 基线");
+  addSubmodule(t, repo, "libs/sub");
+  commitAll(repo, "chore: 添加子模块");
+
+  // 工作区：子模块指针变更（已暂存）+ 未注册的嵌套仓副本
+  write(repo, "libs/sub/x.txt", "x\ny\n");
+  git(join(repo, "libs/sub"), "add", "x.txt");
+  git(join(repo, "libs/sub"), "commit", "-q", "-m", "chore: 子模块内提交");
+  git(repo, "add", "libs/sub");
+  cpSync(join(repo, "libs/sub"), join(repo, "vendor-copy"), { recursive: true });
+  write(repo, "a.ts", "export const a = 2;\n");
+
+  const dirty = await buildInventory({ repoPath: repo, mode: "diff" });
+  const paths = dirty.files.map((file) => file.fileRef.path).sort();
+  assert.deepEqual(paths, ["a.ts", "libs/sub", "vendor-copy"], "gitlink 与嵌套仓以目录为整体登记，不展开其内部文件");
+  for (const path of ["libs/sub", "vendor-copy"]) {
+    const file = dirty.files.find((item) => item.fileRef.path === path);
+    assert.equal(file.isGitlink, true);
+    assert.equal(file.isBinary, false, "gitlink 不是二进制文件");
+    assert.equal(file.lineCount, 0);
+    assert.equal(file.addedLines + file.deletedLines, 0, "gitlink 不计入变更行数");
+    assert.equal(file.coverageStatus, "skipped");
+    assert.equal(file.skipReason, "gitlink");
+    assert.deepEqual(file.partIds, [path]);
+  }
+  assert.ok(!dirty.slices.some((slice) => slice.parts.some((part) => part.fileRef.path !== "a.ts")), "gitlink 不进入任何切片");
+  const dirtyState = loadLedger(dirty.reviewId);
+  for (const path of ["libs/sub", "vendor-copy"]) {
+    const entry = dirtyState.coverage.find((item) => item.target === path);
+    assert.deepEqual([entry.kind, entry.status, entry.reason], ["file", "skipped", "gitlink"]);
+  }
+  assert.equal(dirty.coverage.pending, 1, "仅 a.ts 待覆盖");
+  assert.equal(dirty.totalChangedLines, 2);
+  assert.equal(dirty.coreChangedLines, 2);
+
+  // 已提交：HEAD~1..HEAD 为子模块指针变更提交 → 同样跳过
+  commitAll(repo, "chore: 更新子模块指针");
+  const committed = await buildInventory({ repoPath: repo, mode: "diff" });
+  const committedGitlink = committed.files.find((file) => file.fileRef.path === "libs/sub");
+  assert.ok(committedGitlink, JSON.stringify(committed.files.map((file) => file.fileRef.path)));
+  assert.equal(committedGitlink.skipReason, "gitlink");
+  assert.equal(committedGitlink.status, "modified");
+  assert.equal(committed.isWorkingTree, false);
+
+  // audit 模式：gitlink 跳过且不崩溃；嵌套仓内部文件也不被当作源码审计
+  write(repo, "a.ts", "export const a = 3;\n");
+  const audit = await buildInventory({ repoPath: repo, mode: "audit" });
+  assert.ok(audit.files.some((file) => file.fileRef.path === "libs/sub" && file.skipReason === "gitlink"));
+  assert.ok(audit.files.some((file) => file.fileRef.path === "vendor-copy" && file.skipReason === "gitlink"));
+  assert.ok(!audit.files.some((file) => file.fileRef.path.startsWith("vendor-copy/") || file.fileRef.path.startsWith("libs/sub/")));
+  assert.ok(audit.files.some((file) => file.fileRef.path === ".gitmodules"));
+  // 全部切片标 scanned 后：gitlink 均已 skipped，报告不残留 INCOMPLETE_COVERAGE
+  await markCoverage(audit.reviewId, audit.slices.map((slice) => ({ target: slice.sliceId, status: "scanned" })));
+  const report = await renderReport(audit.reviewId);
+  assert.equal(report.coverage.skipped >= 2, true);
+  assert.ok(!report.markdown.includes("INCOMPLETE_COVERAGE"), JSON.stringify(report.coverage));
 });

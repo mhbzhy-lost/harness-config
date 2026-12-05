@@ -68,8 +68,8 @@ export type CoverageTargetKind = "slice" | "part" | "file";
 export type InheritedStatus = "open" | "resolved" | "still_present" | "dismissed";
 /** markResolvedInherited 可写入的状态（不含 open）。 */
 export type InheritedResolutionStatus = "resolved" | "still_present" | "dismissed";
-/** code_review_ledger 的四个 action。 */
-export type LedgerAction = "mark_coverage" | "submit_candidates" | "record_vote" | "render_report";
+/** code_review_ledger 的五个 action（`record_vote` 保留给补票 / 覆盖同 lens，`record_votes` 为批量投票）。 */
+export type LedgerAction = "mark_coverage" | "submit_candidates" | "record_vote" | "record_votes" | "render_report";
 
 // ---------------------------------------------------------------------------
 // 枚举值元组（供 MCP inputSchema.enum 与运行时校验复用，顺序即展示顺序）
@@ -83,7 +83,7 @@ export const FILE_CHANGE_STATUSES: readonly FileChangeStatus[] = ["added", "modi
 export const VOTE_LENSES: readonly VoteLens[] = ["REACHABILITY", "IMPACT", "DEFENSES"];
 export const VOTE_VERDICTS: readonly VoteVerdict[] = ["TRUE_POSITIVE", "FALSE_POSITIVE"];
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ["info", "low", "medium", "high", "critical"];
-export const LEDGER_ACTIONS: readonly LedgerAction[] = ["mark_coverage", "submit_candidates", "record_vote", "render_report"];
+export const LEDGER_ACTIONS: readonly LedgerAction[] = ["mark_coverage", "submit_candidates", "record_vote", "record_votes", "render_report"];
 export const INHERITED_RESOLUTION_STATUSES: readonly InheritedResolutionStatus[] = ["resolved", "still_present", "dismissed"];
 
 // ---------------------------------------------------------------------------
@@ -111,9 +111,11 @@ export const MAX_MATCHES_PER_SYMBOL = 50;
 export const DEFAULT_MAX_MATCHES_PER_FILE = 5;
 /** 影响面分析全部 callers 的总输出 token 预算：超限时按剩余符号数公平分配并截断，顶层标记 truncatedOutput。 */
 export const DEFAULT_BLAST_RADIUS_MAX_TOKENS = 8000;
-/** diff 模式小变更阈值：< 200 行且 <= 3 个非二进制文件时自动收缩为单路。 */
+/** diff 模式小变更阈值：核心源码（非测试 / 非文档 / 非二进制）变更 < SMALL_DIFF_LINES 行且 <= SMALL_DIFF_FILES 个文件时自动收缩为单路。 */
 export const SMALL_DIFF_LINES = 200;
-export const SMALL_DIFF_FILES = 3;
+export const SMALL_DIFF_FILES = 4;
+/** 无核心源码变更（纯测试 / 文档 / 配置）时，非二进制文件数不超过该值同样收缩为单路。 */
+export const SMALL_DIFF_NONCORE_FILES = 6;
 /** 非变更文件 <= 150 行时整文件输出，超过则只输出签名级摘要。 */
 export const SMALL_FILE_FULL_LINES = 150;
 /** submit_candidates 去重：同文件起始行差 <= 5 且标题 4-gram Jaccard >= 0.4 视为同一问题。 */
@@ -123,6 +125,14 @@ export const DEDUP_TITLE_JACCARD = 0.4;
 /** 去重规则 2（不要求 category 相同）：行区间间距 <= 25 + 标题 Jaccard >= 0.8（如逐字同标题、仅类别命名不同）。 */
 export const DEDUP_HIGH_SIMILARITY_LINE_GAP = 25;
 export const DEDUP_HIGH_SIMILARITY_JACCARD = 0.8;
+/** 去重规则 3（仅跨 passId）：行区间间距 <= 3 且共享至少 1 个 >= 4 字符的完整代码标识符（驼峰 / 下划线 / 点号复合标识符），或行距 <= 25 且 Jaccard >= 0.75。 */
+export const DEDUP_CROSS_PASS_LINE_GAP = 3;
+export const DEDUP_CROSS_PASS_JACCARD = 0.75;
+/** code_review_slice 批量读取（sliceIds）的上限与整份输出默认 token 预算上限（防宿主截断）。 */
+export const MAX_BATCH_SLICE_IDS = 8;
+export const MAX_BATCH_SLICE_TOKENS = 18000;
+/** code_review_ledger record_votes 单批投票上限。 */
+export const MAX_RECORD_VOTES = 100;
 export const LEDGER_SCHEMA_VERSION = 1;
 /** 各 effort 档的并行检测路数（high 为 2 路 + 强制 blast_radius，max 为 3 路 + Sweep 补盲）。 */
 export const EFFORT_PASSES: Readonly<Record<EffortLevel, number>> = { low: 1, medium: 2, high: 2, max: 3 };
@@ -457,21 +467,33 @@ export interface StrategyInput {
   totalChangedLines: number;
   /** 本次审查范围内非二进制文件数。 */
   changedFileCount: number;
+  /** 核心源码文件（非测试、非文档、非二进制）的变更行数；缺省按 totalChangedLines 计。 */
+  coreChangedLines?: number;
+  /** 核心源码文件数；缺省按 changedFileCount 计。 */
+  coreChangedFileCount?: number;
 }
 
 /**
  * 推荐审查策略：diff 模式小变更自动收缩为单路；high / max 强制 blast_radius；max 追加 Sweep 补盲轮。
+ * 收缩判定以核心源码口径为准：核心源码 < SMALL_DIFF_LINES 行且 <= SMALL_DIFF_FILES 个文件；
+ * 或没有任何核心源码变更（纯测试 / 文档 / 配置）且非二进制文件 <= SMALL_DIFF_NONCORE_FILES。
  * 各路 shuffleSeed 由 reviewId 确定性派生。
  */
 export function planRecommendedStrategy(input: StrategyInput): RecommendedStrategy {
   if (!EFFORT_LEVELS.includes(input.effort)) throw new Error(`未知 effort: ${String(input.effort)}`);
   if (!REVIEW_MODES.includes(input.mode)) throw new Error(`未知 mode: ${String(input.mode)}`);
-  const autoContracted =
-    input.mode === "diff" && input.totalChangedLines < SMALL_DIFF_LINES && input.changedFileCount <= SMALL_DIFF_FILES;
+  const coreChangedLines = input.coreChangedLines ?? input.totalChangedLines;
+  const coreChangedFileCount = input.coreChangedFileCount ?? input.changedFileCount;
+  const coreContracted =
+    coreChangedFileCount > 0 && coreChangedLines < SMALL_DIFF_LINES && coreChangedFileCount <= SMALL_DIFF_FILES;
+  const nonCoreContracted = coreChangedFileCount === 0 && input.changedFileCount <= SMALL_DIFF_NONCORE_FILES;
+  const autoContracted = input.mode === "diff" && (coreContracted || nonCoreContracted);
   const passes = autoContracted ? 1 : EFFORT_PASSES[input.effort];
   const notes: string[] = [];
-  if (autoContracted) {
-    notes.push(`diff 模式小变更（< ${SMALL_DIFF_LINES} 行且 <= ${SMALL_DIFF_FILES} 个非二进制文件）：自动收缩为单路 + 单次读窗口`);
+  if (coreContracted) {
+    notes.push(`diff 模式小变更（核心源码 < ${SMALL_DIFF_LINES} 行且 <= ${SMALL_DIFF_FILES} 个文件）：自动收缩为单路 + 单次读窗口`);
+  } else if (nonCoreContracted) {
+    notes.push(`diff 模式无核心源码变更（纯测试 / 文档且非二进制文件 <= ${SMALL_DIFF_NONCORE_FILES} 个）：自动收缩为单路 + 单次读窗口`);
   }
   if (input.mode === "audit") notes.push("audit 模式：以 skeleton 切片叠加层覆盖未变更文件");
   if (input.effort === "max") notes.push("max 档：各路互异 shuffle 顺序，追加 Sweep 补盲轮");
@@ -486,6 +508,34 @@ export function planRecommendedStrategy(input: StrategyInput): RecommendedStrate
     autoContracted,
     ...(notes.length > 0 ? { note: notes.join("；") } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 测试 / 文档文件识别
+// ---------------------------------------------------------------------------
+
+const TEST_FILE_PATTERNS: readonly RegExp[] = [
+  /(^|\/)__tests__\//,
+  /(^|\/)tests?\//,
+  /\.(test|spec)\.[^./]+$/,
+  /(Tests?|Spec)\.(swift|kt|java|m|mm|cs|go|rs|py)$/,
+];
+const DOC_FILE_PATTERN = /\.(md|mdx|txt|rst)$/;
+
+/** 测试文件：`__tests__/`、`test(s)/` 目录、`*.test.*` / `*.spec.*`、平台语言测试后缀。 */
+export function isTestFilePath(path: string): boolean {
+  const normalized = String(path ?? "").replaceAll("\\", "/");
+  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/** 文档文件：Markdown / 纯文本 / reStructuredText。 */
+export function isDocFilePath(path: string): boolean {
+  return DOC_FILE_PATTERN.test(String(path ?? ""));
+}
+
+/** 核心源码文件：既不是测试也不是文档（二进制由调用方另行排除）。 */
+export function isCoreSourceFilePath(path: string): boolean {
+  return !isTestFilePath(path) && !isDocFilePath(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +615,8 @@ export interface InventoryFile {
   addedLines: number;
   deletedLines: number;
   isBinary: boolean;
+  /** git submodule / 嵌套仓（gitlink）：不读取内容，覆盖率直接 skipped（reason: gitlink）。 */
+  isGitlink?: boolean;
   /** 新内容行数（deleted 文件取旧内容行数）。 */
   lineCount: number;
   /** 新内容 SHA-256（binary 文件为 blob 内容哈希）。 */
@@ -654,7 +706,11 @@ export interface InventoryResult {
   coverage: CoverageSummary;
   inheritedFindings?: InheritedFinding[];
   recommendedStrategy: RecommendedStrategy;
+  /** 全部非二进制文件（含测试 / 文档 / gitlink 以外的全部文件）的变更行数（added + deleted）。 */
   totalChangedLines: number;
+  /** 核心源码文件（非测试、非文档）的变更行数与文件数，autoContracted 以此为准。 */
+  coreChangedLines: number;
+  coreChangedFileCount: number;
   totalEstimatedTokens: number;
 }
 
@@ -923,6 +979,53 @@ export function runTypesSelfCheck(): void {
   assert.equal(big.autoContracted, false);
   assert.equal(big.requireBlastRadius, true);
   assert.equal(big.passes, EFFORT_PASSES.high);
+  // 核心源码口径：大量测试 / 文档改动不阻止收缩；核心源码超 4 个文件或 >= 200 行则不收缩；纯非核心 <= 6 个文件收缩
+  const testHeavy = planRecommendedStrategy({
+    mode: "diff",
+    effort: "medium",
+    reviewId: "review-2",
+    totalChangedLines: 1500,
+    changedFileCount: 9,
+    coreChangedLines: 12,
+    coreChangedFileCount: 2,
+  });
+  assert.equal(testHeavy.autoContracted, true);
+  assert.match(testHeavy.note ?? "", /核心源码/);
+  assert.equal(
+    planRecommendedStrategy({ mode: "diff", effort: "low", reviewId: "review-3", totalChangedLines: 15, changedFileCount: 5, coreChangedLines: 15, coreChangedFileCount: 5 })
+      .autoContracted,
+    false,
+  );
+  assert.equal(
+    planRecommendedStrategy({ mode: "diff", effort: "low", reviewId: "review-4", totalChangedLines: 200, changedFileCount: 1, coreChangedLines: 200, coreChangedFileCount: 1 })
+      .autoContracted,
+    false,
+  );
+  const docsOnly = planRecommendedStrategy({ mode: "diff", effort: "max", reviewId: "review-5", totalChangedLines: 300, changedFileCount: 6, coreChangedLines: 0, coreChangedFileCount: 0 });
+  assert.equal([docsOnly.autoContracted, docsOnly.passes].join(","), "true,1", "纯非核心改动且 <= 6 个文件同样收缩为单路");
+  assert.equal(
+    planRecommendedStrategy({ mode: "diff", effort: "low", reviewId: "review-6", totalChangedLines: 300, changedFileCount: 7, coreChangedLines: 0, coreChangedFileCount: 0 })
+      .autoContracted,
+    false,
+  );
+  assert.equal(
+    planRecommendedStrategy({ mode: "audit", effort: "low", reviewId: "review-7", totalChangedLines: 0, changedFileCount: 0, coreChangedLines: 0, coreChangedFileCount: 0 })
+      .autoContracted,
+    false,
+    "audit 模式永不收缩",
+  );
+  // 测试 / 文档文件识别
+  for (const path of ["__tests__/a.ts", "src/__tests__/a.ts", "test/a.ts", "tests/a.ts", "a/b/tests/x/a.ts", "a.test.ts", "src/x.spec.js", "FooTests.swift", "BarSpec.kt", "BazTests.java", "QuxSpec.m", "QuuxTests.mm", "CoralTests.cs", "DillSpec.go", "EveTests.rs", "FaySpec.py"]) {
+    assert.equal(isTestFilePath(path), true, `应识别为测试文件: ${path}`);
+  }
+  for (const path of ["src/a.ts", "src/contest.ts", "src/latest/a.ts", "test.ts", "a.testable.ts", "x.cpp"]) {
+    assert.equal(isTestFilePath(path), false, `不应识别为测试文件: ${path}`);
+  }
+  for (const path of ["README.md", "docs/a.mdx", "notes.txt", "guide.rst"]) assert.equal(isDocFilePath(path), true, `应识别为文档: ${path}`);
+  for (const path of ["a.ts", "markdown.ts", "a.md5", "x.m"]) assert.equal(isDocFilePath(path), false, `不应识别为文档: ${path}`);
+  assert.equal(isCoreSourceFilePath("src/a.ts"), true);
+  assert.equal(isCoreSourceFilePath("tests/a.ts"), false);
+  assert.equal(isCoreSourceFilePath("README.md"), false);
   assert.deepEqual(deriveShuffleSeeds("review-1", 3), deriveShuffleSeeds("review-1", 3));
   assert.equal(new Set(deriveShuffleSeeds("review-1", 3)).size, 3);
 

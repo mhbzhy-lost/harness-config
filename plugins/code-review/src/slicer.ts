@@ -27,7 +27,11 @@ import { basename, join } from "node:path";
 import {
   DEFAULT_MAX_LINES_PER_HUNK,
   EFFORT_LEVELS,
+  MAX_BATCH_SLICE_IDS,
+  MAX_BATCH_SLICE_TOKENS,
   MAX_PARTS_PER_FILE,
+  MAX_SLICE_TOKENS,
+  MIN_SLICE_TOKENS,
   REVIEW_MODES,
   SLICE_FORMATS,
   SMALL_FILE_FULL_LINES,
@@ -37,6 +41,8 @@ import {
   clampMaxSliceTokens,
   deriveShuffleSeeds,
   estimateTokens,
+  isCoreSourceFilePath,
+  isTestFilePath,
   planRecommendedStrategy,
   setupHintFor,
   type AstMode,
@@ -95,13 +101,34 @@ const RISK_TAG_ORDER: readonly RiskTag[] = ["signature_change", "new_file", "del
 
 export interface ReadSliceParams {
   reviewId: string;
-  sliceId: string;
+  /** 单切片读取；与 sliceIds 互斥（同时提供报错）。 */
+  sliceId?: string;
+  /** 批量读取：1..MAX_BATCH_SLICE_IDS 个 sliceId，去重保序；总输出受 maxTokens 预算保护。 */
+  sliceIds?: string[];
   /** 32 位非负整数；缺省为 `deriveShuffleSeeds(reviewId, 1)[0]`。 */
   shuffleSeed?: number;
   /** 默认 true：文件 <= SMALL_FILE_FULL_LINES 时以整文件带行号源码替代 hunk 扩展块。 */
   includeFullFileIfSmall?: boolean;
   /** 默认使用切片原生格式；"skeleton" / "full" 按需覆盖渲染（在各 part 的行范围内）。 */
   format?: SliceFormat;
+  /** 仅批量读取（sliceIds）生效：整份输出的总 token 预算，缺省 min(MAX_SLICE_TOKENS, maxSliceTokens * 2, MAX_BATCH_SLICE_TOKENS)。 */
+  maxTokens?: number;
+}
+
+/** code_review_slice 批量读取（sliceIds）的结果：各切片按入参顺序拼接，总输出已按 maxTokens 截断保护。 */
+export interface BatchSliceResult {
+  reviewId: string;
+  /** 去重保序后的 sliceId 列表。 */
+  sliceIds: string[];
+  shuffleSeed: number;
+  /** 全部切片实际输出的 token 估算之和（<= maxTokens）。 */
+  estimatedTokens: number;
+  /** 任一切片被总预算截断（含后续切片整体被省略）。 */
+  truncated: boolean;
+  /** 本次施加的总预算。 */
+  maxTokens: number;
+  /** 各切片（已按总预算截断），顺序与 sliceIds 一致。 */
+  slices: SliceResult[];
 }
 
 /** `buildInventory` 的 files[] 实际形态：在 InventoryFile 之上透传 rename 旧路径与文件级 signatureChanged。 */
@@ -189,6 +216,8 @@ interface PreparedFile {
   plan: PlanFile;
   entry: InventoryEntry;
   isBinary: boolean;
+  /** git submodule / 嵌套仓：不读取内容、不切片，覆盖率直接 skipped。 */
+  isGitlink: boolean;
   /** 切片坐标空间下的内容（deleted → 旧内容）。 */
   content: string | null;
   changedSymbols: ChangedSymbolInfo[];
@@ -392,7 +421,15 @@ function collectEntries(repoPath: string, refs: GitRefs, mode: InventoryParams["
   if (mode === "audit") {
     for (const file of listAuditFiles(repoPath, listOptions)) {
       if (seen.has(file.path)) continue;
-      entries.push({ path: file.path, status: "modified", addedLines: 0, deletedLines: 0, isBinary: file.isBinary, changed: false });
+      entries.push({
+        path: file.path,
+        status: "modified",
+        addedLines: 0,
+        deletedLines: 0,
+        isBinary: file.isBinary,
+        ...(file.isGitlink ? { isGitlink: true } : {}),
+        changed: false,
+      });
     }
     entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
@@ -454,6 +491,7 @@ async function prepareFile(
       },
       entry,
       isBinary: true,
+      isGitlink: false,
       content: null,
       changedSymbols: [],
       symbolCount: 0,
@@ -491,6 +529,8 @@ async function prepareFile(
   }
 
   const small = lineCount <= SMALL_FILE_FULL_LINES;
+  // diff 模式下被修改的测试文件：不整文件展开（仅保留 hunk + AST 扩展块），避免单测文件撑爆切片；新增 / 删除文件全部内容都是审查对象，仍整文件输出
+  const suppressWholeFile = entry.changed && isTestFilePath(path);
   // added / untracked / deleted 的 changedSymbols 已枚举全部符号，无需再解析一遍；未变更文件与带 hunk 的变更文件需要完整符号表
   const needsSymbols = !entry.changed || hunks.length > 0;
   const extracted = needsSymbols ? await extractSymbols(path, content) : null;
@@ -502,9 +542,9 @@ async function prepareFile(
   let nativeFormat: SliceFormat;
   let wholeFile: boolean;
   if (hunks.length > 0) {
-    // 修改 / rename+修改：diff hunk + AST 扩展块；小文件直接以整文件源码替代扩展块
+    // 修改 / rename+修改：diff hunk + AST 扩展块；小文件直接以整文件源码替代扩展块（测试文件除外）
     nativeFormat = "diff_ast";
-    wholeFile = small;
+    wholeFile = small && !suppressWholeFile;
   } else if (!entry.changed || entry.status === "renamed") {
     // 未变更文件 / 纯 rename：小文件整文件，大文件签名级摘要
     nativeFormat = small ? "full" : "skeleton";
@@ -539,6 +579,40 @@ async function prepareFile(
     hunks,
     hunkBodies,
     symbols,
+    atoms: [],
+    isGitlink: false,
+  };
+}
+
+/** git submodule / 嵌套仓：不读内容、不做 AST、不切片，到账字段与 binary 同样直接 skipped（reason: gitlink）。 */
+function prepareGitlink(repoPath: string, entry: InventoryEntry, astRuntimeStatus: AstRuntimeStatus): PreparedFile {
+  const fileRef: FileRef = { repo: repoPath, path: entry.path };
+  const oldFileRef = entry.oldPath !== undefined ? { repo: repoPath, path: entry.oldPath } : undefined;
+  const runtime = { astMode: astRuntimeStatus.astMode, ...(astRuntimeStatus.fallbackReason ? { fallbackReason: astRuntimeStatus.fallbackReason } : {}) };
+  return {
+    plan: {
+      fileRef,
+      ...(oldFileRef ? { oldFileRef } : {}),
+      status: entry.status,
+      coordinateSpace: "new",
+      nativeFormat: "full",
+      ...runtime,
+      lineCount: 0,
+      sha256: "",
+      ranges: [],
+      wholeFile: false,
+      parts: [],
+    },
+    entry,
+    isBinary: false,
+    isGitlink: true,
+    content: null,
+    changedSymbols: [],
+    symbolCount: 0,
+    riskTags: [],
+    hunks: [],
+    hunkBodies: [],
+    symbols: [],
     atoms: [],
   };
 }
@@ -808,7 +882,8 @@ function loadPlan(reviewId: string): SlicePlan {
  * 建账与切片：解析评审范围 → 读取内容（dirty 落只读快照 / committed 读 blob）→ AST 分析 → 原子块 → 预算装箱 → 台账。
  * - `sinceReviewId` 仅接受 committed review；无新变更时返回空清单（`files: []`, `slices: []`, `coverage.total === 0`），不做 clean 回退，
  *   并把上次未解决（非 rejected_false_positive）的 finding 与仍 open 的继承 finding 继承到 `inheritedFindings`；
- * - binary 文件直接记 `coverageStatus: "skipped", skipReason: "binary"`，绝不进入 AST 或切片。
+ * - binary 文件直接记 `coverageStatus: "skipped", skipReason: "binary"`，绝不进入 AST 或切片；
+ * - git submodule / 嵌套仓（gitlink）同样直接记 `coverageStatus: "skipped", skipReason: "gitlink"`（`isBinary: false`, `lineCount: 0`），绝不尝试把目录当普通文件读取。
  */
 export async function buildInventory(params: InventoryParams): Promise<InventoryDetails> {
   if (!params || typeof params !== "object") throw new Error("buildInventory 入参不能为空");
@@ -844,6 +919,10 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
   const prepared: PreparedFile[] = [];
   const repoSnapshots: Record<string, SnapshotFileMeta> = {};
   for (const entry of collectEntries(repoPath, refs, params.mode, listOptions)) {
+    if (entry.isGitlink) {
+      prepared.push(prepareGitlink(repoPath, entry, astRuntimeStatus));
+      continue;
+    }
     const contents = loadFileContents(repoPath, refs, entry);
     const file = await prepareFile(repoPath, refs, entry, contents, astRuntimeStatus);
     if (!file.isBinary) {
@@ -860,7 +939,7 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     prepared.push(file);
   }
 
-  const textFiles = prepared.filter((file) => !file.isBinary);
+  const textFiles = prepared.filter((file) => !file.isBinary && !file.isGitlink);
   const slices = packSlices(textFiles, maxSliceTokens);
 
   const files: InventoryFileDetails[] = prepared.map((file) => ({
@@ -870,6 +949,7 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     addedLines: file.entry.addedLines,
     deletedLines: file.entry.deletedLines,
     isBinary: file.isBinary,
+    ...(file.isGitlink ? { isGitlink: true } : {}),
     lineCount: file.plan.lineCount,
     ...(file.plan.sha256 ? { sha256: file.plan.sha256 } : {}),
     astMode: file.plan.astMode,
@@ -877,9 +957,9 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     riskTags: file.riskTags,
     changedSymbols: file.changedSymbols,
     symbolCount: file.symbolCount,
-    partIds: file.isBinary ? [file.plan.fileRef.path] : file.plan.parts.map((part) => part.partId),
-    coverageStatus: file.isBinary ? "skipped" : "pending",
-    ...(file.isBinary ? { skipReason: "binary" } : {}),
+    partIds: file.isBinary || file.isGitlink ? [file.plan.fileRef.path] : file.plan.parts.map((part) => part.partId),
+    coverageStatus: file.isBinary || file.isGitlink ? "skipped" : "pending",
+    ...(file.isBinary ? { skipReason: "binary" } : file.isGitlink ? { skipReason: "gitlink" } : {}),
     signatureChanged: file.changedSymbols.some((symbol) => symbol.signatureChanged),
   }));
 
@@ -889,11 +969,19 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
       coverage.push({ target: file.plan.fileRef.path, repo: file.plan.fileRef.repo, kind: "file", status: "skipped", reason: "binary" });
       continue;
     }
+    if (file.isGitlink) {
+      coverage.push({ target: file.plan.fileRef.path, repo: file.plan.fileRef.repo, kind: "file", status: "skipped", reason: "gitlink" });
+      continue;
+    }
     for (const part of file.plan.parts) coverage.push({ target: part.partId, repo: file.plan.fileRef.repo, kind: "part", status: "pending" });
   }
 
   const plan: SlicePlan = { schemaVersion: PLAN_SCHEMA_VERSION, reviewId, repoPath, maxSliceTokens, files: textFiles.map((file) => file.plan) };
   const totalChangedLines = textFiles.reduce((sum, file) => sum + file.entry.addedLines + file.entry.deletedLines, 0);
+  // autoContracted 以核心源码（非测试 / 非文档）口径判定：大量测试 / 文档改动不应阻止小变更收缩
+  const coreFiles = textFiles.filter((file) => isCoreSourceFilePath(file.plan.fileRef.path));
+  const coreChangedLines = coreFiles.reduce((sum, file) => sum + file.entry.addedLines + file.entry.deletedLines, 0);
+  const coreChangedFileCount = coreFiles.length;
   const sinceReviewId = params.sinceReviewId;
 
   savePlan(plan);
@@ -939,8 +1027,18 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     slices,
     coverage: summarizeCoverage(state.coverage),
     ...(inherited.length > 0 ? { inheritedFindings: inherited } : {}),
-    recommendedStrategy: planRecommendedStrategy({ mode: params.mode, effort, reviewId, totalChangedLines, changedFileCount: textFiles.length }),
+    recommendedStrategy: planRecommendedStrategy({
+      mode: params.mode,
+      effort,
+      reviewId,
+      totalChangedLines,
+      changedFileCount: textFiles.length,
+      coreChangedLines,
+      coreChangedFileCount,
+    }),
     totalChangedLines,
+    coreChangedLines,
+    coreChangedFileCount,
     totalEstimatedTokens: slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0),
   };
 }
@@ -1086,28 +1184,41 @@ function applyTokenCap(items: SliceItem[], budget: number): { items: SliceItem[]
   return { items: output, truncated };
 }
 
-/**
- * 读取切片：按 shuffleSeed 确定性重排条目并渲染内容（dirty 读快照、committed 读登记 blob）。
- * `format` 缺省为切片原生格式；显式 "skeleton" / "full" 在各 part 的行范围内覆盖渲染。
- */
-export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
-  if (!params || typeof params !== "object") throw new Error("readSlice 入参不能为空");
-  const reviewId = assertValidReviewId(params.reviewId);
-  if (typeof params.sliceId !== "string" || params.sliceId.trim() === "") throw new Error("sliceId 不能为空");
-  const requested = params.format ?? "diff_ast";
-  if (!SLICE_FORMATS.includes(requested)) throw new Error(`format 非法: ${String(params.format)}（仅允许 ${SLICE_FORMATS.join(" / ")}）`);
-  const includeFullFileIfSmall = params.includeFullFileIfSmall !== false;
+/** 批量读取（sliceIds）的默认总预算：两个单切片预算、切片上限与宿主截断安全线三者取小。 */
+export function defaultBatchSliceBudget(maxSliceTokens: number): number {
+  return Math.min(MAX_SLICE_TOKENS, maxSliceTokens * 2, MAX_BATCH_SLICE_TOKENS);
+}
 
+interface SliceContext {
+  state: LedgerState;
+  planFiles: Map<string, PlanFile>;
+  cache: Map<string, string>;
+}
+
+function loadSliceContext(reviewId: string): SliceContext {
   const state = loadLedger(reviewId);
-  const summary = state.slices.find((slice) => slice.sliceId === params.sliceId);
-  if (!summary) throw new Error(`sliceId 不存在: ${params.sliceId}（review ${reviewId} 共 ${state.slices.length} 个切片）`);
-  const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
-  const format: SliceFormat = requested === "diff_ast" ? summary.format : requested;
   const plan = loadPlan(reviewId);
-  const planFiles = new Map(plan.files.map((file) => [canonicalFileKey(file.fileRef), file]));
-  const cache = new Map<string, string>();
-  const options: RenderOptions = { format, native: format === summary.format, includeFullFileIfSmall, budget: state.maxSliceTokens };
+  return { state, planFiles: new Map(plan.files.map((file) => [canonicalFileKey(file.fileRef), file])), cache: new Map<string, string>() };
+}
 
+function resolveRequestedSlice(state: LedgerState, sliceId: string): SliceSummary {
+  const summary = state.slices.find((slice) => slice.sliceId === sliceId);
+  if (!summary) throw new Error(`sliceId 不存在: ${sliceId}（review ${state.reviewId} 共 ${state.slices.length} 个切片）`);
+  return summary;
+}
+
+function assertSliceFormat(requested: SliceFormat | undefined): SliceFormat {
+  const asked = requested ?? "diff_ast";
+  if (!SLICE_FORMATS.includes(asked)) throw new Error(`format 非法: ${String(requested)}（仅允许 ${SLICE_FORMATS.join(" / ")}）`);
+  return asked;
+}
+
+/** 渲染单个切片（按 seed 重排 + 单切片预算封顶），供单读与批量读共用。 */
+async function renderSingleSlice(context: SliceContext, summary: SliceSummary, seed: number, includeFullFileIfSmall: boolean, requested: SliceFormat | undefined): Promise<SliceResult> {
+  const { state, planFiles, cache } = context;
+  const asked = assertSliceFormat(requested);
+  const format: SliceFormat = asked === "diff_ast" ? summary.format : asked;
+  const options: RenderOptions = { format, native: format === summary.format, includeFullFileIfSmall, budget: state.maxSliceTokens };
   const items: SliceItem[] = [];
   for (const partRef of summary.parts) {
     const file = planFiles.get(canonicalFileKey(partRef.fileRef));
@@ -1115,16 +1226,97 @@ export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
     if (!file || !part) throw new Error(`切片计划缺少 ${canonicalFileKey(partRef.fileRef)} ${partRef.partId}，请重新执行 code_review_inventory`);
     items.push(await renderItem(state, file, part, options, cache));
   }
-
   const capped = applyTokenCap(deterministicShuffle(items, seed), state.maxSliceTokens);
   return {
-    reviewId,
+    reviewId: state.reviewId,
     sliceId: summary.sliceId,
     format,
     shuffleSeed: seed,
-    estimatedTokens: capped.items.reduce((sum, item) => sum + item.blocks.reduce((inner, block) => inner + estimateTokens(block.content), 0), 0),
+    estimatedTokens: sumSliceTokens(capped.items),
     truncated: capped.truncated,
     items: capped.items,
     coverageTargets: [summary.sliceId, ...summary.parts.map((part) => part.partId)],
+  };
+}
+
+function sumSliceTokens(items: readonly SliceItem[]): number {
+  return items.reduce((sum, item) => sum + item.blocks.reduce((inner, block) => inner + estimateTokens(block.content), 0), 0);
+}
+
+function assertNoSliceIdConflict(params: ReadSliceParams): void {
+  if (params.sliceId !== undefined && params.sliceIds !== undefined) throw new Error("sliceId 与 sliceIds 只能提供一个");
+}
+
+/**
+ * 读取切片：按 shuffleSeed 确定性重排条目并渲染内容（dirty 读快照、committed 读登记 blob）。
+ * `format` 缺省为切片原生格式；显式 "skeleton" / "full" 在各 part 的行范围内覆盖渲染。
+ * 单切片路径与批量路径（sliceIds）互斥：同时提供报错。
+ */
+export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
+  if (!params || typeof params !== "object") throw new Error("readSlice 入参不能为空");
+  const reviewId = assertValidReviewId(params.reviewId);
+  assertNoSliceIdConflict(params);
+  if (typeof params.sliceId !== "string" || params.sliceId.trim() === "") throw new Error("sliceId 不能为空（或改用 sliceIds 批量读取）");
+  assertSliceFormat(params.format);
+  const includeFullFileIfSmall = params.includeFullFileIfSmall !== false;
+  const context = loadSliceContext(reviewId);
+  const summary = resolveRequestedSlice(context.state, params.sliceId);
+  const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
+  return renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format);
+}
+
+/**
+ * 批量读取多个切片：一次调用取回 `sliceIds`（1..MAX_BATCH_SLICE_IDS，去重保序）对应的全部切片，各切片按 shuffleSeed 重排与单切片预算渲染，
+ * 再在拼接后的总输出上施加 `maxTokens` 预算保护（缺省 defaultBatchSliceBudget），超出部分按顺序截断 / 省略并标记 truncated，
+ * 避免一次返回体过大重新触发宿主截断。任一 sliceId 不存在时整体报错，不输出半份结果。
+ */
+export async function readSlices(params: ReadSliceParams): Promise<BatchSliceResult> {
+  if (!params || typeof params !== "object") throw new Error("readSlices 入参不能为空");
+  const reviewId = assertValidReviewId(params.reviewId);
+  assertNoSliceIdConflict(params);
+  const ids = params.sliceIds;
+  if (ids === undefined || !Array.isArray(ids) || ids.length < 1 || ids.length > MAX_BATCH_SLICE_IDS) {
+    throw new Error(`sliceIds 必须为 1..${MAX_BATCH_SLICE_IDS} 个 sliceId 的非空数组（实际 ${Array.isArray(ids) ? ids.length : typeof ids}）`);
+  }
+  for (const sliceId of ids) {
+    if (typeof sliceId !== "string" || sliceId.trim() === "") throw new Error("sliceIds 含空 sliceId");
+  }
+  assertSliceFormat(params.format);
+  const includeFullFileIfSmall = params.includeFullFileIfSmall !== false;
+  const context = loadSliceContext(reviewId);
+  const maxTokens = params.maxTokens ?? defaultBatchSliceBudget(context.state.maxSliceTokens);
+  if (!Number.isInteger(maxTokens) || maxTokens < MIN_SLICE_TOKENS || maxTokens > MAX_SLICE_TOKENS) {
+    throw new Error(`maxTokens 必须是 ${MIN_SLICE_TOKENS}-${MAX_SLICE_TOKENS} 的整数: ${String(params.maxTokens)}`);
+  }
+  const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
+  const sliceIds = [...new Set(ids as string[])];
+  const summaries = sliceIds.map((sliceId) => resolveRequestedSlice(context.state, sliceId));
+  const slices: SliceResult[] = [];
+  for (const summary of summaries) slices.push(await renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format));
+  const uncapped = slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0);
+  if (uncapped <= maxTokens) return { reviewId, sliceIds, shuffleSeed: seed, estimatedTokens: uncapped, truncated: false, maxTokens, slices };
+
+  // 总预算保护：把各切片的条目按顺序拼接后统一封顶；被截 / 被省略的块不回传，对应切片标记 truncated
+  const capped = applyTokenCap(slices.flatMap((slice) => slice.items), maxTokens);
+  // applyTokenCap 与拼接顺序一一对应：按各切片条目数切回，丢弃预算耗尽后的空条目
+  let cursor = 0;
+  const cappedSlices = slices.map((slice) => {
+    const items = capped.items.slice(cursor, cursor + slice.items.length).filter((item) => item.blocks.length > 0);
+    cursor += slice.items.length;
+    return {
+      ...slice,
+      items,
+      estimatedTokens: sumSliceTokens(items),
+      truncated: slice.truncated || items.length < slice.items.length || items.some((item) => item.truncated),
+    };
+  });
+  return {
+    reviewId,
+    sliceIds,
+    shuffleSeed: seed,
+    estimatedTokens: sumSliceTokens(capped.items),
+    truncated: true,
+    maxTokens,
+    slices: cappedSlices,
   };
 }
