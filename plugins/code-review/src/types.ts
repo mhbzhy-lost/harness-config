@@ -131,9 +131,17 @@ export const DEDUP_TITLE_JACCARD = 0.4;
 /** 去重规则 2（不要求 category 相同）：行区间间距 <= 25 + 标题 Jaccard >= 0.8（如逐字同标题、仅类别命名不同）。 */
 export const DEDUP_HIGH_SIMILARITY_LINE_GAP = 25;
 export const DEDUP_HIGH_SIMILARITY_JACCARD = 0.8;
-/** 去重规则 3（仅跨 passId）：行区间间距 <= 3 且共享至少 1 个 >= 4 字符的完整代码标识符（驼峰 / 下划线 / 点号复合标识符），或行距 <= 25 且 Jaccard >= 0.75。 */
+/**
+ * 去重规则 3（仅跨 passId）：行区间间距 <= 3 且共享至少 1 个「具体」完整代码标识符——排除与文件名容器词干同名的大写开头标识符（如 KVStorage.swift 中的 KVStorage），
+ * 点号链 receiver 仅在末段成员有交集或成员以普通词出现在另一侧时才算共享（FileEnv.useDownloader vs FileEnv.deinit 不合并）；或行距 <= 25 且 Jaccard >= 0.75。
+ */
 export const DEDUP_CROSS_PASS_LINE_GAP = 3;
 export const DEDUP_CROSS_PASS_JACCARD = 0.75;
+/**
+ * submit_candidates 候选并入既有 finding 时命中的去重规则：
+ * `idempotent`（同 pass 对已含该 passId 的 finding 重提）/ `rule1_same_category` / `rule2_high_similarity` / `rule3_cross_pass_identifier`。
+ */
+export type DedupMatchRule = "idempotent" | "rule1_same_category" | "rule2_high_similarity" | "rule3_cross_pass_identifier";
 /** code_review_slice 批量读取（sliceIds）的上限与整份输出默认 token 预算上限（防宿主截断）。 */
 export const MAX_BATCH_SLICE_IDS = 8;
 export const MAX_BATCH_SLICE_TOKENS = 18000;
@@ -869,6 +877,20 @@ export interface StoredFinding {
   confidence: ConfidenceLevel;
   createdAt: string;
   updatedAt: string;
+}
+
+/** submit_candidates 的合并摘要：哪些候选（findings[] 原始下标）因哪条规则并入了哪个 finding。 */
+export interface MergedFindingDetail {
+  candidateIndices: number[];
+  findingId: string;
+  matchRule: DedupMatchRule;
+  /** 被并入的既有 finding 标题（合并不改写标题）。 */
+  title: string;
+  fileRef: FileRef;
+  /** 合并后行区间起止（并集）。 */
+  startLine: number;
+  endLine: number;
+  category: string;
 }
 
 export interface InheritedResolution {

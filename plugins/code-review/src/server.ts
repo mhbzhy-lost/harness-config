@@ -14,7 +14,8 @@
  * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列（含未以换行结尾的尾行）、stdout 刷写完毕后以 0 退出。
  * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
  * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用 0 缩进多行序列化（compactMultilineJson，宿主落盘后可分页读取）；`code_review_slice` 直接输出可读 Markdown 切片，
- * `render_report` / `get_findings` 直接输出 markdown；台账写动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
+ * `render_report` / `get_findings` 直接输出 markdown；台账写动作仅返回摘要（不回传完整 state），避免宿主截断大响应；
+ * `submit_candidates` 仅在确有候选合并时附带 mergedDetails（命中规则 / 候选下标 / 并集行区间），无合并时响应键保持不变。
  * 作为模块被 import 时不启动 stdio 循环（仅直接执行时启动）：薄 CLI `src/cli.ts` 复用导出的 `callTool`，
  * 与 MCP 共享同一份 Schema 校验、业务分发与跨进程台账锁。
  * 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
@@ -815,13 +816,13 @@ async function dispatchLedger(args: Record<string, unknown>): Promise<{ data: un
     }
     case "submit_candidates": {
       const coverageEntries = args.coverageEntries as MarkCoverageEntry[] | undefined;
-      const { accepted, merged, rejected, coverageSummary } = await submitCandidates(reviewId, {
+      const { accepted, merged, mergedDetails, rejected, coverageSummary } = await submitCandidates(reviewId, {
         passId: args.passId as string,
         ...(args.reviewerModel !== undefined ? { reviewerModel: args.reviewerModel as string } : {}),
         findings: args.findings as CandidateFindingInput[],
         ...(coverageEntries !== undefined ? { coverageEntries } : {}),
       });
-      return { data: { action, accepted: accepted.map(findingSummary), merged, rejected, ...(coverageSummary ? { coverageSummary } : {}) } };
+      return { data: { action, accepted: accepted.map(findingSummary), merged, rejected, ...(mergedDetails.length > 0 ? { mergedDetails } : {}), ...(coverageSummary ? { coverageSummary } : {}) } };
     }
     case "record_vote": {
       const lens = args.lens as VoteLens;

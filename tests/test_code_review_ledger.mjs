@@ -1360,6 +1360,177 @@ test("test_cross_pass_dedup_merges_anima_samples_sharing_code_identifiers_and_ke
     assert.equal(ledger.loadLedger(samePassReview).findings.length, 2);
   }));
 
+// 12b. 跨 pass 去重规则 3 收紧：文件名容器词干 / 同 receiver 互斥成员不得误合并，同成员与小驼峰函数名仍正常合并
+test("test_cross_pass_dedup_prevents_class_stem_and_disjoint_member_false_merge", async () =>
+  withStateDir(async ({ base }) => {
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, {
+      "FileEnvManager.swift": sourceLines(300, "fem"),
+      "Modules/KVStorage.swift": sourceLines(200, "kvs"),
+      "src/storage.ts": sourceLines(100, "st"),
+      "src/buildMultiGraph.ts": sourceLines(100, "bmg"),
+      "src/regional-multi.ts": sourceLines(100, "rm"),
+    });
+    // 反例统一使用不同 category，避免规则 1（同 category + Jaccard >= 0.4）干扰对规则 3 的判定
+    const createReview = (reviewId) => ledger.createLedger(makeInit(reviewId, repo, { headCommit: head, repoHeadCommits: { [repo]: head } }));
+    const assertNotMerged = (label, second) => {
+      assert.equal(second.accepted.length, 1, `${label}: 第二份报告应作为独立 finding 入账（merged=${JSON.stringify(second.merged)}）`);
+      assert.deepEqual(second.merged, [], label);
+      assert.deepEqual(second.mergedDetails, [], label);
+    };
+
+    // 反例 1（真实 MR2 样本）：FileEnvManager.swift 中 FileEnv.useDownloader vs FileEnv.deinit —— 仅共享类名词干 FileEnv
+    createReview("review-dedup-fileenv-manager");
+    const femFirst = await ledger.submitCandidates("review-dedup-fileenv-manager", {
+      passId: "p1",
+      findings: [
+        candidate("FileEnvManager.swift", 210, {
+          endLine: 223,
+          category: "concurrency",
+          severity: "high",
+          title: "共享 FileEnv.useDownloader 无同步读写，下载策略存在新的数据竞争",
+        }),
+      ],
+    });
+    assert.equal(femFirst.accepted.length, 1, JSON.stringify(femFirst.rejected));
+    assert.deepEqual(femFirst.mergedDetails, []);
+    const femSecond = await ledger.submitCandidates("review-dedup-fileenv-manager", {
+      passId: "p2",
+      findings: [
+        candidate("FileEnvManager.swift", 210, {
+          endLine: 212,
+          category: "correctness",
+          title: "旧代 FileEnv.deinit 会跨代删除新实例正在使用的 tmpPath",
+        }),
+      ],
+    });
+    assertNotMerged("FileEnv.useDownloader vs FileEnv.deinit", femSecond);
+    assert.equal(ledger.loadLedger("review-dedup-fileenv-manager").findings.length, 2);
+
+    // 反例 2：裸容器类名 KVStorage（与文件名同名）
+    createReview("review-dedup-kvstorage-bare");
+    await ledger.submitCandidates("review-dedup-kvstorage-bare", {
+      passId: "p1",
+      findings: [candidate("Modules/KVStorage.swift", 30, { category: "concurrency", title: "KVStorage 写操作未加锁" })],
+    });
+    const kvsBare = await ledger.submitCandidates("review-dedup-kvstorage-bare", {
+      passId: "p2",
+      findings: [candidate("Modules/KVStorage.swift", 30, { category: "correctness", title: "KVStorage 配额阈值下限缺失" })],
+    });
+    assertNotMerged("裸 KVStorage vs KVStorage", kvsBare);
+
+    // 反例 3：同 receiver 不同成员 CacheStore.read vs CacheStore.evict（receiver 并非文件名）
+    createReview("review-dedup-cachestore-members");
+    await ledger.submitCandidates("review-dedup-cachestore-members", {
+      passId: "p1",
+      findings: [candidate("src/storage.ts", 40, { category: "concurrency", title: "CacheStore.read 存在竞态" })],
+    });
+    const cacheStore = await ledger.submitCandidates("review-dedup-cachestore-members", {
+      passId: "p2",
+      findings: [candidate("src/storage.ts", 40, { category: "resource", title: "CacheStore.evict 导致泄漏" })],
+    });
+    assertNotMerged("CacheStore.read vs CacheStore.evict", cacheStore);
+
+    // 反例 4：透明单例段 FileEnv.shared.download vs FileEnv.shared.deinit（末段互斥）
+    createReview("review-dedup-fileenv-shared");
+    await ledger.submitCandidates("review-dedup-fileenv-shared", {
+      passId: "p1",
+      findings: [candidate("src/storage.ts", 60, { category: "concurrency", title: "FileEnv.shared.download 竞态" })],
+    });
+    const fileEnvShared = await ledger.submitCandidates("review-dedup-fileenv-shared", {
+      passId: "p2",
+      findings: [candidate("src/storage.ts", 60, { category: "performance", title: "FileEnv.shared.deinit 阻塞" })],
+    });
+    assertNotMerged("FileEnv.shared.download vs FileEnv.shared.deinit", fileEnvShared);
+
+    // 正例 1：同文件同成员 KVStorage.setItem → 合并，并返回并集行区间与合并摘要
+    createReview("review-dedup-kvstorage-member");
+    const kvsFirst = await ledger.submitCandidates("review-dedup-kvstorage-member", {
+      passId: "p1",
+      findings: [candidate("Modules/KVStorage.swift", 120, { endLine: 125, category: "concurrency", title: "KVStorage.setItem 并发丢更新" })],
+    });
+    assert.equal(kvsFirst.accepted.length, 1, JSON.stringify(kvsFirst.rejected));
+    const kvsSecond = await ledger.submitCandidates("review-dedup-kvstorage-member", {
+      passId: "p2",
+      findings: [
+        candidate("Modules/KVStorage.swift", 121, { endLine: 126, category: "correctness", title: "KVStorage.setItem 写入路径缺校验" }),
+        // 同批混入一条独立候选，验证 candidateIndices 取 findings[] 原始下标而非合并序号
+        candidate("Modules/KVStorage.swift", 180, { category: "logic", title: "persist throttle window drift" }),
+      ],
+    });
+    assert.equal(kvsSecond.accepted.length, 1, JSON.stringify(kvsSecond.rejected));
+    assert.deepEqual(kvsSecond.merged, [kvsFirst.accepted[0].findingId]);
+    assert.equal(kvsSecond.mergedDetails.length, 1);
+    assert.deepEqual(
+      {
+        candidateIndices: kvsSecond.mergedDetails[0].candidateIndices,
+        findingId: kvsSecond.mergedDetails[0].findingId,
+        matchRule: kvsSecond.mergedDetails[0].matchRule,
+        title: kvsSecond.mergedDetails[0].title,
+        startLine: kvsSecond.mergedDetails[0].startLine,
+        endLine: kvsSecond.mergedDetails[0].endLine,
+        category: kvsSecond.mergedDetails[0].category,
+      },
+      {
+        candidateIndices: [0],
+        findingId: kvsFirst.accepted[0].findingId,
+        matchRule: "rule3_cross_pass_identifier",
+        title: "KVStorage.setItem 并发丢更新",
+        startLine: 120,
+        endLine: 126,
+        category: "concurrency",
+      },
+      "mergedDetails 聚合 candidateIndices / matchRule 与合并后的并集行区间",
+    );
+    assert.deepEqual(kvsSecond.mergedDetails[0].fileRef, kvsFirst.accepted[0].fileRef);
+
+    // 正例 2：小驼峰函数同名文件 buildMultiGraph.ts 中的 buildMultiGraph 不被文件名泛化误杀
+    createReview("review-dedup-buildmultigraph");
+    const bmgFirst = await ledger.submitCandidates("review-dedup-buildmultigraph", {
+      passId: "p1",
+      findings: [candidate("src/buildMultiGraph.ts", 20, { category: "correctness", title: "buildMultiGraph 放宽 framing" })],
+    });
+    const bmgSecond = await ledger.submitCandidates("review-dedup-buildmultigraph", {
+      passId: "p2",
+      findings: [candidate("src/buildMultiGraph.ts", 22, { category: "logic", title: "buildMultiGraph 上游未同步" })],
+    });
+    assert.deepEqual([bmgSecond.accepted.length, bmgSecond.merged], [0, [bmgFirst.accepted[0].findingId]], JSON.stringify(bmgSecond));
+    assert.equal(bmgSecond.mergedDetails[0].matchRule, "rule3_cross_pass_identifier");
+
+    // 正例 3：成员以普通词出现在另一侧：LAYOUT_SPECS.starter vs LAYOUT_SPECS.top_bottom 的 starter
+    createReview("review-dedup-layout-specs");
+    const specsFirst = await ledger.submitCandidates("review-dedup-layout-specs", {
+      passId: "p1",
+      findings: [candidate("src/regional-multi.ts", 50, { category: "correctness", title: "LAYOUT_SPECS.starter 正则未匹配" })],
+    });
+    const specsSecond = await ledger.submitCandidates("review-dedup-layout-specs", {
+      passId: "p2",
+      findings: [candidate("src/regional-multi.ts", 52, { category: "performance", title: "LAYOUT_SPECS.top_bottom 的 starter 截断前缀" })],
+    });
+    assert.deepEqual([specsSecond.accepted.length, specsSecond.merged], [0, [specsFirst.accepted[0].findingId]], JSON.stringify(specsSecond));
+    assert.equal(specsSecond.mergedDetails[0].matchRule, "rule3_cross_pass_identifier");
+
+    // 同 pass 重提（既有 finding 在调用前已含该 passId）→ 合并摘要标记 idempotent，而非命中的规则 1
+    const kvsResubmit = await ledger.submitCandidates("review-dedup-kvstorage-member", {
+      passId: "p1",
+      findings: [candidate("Modules/KVStorage.swift", 120, { endLine: 125, category: "concurrency", title: "KVStorage.setItem 并发丢更新" })],
+    });
+    assert.deepEqual([kvsResubmit.accepted.length, kvsResubmit.merged.length, kvsResubmit.mergedDetails.length], [0, 1, 1]);
+    assert.equal(kvsResubmit.mergedDetails[0].matchRule, "idempotent");
+    assert.deepEqual(kvsResubmit.mergedDetails[0].candidateIndices, [0]);
+    const samePassBatchReview = "review-dedup-same-pass-batch";
+    createReview(samePassBatchReview);
+    const samePassBatch = await ledger.submitCandidates(samePassBatchReview, {
+      passId: "p1",
+      findings: [
+        candidate("src/storage.ts", 70, { category: "logic", title: "flush buffer without bounds check" }),
+        candidate("src/storage.ts", 72, { category: "logic", title: "flush buffer without any bounds check" }),
+      ],
+    });
+    assert.equal(samePassBatch.accepted.length, 1, JSON.stringify(samePassBatch.rejected));
+    assert.deepEqual([samePassBatch.merged.length, samePassBatch.mergedDetails[0].matchRule, samePassBatch.mergedDetails[0].candidateIndices], [1, "rule1_same_category", [1]]);
+  }));
+
 // ---------------------------------------------------------------------------
 // 13. record_votes 批量投票：单次锁、逐条校验、部分拒绝、voterId 继承
 // ---------------------------------------------------------------------------

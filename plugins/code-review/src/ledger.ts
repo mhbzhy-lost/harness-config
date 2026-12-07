@@ -13,8 +13,9 @@
  * - 确定性去重：同文件（canonicalFileKey）+ 行区间重叠或间距 <= DEDUP_LINE_GAP + 归一化标题 token Jaccard >= DEDUP_TITLE_JACCARD
  *   且 category 相同；或同文件 + 行区间间距 <= DEDUP_HIGH_SIMILARITY_LINE_GAP + 标题 Jaccard >= DEDUP_HIGH_SIMILARITY_JACCARD
  *   （不要求 category 相同，解决仅类别命名不同的逐字同标题漏合并）。不同 passId 的候选额外放宽：行距 <= 25 时 Jaccard 门槛降为
- *   DEDUP_CROSS_PASS_JACCARD，行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享 >= 1 个完整代码标识符（驼峰 / 下划线 / 点号复合标识符）即合并；
- *   同 passId 保持严格门槛。同 passId 重复提交幂等（状态文件字节级不变）。
+ *   DEDUP_CROSS_PASS_JACCARD，行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享 >= 1 个「具体」完整代码标识符（排除与文件名容器词干同名的标识符；
+ *   点号链 receiver 须末段成员有交集或成员以普通词出现在另一侧）即合并；同 passId 保持严格门槛。
+ *   同 passId 重复提交幂等（状态文件字节级不变）；合并以 mergedDetails 回传候选下标、命中规则与并集后的行区间。
  * - 批量接口：`record_votes` 在单次锁内逐条校验并写入全部合法票（非法票进 rejected，整批一次 revision）；`submit_candidates` 可顺带
  *   `coverageEntries` 与候选同锁写入（先候选后覆盖，任一条非法整批不落盘）。
  * - 三透镜投票状态机：0/1 票 → unverified；2/2 或 2/3 TP → verified 且封顶 medium；3/3 → verified high；
@@ -59,12 +60,14 @@ import type {
   CoverageSummary,
   CoverageTargetKind,
   DecisiveLocationInput,
+  DedupMatchRule,
   FileRef,
   FindingSeverity,
   InheritedResolutionStatus,
   InventoryFile,
   LedgerInit,
   LedgerState,
+  MergedFindingDetail,
   RejectedSubmission,
   RenderedFinding,
   SlicePartRef,
@@ -160,6 +163,11 @@ export interface SubmitCandidatesResult {
   merged: string[];
   /** 被拒候选：`index` 为 findings[] 下标，`file` 为入参原文（可能为空串），`reason` 为拒因。 */
   rejected: Array<{ index: number; file: string; reason: string }>;
+  /**
+   * 合并摘要：按被并入的 findingId 去重（顺序与 merged 首次出现顺序一致），聚合全部并入候选的 findings[] 原始下标与命中规则；
+   * startLine / endLine / title / category 为合并完成后的最终值（行区间取并集）。
+   */
+  mergedDetails: MergedFindingDetail[];
   /** 仅当入参提供了非空 coverageEntries 时附带的覆盖率汇总。 */
   coverageSummary?: CoverageSummary;
   state: LedgerState;
@@ -943,12 +951,22 @@ interface TitleTokens {
   tokens: Set<string>;
   /** >= 4 字符且含驼峰边界 / 下划线 / 点号的完整代码标识符（小写），用于跨 pass 共享标识符判定。 */
   identifiers: Set<string>;
+  /** 以完整原文形态（不含点号的复合标识符，或整条点号链）出现在标题中的标识符（小写），是 identifiers 的子集。 */
+  standaloneIdentifiers: Set<string>;
+  /** 点号链 receiver（去掉透明单例段后的非末段前缀链，小写）→ 末段成员名（小写）集合。 */
+  dottedTerminalMembers: Map<string, Set<string>>;
 }
 
 const IDENTIFIER_PATTERN = /[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*/g;
 const LOWER_DIGIT = /[a-z0-9]/;
 const UPPER = /[A-Z]/;
 const LOWER = /[a-z]/;
+/** 点号链中仅作单例访问用途、不承载具体成员语义的透明段：推导 receiver → 末段成员时跳过（如 FileEnv.shared.download 的 shared）。 */
+const TRANSPARENT_CHAIN_SEGMENTS: ReadonlySet<string> = new Set(["shared", "default", "instance", "current", "singleton", "global", "companion"]);
+/** 容器 / 类型命名风格的文件名词干后缀（长的在前，保证 Tests 先于 Test、Utils 先于 Util 匹配）。 */
+const CONTAINER_NAME_SUFFIXES = ["Manager", "Service", "Controller", "Handler", "Ability", "Utils", "Util", "Helper", "Cleaner", "Storage", "Tests", "Test", "Spec"];
+const CONTAINER_NAME_SUFFIX_PATTERN = new RegExp(`(?:${CONTAINER_NAME_SUFFIXES.join("|")})$`);
+const NO_IDENTIFIERS: ReadonlySet<string> = new Set();
 
 /** 按下划线 / 点号与驼峰边界（aB、HTTPServer、a2）拆分标识符，保留原始大小写。 */
 function splitIdentifierWords(raw: string): string[] {
@@ -974,6 +992,8 @@ function titleTokens(title: string): TitleTokens {
   const text = title.normalize("NFKC");
   const tokens = new Set<string>();
   const identifiers = new Set<string>();
+  const standaloneIdentifiers = new Set<string>();
+  const dottedTerminalMembers = new Map<string, Set<string>>();
   const markIdentifier = (raw: string): boolean => {
     const words = splitIdentifierWords(raw);
     const compound = words.length > 1 || raw.includes("_") || raw.includes(".");
@@ -985,10 +1005,29 @@ function titleTokens(title: string): TitleTokens {
     }
     return compound;
   };
+  /** 点号链 x.y.z 记为 receiver x → 末段 z 与 x.y → 末段 z（透明段跳过），用于同 receiver 成员交集判定。 */
+  const recordDottedChain = (raw: string): void => {
+    const segments = raw.toLowerCase().split(".");
+    const terminal = segments[segments.length - 1];
+    const receivers: string[] = [];
+    for (const segment of segments.slice(0, -1)) {
+      if (TRANSPARENT_CHAIN_SEGMENTS.has(segment)) continue;
+      receivers.push(segment);
+      const key = receivers.join(".");
+      const members = dottedTerminalMembers.get(key);
+      if (members) members.add(terminal);
+      else dottedTerminalMembers.set(key, new Set([terminal]));
+    }
+  };
   for (const match of text.matchAll(IDENTIFIER_PATTERN)) {
     const raw = match[0];
-    tokens.add(raw.toLowerCase());
+    const whole = raw.toLowerCase();
+    tokens.add(whole);
     if (!markIdentifier(raw)) continue;
+    // 整条点号链 / 不含点号的复合标识符以完整原文形态出现 → standalone
+    if (identifiers.has(whole)) standaloneIdentifiers.add(whole);
+    if (!raw.includes(".")) continue;
+    recordDottedChain(raw);
     // 点号分段（如 LAYOUT_SPECS.starter 中的 LAYOUT_SPECS）也视为可共享的完整标识符
     for (const segment of raw.split(".")) if (segment !== raw) markIdentifier(segment);
   }
@@ -997,7 +1036,7 @@ function titleTokens(title: string): TitleTokens {
     if (run.length === 1) tokens.add(run);
     for (let index = 0; index + 1 < run.length; index += 1) tokens.add(run.slice(index, index + 2));
   }
-  return { tokens, identifiers };
+  return { tokens, identifiers, standaloneIdentifiers, dottedTerminalMembers };
 }
 
 function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
@@ -1013,6 +1052,41 @@ function sharesIdentifier(a: ReadonlySet<string>, b: ReadonlySet<string>): boole
   return false;
 }
 
+/**
+ * 文件名推导出的「泛容器标识符」集合（小写）：仅 basename 去扩展名后以大写字母开头（类型 / 容器命名风格，如 FileEnvManager.swift、
+ * Modules/KVStorage.swift）时生成，含原词干与去掉容器后缀后仍非空的词干；
+ * 小驼峰动词函数同名文件（如 buildMultiGraph.ts）不生成任何泛标识符，避免误杀同名函数。
+ */
+function fileGenericContainerIdentifiers(filePath: string): Set<string> {
+  const generic = new Set<string>();
+  const stem = (filePath.split(/[\\/]/).pop() ?? filePath).replace(/\.[^.]+$/, "");
+  if (!/^[A-Z]/.test(stem)) return generic;
+  generic.add(stem.toLowerCase());
+  const stripped = stem.replace(CONTAINER_NAME_SUFFIX_PATTERN, "");
+  if (stripped !== "") generic.add(stripped.toLowerCase());
+  return generic;
+}
+
+/**
+ * 规则 3 的「具体标识符」共享判定：共享标识符不在文件名泛容器集合内，且满足其一：
+ * - 至少一侧以完整形态 standalone 出现（如 KVStorage.setItem、buildMultiGraph、SHIFTED_LAYOUT_PREFIXES）；
+ * - 两侧均仅作点号链 receiver：末段成员有交集（KVStorage.setItem vs KVStorage.setItem），
+ *   或一侧末段成员以普通词出现在另一侧 tokens 中（LAYOUT_SPECS.starter vs LAYOUT_SPECS.top_bottom 的 starter）。
+ * 仅共享类名词干（FileEnv.useDownloader vs FileEnv.deinit、裸 KVStorage）或同 receiver 互斥成员（CacheStore.read vs CacheStore.evict）时不合并。
+ */
+function sharesSpecificCrossPassIdentifier(existing: TitleTokens, incoming: TitleTokens, generic: ReadonlySet<string>): boolean {
+  for (const identifier of incoming.identifiers) {
+    if (!existing.identifiers.has(identifier) || generic.has(identifier)) continue;
+    if (existing.standaloneIdentifiers.has(identifier) || incoming.standaloneIdentifiers.has(identifier)) return true;
+    const existingMembers = existing.dottedTerminalMembers.get(identifier) ?? NO_IDENTIFIERS;
+    const incomingMembers = incoming.dottedTerminalMembers.get(identifier) ?? NO_IDENTIFIERS;
+    if (sharesIdentifier(existingMembers, incomingMembers)) return true;
+    for (const member of existingMembers) if (incoming.tokens.has(member)) return true;
+    for (const member of incomingMembers) if (existing.tokens.has(member)) return true;
+  }
+  return false;
+}
+
 /** 两个闭区间的行间距：重叠或相邻为 0。 */
 function intervalGap(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
   if (aStart > bEnd) return aStart - bEnd - 1;
@@ -1025,21 +1099,32 @@ function normalizeCategory(category: string): string {
 }
 
 /**
- * 确定性去重：
+ * 确定性去重，返回命中的规则（无命中为 null）：
  * - 规则 1（所有 pass，严格）：同文件 + 同 category + 行距 <= DEDUP_LINE_GAP + 标题 Jaccard >= DEDUP_TITLE_JACCARD；
  * - 规则 2（所有 pass）：行距 <= DEDUP_HIGH_SIMILARITY_LINE_GAP + 标题高度相似（不要求 category）；跨 pass 门槛放宽到 DEDUP_CROSS_PASS_JACCARD；
- * - 规则 3（仅不同 passId）：行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享至少 1 个完整代码标识符。
+ * - 规则 3（仅不同 passId）：行距 <= DEDUP_CROSS_PASS_LINE_GAP 且共享至少 1 个具体完整代码标识符（见 sharesSpecificCrossPassIdentifier）。
  * 同 pass 保留严格门槛，避免同一 pass 故意报的同位置不同缺陷被误合并。
  */
-function isDuplicateOf(existing: StoredFinding, ref: FileRef, category: string, startLine: number, endLine: number, tokens: TitleTokens, passId: string): boolean {
-  if (canonicalFileKey(existing.fileRef) !== canonicalFileKey(ref)) return false;
+function matchDuplicateRule(
+  existing: StoredFinding,
+  ref: FileRef,
+  category: string,
+  startLine: number,
+  endLine: number,
+  tokens: TitleTokens,
+  passId: string,
+): DedupMatchRule | null {
+  if (canonicalFileKey(existing.fileRef) !== canonicalFileKey(ref)) return null;
   const gap = intervalGap(existing.startLine, existing.endLine, startLine, endLine);
   const existingTokens = titleTokens(existing.title);
   const similarity = jaccard(existingTokens.tokens, tokens.tokens);
-  if (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) return true;
+  if (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) return "rule1_same_category";
   const crossPass = !existing.reportedByPasses.includes(passId);
-  if (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= (crossPass ? DEDUP_CROSS_PASS_JACCARD : DEDUP_HIGH_SIMILARITY_JACCARD)) return true;
-  return crossPass && gap <= DEDUP_CROSS_PASS_LINE_GAP && sharesIdentifier(existingTokens.identifiers, tokens.identifiers);
+  if (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= (crossPass ? DEDUP_CROSS_PASS_JACCARD : DEDUP_HIGH_SIMILARITY_JACCARD)) return "rule2_high_similarity";
+  if (crossPass && gap <= DEDUP_CROSS_PASS_LINE_GAP && sharesSpecificCrossPassIdentifier(existingTokens, tokens, fileGenericContainerIdentifiers(ref.path))) {
+    return "rule3_cross_pass_identifier";
+  }
+  return null;
 }
 
 function allocateFindingId(state: LedgerState, ref: FileRef, category: string, startLine: number, endLine: number, title: string): string {
@@ -1055,12 +1140,19 @@ function allocateFindingId(state: LedgerState, ref: FileRef, category: string, s
 
 type IngestOutcome =
   | { kind: "accepted"; finding: StoredFinding }
-  | { kind: "merged"; findingId: string; changed: boolean }
+  | { kind: "merged"; findingId: string; changed: boolean; matchRule: DedupMatchRule }
   | { kind: "rejected"; reason: string; file: string };
+
+/** ingestCandidate 的提交上下文：`resubmittedFindingIds` 为本次调用开始前已含该 passId 的 finding（对它们再次合并视为幂等重提）。 */
+interface IngestContext {
+  passId: string;
+  reviewerModel?: string;
+  resubmittedFindingIds: ReadonlySet<string>;
+}
 
 function ingestCandidate(
   state: LedgerState,
-  context: { passId: string; reviewerModel?: string },
+  context: IngestContext,
   raw: CandidateFindingInput,
 ): IngestOutcome {
   const rejected = (reason: string): IngestOutcome => ({ kind: "rejected", reason, file: typeof raw?.file === "string" ? raw.file : "" });
@@ -1096,8 +1188,18 @@ function ingestCandidate(
   const category = raw.category.trim();
   const tokens = titleTokens(raw.title);
   const now = nowIso();
-  const match = state.findings.find((existing) => isDuplicateOf(existing, ref, category, startLine, endLine as number, tokens, context.passId));
-  if (match) {
+  let match: StoredFinding | undefined;
+  let matchRule: DedupMatchRule | null = null;
+  for (const existing of state.findings) {
+    matchRule = matchDuplicateRule(existing, ref, category, startLine, endLine as number, tokens, context.passId);
+    if (matchRule) {
+      match = existing;
+      break;
+    }
+  }
+  if (match && matchRule) {
+    // 既有 finding 在本次调用前已由同一 pass 报过 → 幂等重提（不再按规则 1/2 标注）
+    if (context.resubmittedFindingIds.has(match.findingId)) matchRule = "idempotent";
     let changed = false;
     if (!match.reportedByPasses.includes(context.passId)) {
       match.reportedByPasses.push(context.passId);
@@ -1121,7 +1223,7 @@ function ingestCandidate(
       changed = true;
     }
     if (changed) match.updatedAt = now;
-    return { kind: "merged", findingId: match.findingId, changed };
+    return { kind: "merged", findingId: match.findingId, changed, matchRule };
   }
 
   const finding: StoredFinding = {
@@ -1174,14 +1276,21 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
   const passId = assertNonEmptyString(input.passId, "passId");
   if (!Array.isArray(input.findings)) throw new Error("findings 必须是数组");
   const reviewerModel = normalizeOptionalString(input.reviewerModel, "reviewerModel");
-  const context = { passId, ...(reviewerModel ? { reviewerModel } : {}) };
   const findings = [...input.findings] as CandidateFindingInput[];
   // coverageEntries 形态校验在锁外完成；target 解析在锁内进行，任一条未知即抛错 → 整批（含候选）不落盘
   if (input.coverageEntries !== undefined && !Array.isArray(input.coverageEntries)) throw new Error("coverageEntries 必须是数组");
   const coverageMarks = ((input.coverageEntries ?? []) as MarkCoverageEntry[]).map(validateCoverageMark);
   return withReviewLock(reviewId, (state) => {
+    const context: IngestContext = {
+      passId,
+      ...(reviewerModel ? { reviewerModel } : {}),
+      resubmittedFindingIds: new Set(
+        state.findings.filter((finding) => finding.reportedByPasses.includes(passId)).map((finding) => finding.findingId),
+      ),
+    };
     const accepted: StoredFinding[] = [];
     const merged: string[] = [];
+    const mergedByFindingId = new Map<string, { candidateIndices: number[]; matchRule: DedupMatchRule }>();
     const rejected: RejectionRecord[] = [];
     let changed = false;
     findings.forEach((raw, index) => {
@@ -1191,18 +1300,42 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
         changed = true;
       } else if (outcome.kind === "merged") {
         merged.push(outcome.findingId);
+        const aggregated = mergedByFindingId.get(outcome.findingId);
+        if (aggregated) {
+          aggregated.candidateIndices.push(index);
+          // 同一 finding 被多条候选并入时优先保留实际命中的去重规则，仅全部为幂等重提才标 idempotent
+          if (aggregated.matchRule === "idempotent" && outcome.matchRule !== "idempotent") aggregated.matchRule = outcome.matchRule;
+        } else {
+          mergedByFindingId.set(outcome.findingId, { candidateIndices: [index], matchRule: outcome.matchRule });
+        }
         changed = changed || outcome.changed;
       } else {
         rejected.push({ index, file: outcome.file, reason: outcome.reason });
       }
     });
+    // 全部候选入账后回读最终 finding，确保 startLine / endLine 为并集后的值
+    const mergedDetails: MergedFindingDetail[] = [];
+    for (const [findingId, aggregated] of mergedByFindingId) {
+      const finding = state.findings.find((item) => item.findingId === findingId);
+      if (!finding) continue;
+      mergedDetails.push({
+        candidateIndices: aggregated.candidateIndices,
+        findingId,
+        matchRule: aggregated.matchRule,
+        title: finding.title,
+        fileRef: finding.fileRef,
+        startLine: finding.startLine,
+        endLine: finding.endLine,
+        category: finding.category,
+      });
+    }
     changed = recordRejections(state, passId, rejected) || changed;
     let coverageChanged = false;
     if (coverageMarks.length > 0) coverageChanged = applyCoverageMarks(state, coverageMarks);
     changed = changed || coverageChanged;
     if (changed) commitMutation(state);
     return {
-      result: { accepted, merged, rejected, ...(coverageMarks.length > 0 ? { coverageSummary: summarizeCoverage(state.coverage) } : {}), state },
+      result: { accepted, merged, mergedDetails, rejected, ...(coverageMarks.length > 0 ? { coverageSummary: summarizeCoverage(state.coverage) } : {}), state },
       persist: changed,
     };
   });

@@ -722,6 +722,16 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     })).structuredContent;
     assert.equal(resubmitted.accepted.length, 0);
     assert.equal(resubmitted.merged.length, 1);
+    // 重提合并附带 mergedDetails（同 pass 幂等重提标记 idempotent）
+    assert.deepEqual(
+      {
+        findingId: resubmitted.mergedDetails[0].findingId,
+        title: resubmitted.mergedDetails[0].title,
+        candidateIndices: resubmitted.mergedDetails[0].candidateIndices,
+        matchRule: resubmitted.mergedDetails[0].matchRule,
+      },
+      { findingId, title: "computeDiscount 新增 rate 参数但未校验范围", candidateIndices: [0], matchRule: "idempotent" },
+    );
     // 越界行号进入 rejected[]，不影响进程
     const badLines = (await client.callTool("code_review_ledger", {
       action: "submit_candidates",

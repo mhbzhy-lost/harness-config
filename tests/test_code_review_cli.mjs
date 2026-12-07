@@ -441,8 +441,13 @@ test("cli: slice 支持 sliceIds 批量读取，ledger 支持 submit_candidates(
       ],
     ),
   );
-  assert.deepEqual(Object.keys(submitted).sort(), ["accepted", "action", "coverageSummary", "merged", "rejected"]);
+  assert.deepEqual(Object.keys(submitted).sort(), ["accepted", "action", "coverageSummary", "merged", "mergedDetails", "rejected"], "发生合并时附带 mergedDetails");
   assert.equal(submitted.accepted.length, 1, "同 pass 同位置相近标题按既有规则合并");
+  assert.deepEqual(
+    [submitted.mergedDetails.length, submitted.mergedDetails[0].matchRule, submitted.mergedDetails[0].candidateIndices, submitted.mergedDetails[0].findingId === submitted.accepted[0].findingId],
+    [1, "rule1_same_category", [1], true],
+    "mergedDetails 指向被并入的 finding，记录候选原始下标与命中规则",
+  );
   assert.deepEqual([submitted.coverageSummary.pending, submitted.coverageSummary.scanned], [0, 1]);
   const findingId = submitted.accepted[0].findingId;
 
