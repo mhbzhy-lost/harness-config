@@ -648,7 +648,9 @@ export function renderBlastRadiusMarkdown(result: BlastRadiusResult): string {
       }
       lines.push("");
       if (symbol.nextOffset !== undefined) {
-        lines.push(`- 下一页示例: \`{ "reviewId": "${result.reviewId}", "symbols": ["${symbol.name}"], "offset": ${symbol.nextOffset} }\``);
+        lines.push(
+          `- 下一页翻页: 复用原查询的 \`repos\` / \`files\` / \`maxMatchesPerSymbol\` / \`includeSnippets\` 并设置 \`"offset": ${symbol.nextOffset}\`（单符号 \`symbols: ["${symbol.name}"]\`）`,
+        );
       }
       lines.push(
         `- 单文件下钻示例: \`{ "reviewId": "${result.reviewId}", "symbols": ["${symbol.name}"], "files": ["${symbol.omittedByFile[0].fileRef.path}"], "includeSnippets": false }\``,
@@ -672,31 +674,30 @@ const COMPACT_JSON_THRESHOLD = 4096;
 /** compactMultilineJson 默认单行 UTF-8 字节上限：数组 / 对象超过即逐元素 / 逐键换行。 */
 const DEFAULT_MAX_LINE_BYTES = 2048;
 
-/**
- * 0 缩进多行 JSON：超过 `maxLineBytes` 的数组 / 对象逐元素 / 逐键换行（按 UTF-8 字节判定行长），原始值与短容器保持单行。
- * 语义与 JSON.stringify 严格一致：先归一 `toJSON()`，数组中 undefined / function / symbol → null，对象跳过这些键；
- * 单个超长字符串值受 JSON 语法限制无法拆行，其余兄弟字段仍正常换行。MCP content.text 与 CLI --raw-json 共用。
- */
-export function compactMultilineJson(data: unknown, maxLineBytes: number = DEFAULT_MAX_LINE_BYTES): string {
-  const value =
-    data !== null && typeof data === "object" && typeof (data as { toJSON?: unknown }).toJSON === "function"
-      ? (data as { toJSON(): unknown }).toJSON()
-      : data;
+function formatNormalizedJson(value: unknown, maxLineBytes: number): string {
   const single = JSON.stringify(value) ?? "null";
   if (Buffer.byteLength(single, "utf8") <= maxLineBytes) return single;
   if (Array.isArray(value)) {
-    return `[\n${value.map((item) => compactMultilineJson(item, maxLineBytes)).join(",\n")}\n]`;
+    return `[\n${value.map((item) => formatNormalizedJson(item, maxLineBytes)).join(",\n")}\n]`;
   }
   if (value !== null && typeof value === "object") {
-    const entries: string[] = [];
-    for (const key of Object.keys(value)) {
-      const item = (value as Record<string, unknown>)[key];
-      if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
-      entries.push(`${JSON.stringify(key)}:${compactMultilineJson(item, maxLineBytes)}`);
-    }
+    const entries = Object.keys(value).map(
+      (key) => `${JSON.stringify(key)}:${formatNormalizedJson((value as Record<string, unknown>)[key], maxLineBytes)}`,
+    );
     return `{\n${entries.join(",\n")}\n}`;
   }
   return single;
+}
+
+/**
+ * 0 缩进多行 JSON：超过 `maxLineBytes` 的数组 / 对象逐元素 / 逐键换行（按 UTF-8 字节判定行长），原始值与短容器保持单行。
+ * 先经标准 JSON.stringify 一次性归一（完整保留 toJSON(key)、稀疏数组→null、undefined/function/symbol 省略语义），
+ * 超限时再对其解析结果做零缩进多行排版；单个超长字符串值受 JSON 语法限制无法拆行，其余兄弟字段仍正常换行。MCP content.text 与 CLI --raw-json 共用。
+ */
+export function compactMultilineJson(data: unknown, maxLineBytes: number = DEFAULT_MAX_LINE_BYTES): string {
+  const single = JSON.stringify(data) ?? "null";
+  if (Buffer.byteLength(single, "utf8") <= maxLineBytes) return single;
+  return formatNormalizedJson(JSON.parse(single), maxLineBytes);
 }
 
 function jsonText(data: unknown): string {

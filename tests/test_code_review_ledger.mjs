@@ -1370,6 +1370,7 @@ test("test_cross_pass_dedup_prevents_class_stem_and_disjoint_member_false_merge"
       "src/storage.ts": sourceLines(100, "st"),
       "src/buildMultiGraph.ts": sourceLines(100, "bmg"),
       "src/regional-multi.ts": sourceLines(100, "rm"),
+      "src/CacheStore.test.ts": sourceLines(100, "ct"),
     });
     // 反例统一使用不同 category，避免规则 1（同 category + Jaccard >= 0.4）干扰对规则 3 的判定
     const createReview = (reviewId) => ledger.createLedger(makeInit(reviewId, repo, { headCommit: head, repoHeadCommits: { [repo]: head } }));
@@ -1529,6 +1530,37 @@ test("test_cross_pass_dedup_prevents_class_stem_and_disjoint_member_false_merge"
     });
     assert.equal(samePassBatch.accepted.length, 1, JSON.stringify(samePassBatch.rejected));
     assert.deepEqual([samePassBatch.merged.length, samePassBatch.mergedDetails[0].matchRule, samePassBatch.mergedDetails[0].candidateIndices], [1, "rule1_same_category", [1]]);
+
+    // 回归 F-fb55771909c9：双扩展文件名（CacheStore.test.ts）同样识别容器类名词干，防裸类名误合并
+    createReview("review-dedup-double-ext");
+    await ledger.submitCandidates("review-dedup-double-ext", {
+      passId: "p1",
+      findings: [candidate("src/CacheStore.test.ts", 20, { category: "correctness", title: "CacheStore 初始化泄漏" })],
+    });
+    const doubleExtSecond = await ledger.submitCandidates("review-dedup-double-ext", {
+      passId: "p2",
+      findings: [candidate("src/CacheStore.test.ts", 20, { category: "concurrency", title: "CacheStore.read 缓存污染" })],
+    });
+    assertNotMerged("双扩展文件 CacheStore.test.ts 裸类名不误合并", doubleExtSecond);
+
+    // 回归 F-d9e8cc8bf42b：跨 pass 单批提交两条仅依赖 rule3 的重复项，首次合并后不得剥夺同批第二条的 crossPass 资格
+    createReview("review-dedup-cross-pass-batch");
+    const crossSeed = await ledger.submitCandidates("review-dedup-cross-pass-batch", {
+      passId: "p1",
+      findings: [candidate("src/buildMultiGraph.ts", 20, { category: "correctness", title: "buildMultiGraph 放宽 framing" })],
+    });
+    const crossBatch = await ledger.submitCandidates("review-dedup-cross-pass-batch", {
+      passId: "p2",
+      findings: [
+        candidate("src/buildMultiGraph.ts", 21, { category: "logic", title: "buildMultiGraph 上游未同步" }),
+        candidate("src/buildMultiGraph.ts", 22, { category: "performance", title: "buildMultiGraph 缺少边界守卫" }),
+      ],
+    });
+    assert.equal(crossBatch.accepted.length, 0, `同批第二条不应新入账: ${JSON.stringify(crossBatch)}`);
+    assert.deepEqual(crossBatch.merged, [crossSeed.accepted[0].findingId, crossSeed.accepted[0].findingId]);
+    assert.equal(crossBatch.mergedDetails.length, 1);
+    assert.deepEqual(crossBatch.mergedDetails[0].candidateIndices, [0, 1]);
+    assert.equal(crossBatch.mergedDetails[0].matchRule, "rule3_cross_pass_identifier");
   }));
 
 // ---------------------------------------------------------------------------

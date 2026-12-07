@@ -1059,7 +1059,7 @@ function sharesIdentifier(a: ReadonlySet<string>, b: ReadonlySet<string>): boole
  */
 function fileGenericContainerIdentifiers(filePath: string): Set<string> {
   const generic = new Set<string>();
-  const stem = (filePath.split(/[\\/]/).pop() ?? filePath).replace(/\.[^.]+$/, "");
+  const stem = (filePath.split(/[\\/]/).pop() ?? filePath).replace(/(?:\.[^.]+)+$/, "");
   if (!/^[A-Z]/.test(stem)) return generic;
   generic.add(stem.toLowerCase());
   const stripped = stem.replace(CONTAINER_NAME_SUFFIX_PATTERN, "");
@@ -1112,14 +1112,13 @@ function matchDuplicateRule(
   startLine: number,
   endLine: number,
   tokens: TitleTokens,
-  passId: string,
+  crossPass: boolean,
 ): DedupMatchRule | null {
   if (canonicalFileKey(existing.fileRef) !== canonicalFileKey(ref)) return null;
   const gap = intervalGap(existing.startLine, existing.endLine, startLine, endLine);
   const existingTokens = titleTokens(existing.title);
   const similarity = jaccard(existingTokens.tokens, tokens.tokens);
   if (normalizeCategory(existing.category) === normalizeCategory(category) && gap <= DEDUP_LINE_GAP && similarity >= DEDUP_TITLE_JACCARD) return "rule1_same_category";
-  const crossPass = !existing.reportedByPasses.includes(passId);
   if (gap <= DEDUP_HIGH_SIMILARITY_LINE_GAP && similarity >= (crossPass ? DEDUP_CROSS_PASS_JACCARD : DEDUP_HIGH_SIMILARITY_JACCARD)) return "rule2_high_similarity";
   if (crossPass && gap <= DEDUP_CROSS_PASS_LINE_GAP && sharesSpecificCrossPassIdentifier(existingTokens, tokens, fileGenericContainerIdentifiers(ref.path))) {
     return "rule3_cross_pass_identifier";
@@ -1143,11 +1142,12 @@ type IngestOutcome =
   | { kind: "merged"; findingId: string; changed: boolean; matchRule: DedupMatchRule }
   | { kind: "rejected"; reason: string; file: string };
 
-/** ingestCandidate 的提交上下文：`resubmittedFindingIds` 为本次调用开始前已含该 passId 的 finding（对它们再次合并视为幂等重提）。 */
+/** ingestCandidate 的提交上下文：`resubmittedFindingIds` 为本次调用开始前已含该 passId 的 finding，`crossPassCandidateIds` 为本次调用开始前由其他 pass 报过、尚未含该 passId 的 finding（避免同批首次合并后剥夺同批后续候选的跨 pass 去重资格）。 */
 interface IngestContext {
   passId: string;
   reviewerModel?: string;
   resubmittedFindingIds: ReadonlySet<string>;
+  crossPassCandidateIds: ReadonlySet<string>;
 }
 
 function ingestCandidate(
@@ -1191,7 +1191,7 @@ function ingestCandidate(
   let match: StoredFinding | undefined;
   let matchRule: DedupMatchRule | null = null;
   for (const existing of state.findings) {
-    matchRule = matchDuplicateRule(existing, ref, category, startLine, endLine as number, tokens, context.passId);
+    matchRule = matchDuplicateRule(existing, ref, category, startLine, endLine as number, tokens, context.crossPassCandidateIds.has(existing.findingId));
     if (matchRule) {
       match = existing;
       break;
@@ -1286,6 +1286,9 @@ export async function submitCandidates(reviewId: string, input: SubmitCandidates
       ...(reviewerModel ? { reviewerModel } : {}),
       resubmittedFindingIds: new Set(
         state.findings.filter((finding) => finding.reportedByPasses.includes(passId)).map((finding) => finding.findingId),
+      ),
+      crossPassCandidateIds: new Set(
+        state.findings.filter((finding) => !finding.reportedByPasses.includes(passId)).map((finding) => finding.findingId),
       ),
     };
     const accepted: StoredFinding[] = [];

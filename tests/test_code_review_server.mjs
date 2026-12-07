@@ -1296,6 +1296,7 @@ test("test_blast_radius_omitted_by_file_drill_down_and_long_line_cap", { timeout
     assert.match(text, /预算省略/);
     assert.match(text, /### 省略分布（按需下钻）/);
     assert.match(text, /"offset": 2/);
+    assert.match(text, /复用原查询.*maxMatchesPerSymbol/);
     assert.match(text, /"files": \["src\/a\.ts"\]/);
     assert.match(text, /includeSnippets/);
     assert.match(text, /```ts\n\s*1: export function computeDiscount/);
@@ -1435,4 +1436,33 @@ test("test_compact_multiline_json_eliminates_single_line_trap_without_indent_blo
   const cjk = { k: "中".repeat(700) };
   assert.equal(compactMultilineJson(cjk).split("\n").length, 3, '700 个汉字 = 2100 字节 > 2048 → 换行');
   assert.equal(compactMultilineJson({ k: "中".repeat(600) }), JSON.stringify({ k: "中".repeat(600) }), '600 个汉字 = 1800 字节 ≤ 2048 → 单行');
+
+  // 回归 F-4463f7e71617：超过 maxLineBytes 的稀疏数组仍生成合法 JSON（空洞转为 null）
+  const sparse = new Array(2);
+  sparse[1] = "x".repeat(3000);
+  const sparseText = compactMultilineJson(sparse);
+  assert.deepEqual(JSON.parse(sparseText), [null, "x".repeat(3000)], "稀疏数组空洞应按 JSON.stringify 归一为 null");
+
+  // 回归 F-8d8ef22067c7：嵌套 toJSON(key) 仅调用一次、收到正确 key，且返回 undefined 时按 JSON.stringify 省略键
+  let toJsonCalls = 0;
+  let seenKey = "";
+  const withToJson = {
+    pad: "y".repeat(2500),
+    nested: {
+      toJSON(key) {
+        toJsonCalls += 1;
+        seenKey = key;
+        return { kept: key, seq: toJsonCalls };
+      },
+    },
+    dropped: {
+      toJSON() {
+        return undefined;
+      },
+    },
+  };
+  const toJsonText = compactMultilineJson(withToJson);
+  assert.equal(toJsonCalls, 1, "toJSON 只应被调用一次");
+  assert.equal(seenKey, "nested", "toJSON 应收到实际属性键名");
+  assert.deepEqual(JSON.parse(toJsonText), { pad: "y".repeat(2500), nested: { kept: "nested", seq: 1 } });
 });
