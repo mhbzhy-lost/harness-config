@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadLedger } from "../plugins/code-review/src/ledger.ts";
+import { compactMultilineJson } from "../plugins/code-review/src/server.ts";
 
 const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const PLUGIN_ROOT = join(ROOT, "plugins", "code-review");
@@ -185,8 +186,8 @@ test("cli: 别名与完整名等价；--json / --json-file / stdin（含尾行�
   const raw = JSON.parse(expectOk(t, stateDir, ["inventory", "--raw-json", "--json", inventoryArgs]));
   assert.equal(
     normalize(expectOk(t, stateDir, ["code_review_inventory", "--raw-json", "--json", inventoryArgs])).trimEnd(),
-    normalize(JSON.stringify(raw)),
-    "别名与完整工具名输出一致",
+    normalize(compactMultilineJson(raw)),
+    "别名与完整工具名输出一致（--raw-json 为 0 缩进多行 JSON）",
   );
   assert.equal(raw.astRuntimeStatus.astMode, "wasm");
   assert.equal(raw.maxSliceTokens, 9000, "默认切片预算 9000");
@@ -198,10 +199,35 @@ test("cli: 别名与完整名等价；--json / --json-file / stdin（含尾行�
   // 默认输出 content[0].text（inventory 为 compact JSON，与 --raw-json 的 structuredContent 一致）
   const inventoryText = expectOk(t, stateDir, ["inventory", "--json", inventoryArgs]);
   assert.deepEqual(JSON.parse(normalize(inventoryText)), JSON.parse(normalize(JSON.stringify(raw))), "content.text 与 structuredContent 为同一份数据");
-  // 与 server.ts okResult 同一序列化规则：2 空格缩进超过 4096 字符时改用紧凑 JSON
+  // 与 server.ts okResult 同一序列化规则：2 空格缩进超过 4096 字符时改用 0 缩进多行 compactMultilineJson
   const textData = JSON.parse(inventoryText);
   const pretty = JSON.stringify(textData, null, 2);
-  assert.equal(inventoryText, `${pretty.length > 4096 ? JSON.stringify(textData) : pretty}\n`, "与 server.ts okResult 同一序列化规则（> 4096 字符改紧凑 JSON）");
+  assert.equal(inventoryText, `${pretty.length > 4096 ? compactMultilineJson(textData) : pretty}\n`, "与 server.ts jsonText 同一序列化规则（> 4096 字符改 0 缩进多行 JSON）");
+  // 大体积 inventory：默认输出与 --raw-json 均为多行合法 JSON（非单行、无 2 空格缩进），与 compactMultilineJson 精确一致
+  const bigRepo = initRepo(makeTempDir(t, "cr-cli-bigrepo-"));
+  for (let index = 1; index <= 40; index += 1) {
+    write(
+      bigRepo,
+      `src/mod-${String(index).padStart(2, "0")}/index.ts`,
+      Array.from({ length: 5 }, (_, fn) => `export function step${fn + 1}_${index}(input: string, ctx: { id: number }): string {\n  return ctx.id > ${fn} ? input : "";\n}`).join("\n") + "\n",
+    );
+  }
+  write(bigRepo, "AGENTS.md", "# big\n");
+  commitAll(bigRepo, "chore: big baseline");
+  const bigArgs = JSON.stringify({ repoPath: bigRepo, mode: "diff", effort: "low" });
+  const bigText = expectOk(t, stateDir, ["inventory", "--json", bigArgs]);
+  assert.ok(bigText.length > 4096, `夹具应为大体积响应，实际 ${bigText.length}`);
+  assert.ok(bigText.trimEnd().split("\n").length > 100, "大体积输出应为多行，便于宿主落盘后 read(offset/limit) 分页");
+  assert.doesNotMatch(bigText, /\n {2}"/, "无 2 空格缩进");
+  const bigData = JSON.parse(bigText);
+  assert.equal(bigData.files.length, 41, "40 个 .ts + AGENTS.md 均进入清单");
+  assert.equal(bigData.files.filter((file) => file.fileRef.path.endsWith(".ts")).length, 40);
+  assert.equal(bigText, `${compactMultilineJson(bigData)}\n`, "默认输出与 compactMultilineJson 精确一致");
+  const bigRaw = expectOk(t, stateDir, ["inventory", "--raw-json", "--json", bigArgs]);
+  const bigRawData = JSON.parse(bigRaw);
+  assert.equal(normalize(bigRaw), normalize(`${compactMultilineJson(bigRawData)}\n`), "--raw-json 同样改为 compactMultilineJson（不再单行 JSON.stringify）；两次建账 reviewId / shuffleSeeds 随机，归一后比较");
+  assert.ok(Math.max(...bigRaw.split("\n").map((line) => Buffer.byteLength(line, "utf8"))) < 4096, "任意单行 UTF-8 字节数 < 4096");
+  assert.deepEqual(bigRawData.files.map((file) => file.fileRef.path), bigData.files.map((file) => file.fileRef.path), "两次建账清单一致");
   const sliceText = expectOk(t, stateDir, ["slice", "--json", JSON.stringify({ reviewId, sliceId })]);
   assert.match(sliceText, /^# code_review_slice `/);
   assert.ok(sliceText.includes("- reviewId: `" + reviewId + "`"));

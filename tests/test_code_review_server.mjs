@@ -46,6 +46,7 @@ import {
   locationKey,
   VERIFICATION_STATUSES,
 } from "../plugins/code-review/src/types.ts";
+import { compactMultilineJson } from "../plugins/code-review/src/server.ts";
 
 const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const PLUGIN_ROOT = join(ROOT, "plugins", "code-review");
@@ -625,7 +626,13 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     assert.doesNotMatch(blastText, /^\{"reviewId"/m, "不再是单行 JSON");
     const inventoryText = inventoryResult.content[0].text;
     assert.deepEqual(JSON.parse(inventoryText), inventory);
-    if (inventoryText.length > 4096) assert.doesNotMatch(inventoryText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
+    if (inventoryText.length > 4096) {
+      assert.ok(inventoryText.includes("\n"), "大体积 JSON 改为 0 缩进多行，便于宿主落盘后 read(offset/limit) 分页");
+      assert.equal(inventoryText, compactMultilineJson(inventory), "jsonText 超过 4096 字符时改用 compactMultilineJson");
+      assert.doesNotMatch(inventoryText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
+    } else {
+      assert.equal(inventoryText, JSON.stringify(inventory, null, 2), "小体积 JSON 仍为 2 空格缩进");
+    }
     assert.equal(blast.reviewId, inventory.reviewId);
     assert.deepEqual(blast.reposSearched, [repoA, repoB]);
     assert.equal(blast.symbols.length, 1);
@@ -1349,4 +1356,73 @@ test("test_blast_radius_omitted_by_file_drill_down_and_long_line_cap", { timeout
   } finally {
     await client.close();
   }
+});
+
+// ---- 6. compactMultilineJson：大 JSON 0 缩进多行，消除单行 >50KB 陷阱（MCP content.text 与 CLI --raw-json 共用） ----
+
+test("test_compact_multiline_json_eliminates_single_line_trap_without_indent_bloat", () => {
+  // 构造超过 60KB 的模拟 inventory：120 个 files[]，含多字节中文说明与嵌套 changedSymbols[]
+  const files = Array.from({ length: 120 }, (_, index) => ({
+    fileRef: { repo: "/repos/app", path: `src/module-${String(index).padStart(3, "0")}/handler.ts` },
+    status: index % 3 === 0 ? "added" : "modified",
+    addedLines: 40 + index,
+    deletedLines: 3,
+    isBinary: false,
+    lineCount: 800 + index * 7,
+    astMode: "wasm",
+    riskTags: ["signature_change", "hot_path"],
+    changedSymbols: Array.from({ length: 6 }, (_, symbolIndex) => ({
+      name: `handleCase${symbolIndex + 1}`,
+      change: "modified",
+      signatureChanged: symbolIndex % 2 === 0,
+      oldSignature: `handleCase${symbolIndex + 1}(input: string): Promise<Result${symbolIndex}>`,
+      newSignature: `handleCase${symbolIndex + 1}(input: string, ctx: Context): Promise<Result${symbolIndex} | Null>`,
+    })),
+    symbolCount: 6,
+    partIds: [`src/module-${index}/handler.ts#part1`],
+    coverageStatus: "pending",
+    autoContracted: false,
+    note: `第 ${index + 1} 个模块：处理订单结算与优惠叠加，含多字节字符“引号”与【括号】以校验 UTF-8 字节口径`,
+  }));
+  const payload = { reviewId: "r-big", mode: "audit", effort: "high", files, slices: [], coverage: { total: 120, scanned: 0, skipped: 0, pending: 120 } };
+  assert.ok(Buffer.byteLength(JSON.stringify(payload), "utf8") > 60 * 1024, "夹具体积应超过 60KB");
+  const text = compactMultilineJson(payload);
+  assert.deepEqual(JSON.parse(text), payload, "往返无损");
+  assert.doesNotMatch(text, /\n {2}"/, "不使用 2 空格缩进");
+  assert.doesNotMatch(text, /\n /, "完全不缩进");
+  const lines = text.split("\n");
+  assert.ok(lines.length > 100, `总行数 > 100，实际 ${lines.length}`);
+  const longest = Math.max(...lines.map((line) => Buffer.byteLength(line, "utf8")));
+  assert.ok(longest < 4096, `每一行 UTF-8 字节数 < 4096，实际最长 ${longest}`);
+  assert.ok(lines.filter((line) => line.length > 0).every((line) => /^(["{\[\]}]|[:,\]}])/u.test(line)), "0 缩进：每行以结构字符或键名开头");
+  // 与单行紧凑 JSON 相比仅多出换行符，无缩进膨胀
+  const compact = JSON.stringify(payload);
+  assert.equal(Buffer.byteLength(text, "utf8"), Buffer.byteLength(compact, "utf8") + lines.length - 1, "仅多出换行符");
+
+  // 边界：数组含 undefined / Date（toJSON）→ 与 JSON.stringify 语义严格一致
+  const edge = { when: new Date("2026-12-07T00:00:00.000Z"), list: [undefined, 1, "x", null, { nested: [undefined, true] }, [undefined]], fn: undefined, missing: undefined };
+  assert.deepEqual(JSON.parse(compactMultilineJson(edge)), JSON.parse(JSON.stringify(edge)));
+  assert.deepEqual(JSON.parse(compactMultilineJson(edge)), { when: "2026-12-07T00:00:00.000Z", list: [null, 1, "x", null, { nested: [null, true] }, [null]] });
+  // 小值仍单行（与 JSON.stringify 完全一致）；maxLineBytes 可调
+  assert.equal(compactMultilineJson({ a: 1 }), '{"a":1}');
+  assert.equal(compactMultilineJson("str"), '"str"');
+  assert.equal(compactMultilineJson(null), "null");
+  assert.equal(compactMultilineJson(undefined), "null");
+  assert.equal(compactMultilineJson([1, [2, [3]]]), "[1,[2,[3]]]");
+  assert.equal(compactMultilineJson({ a: "x".repeat(2100) }, 4096), JSON.stringify({ a: "x".repeat(2100) }), "未超 maxLineBytes 时整体单行");
+  assert.deepEqual(compactMultilineJson({ a: "x".repeat(2100) }).split("\n"), ["{", `"a":"${"x".repeat(2100)}"`, "}"], "超 maxLineBytes 的对象换行：键值同行、逐键换行，单字符串值不再拆");
+  // 单个超过 3000 字节的字符串值：受 JSON 语法限制只能保留为单行，其余兄弟字段正常换行
+  const big = { head: "h", blob: `${"b".repeat(3000)}中文多字节`.repeat(3), tail: { n: 1, m: [1, 2, 3] } };
+  const bigText = compactMultilineJson(big);
+  assert.deepEqual(JSON.parse(bigText), big, "仍是合法 JSON 且等价");
+  const bigLines = bigText.split("\n");
+  assert.deepEqual(bigLines.map((line) => line.length < 100), [true, true, false, true, true], "括号与各兄弟字段各自单独成行，仅超长字符串值所在行无法再拆");
+  assert.equal(bigLines[0], "{");
+  assert.equal(bigLines[4], "}");
+  assert.ok(Buffer.byteLength(bigLines[2], "utf8") > 3000, "超长字符串值所在行无法再拆");
+  assert.equal(bigLines[3], '"tail":{"n":1,"m":[1,2,3]}', "短嵌套容器保持单行");
+  // 多字节：行长按 UTF-8 字节而非 UTF-16 码元计
+  const cjk = { k: "中".repeat(700) };
+  assert.equal(compactMultilineJson(cjk).split("\n").length, 3, '700 个汉字 = 2100 字节 > 2048 → 换行');
+  assert.equal(compactMultilineJson({ k: "中".repeat(600) }), JSON.stringify({ k: "中".repeat(600) }), '600 个汉字 = 1800 字节 ≤ 2048 → 单行');
 });

@@ -13,7 +13,7 @@
  *
  * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列（含未以换行结尾的尾行）、stdout 刷写完毕后以 0 退出。
  * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
- * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用紧凑序列化；`code_review_slice` 直接输出可读 Markdown 切片，
+ * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用 0 缩进多行序列化（compactMultilineJson，宿主落盘后可分页读取）；`code_review_slice` 直接输出可读 Markdown 切片，
  * `render_report` / `get_findings` 直接输出 markdown；台账写动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
  * 作为模块被 import 时不启动 stdio 循环（仅直接执行时启动）：薄 CLI `src/cli.ts` 复用导出的 `callTool`，
  * 与 MCP 共享同一份 Schema 校验、业务分发与跨进程台账锁。
@@ -662,12 +662,41 @@ export function renderBlastRadiusMarkdown(result: BlastRadiusResult): string {
  * 响应体瘦身：MCP 宿主对超大 content.text 会截断，此处只裁剪输出层，不改 ledger 内部导出函数的返回类型。
  * -------------------------------------------------------------------------- */
 
-/** 超过该长度的 JSON 改用紧凑序列化（去掉 2 空格缩进）。 */
+/** 超过该长度的 JSON 改用 0 缩进多行序列化（去掉 2 空格缩进；宿主落盘后可用 read(offset/limit) 分页读取）。 */
 const COMPACT_JSON_THRESHOLD = 4096;
+/** compactMultilineJson 默认单行 UTF-8 字节上限：数组 / 对象超过即逐元素 / 逐键换行。 */
+const DEFAULT_MAX_LINE_BYTES = 2048;
+
+/**
+ * 0 缩进多行 JSON：超过 `maxLineBytes` 的数组 / 对象逐元素 / 逐键换行（按 UTF-8 字节判定行长），原始值与短容器保持单行。
+ * 语义与 JSON.stringify 严格一致：先归一 `toJSON()`，数组中 undefined / function / symbol → null，对象跳过这些键；
+ * 单个超长字符串值受 JSON 语法限制无法拆行，其余兄弟字段仍正常换行。MCP content.text 与 CLI --raw-json 共用。
+ */
+export function compactMultilineJson(data: unknown, maxLineBytes: number = DEFAULT_MAX_LINE_BYTES): string {
+  const value =
+    data !== null && typeof data === "object" && typeof (data as { toJSON?: unknown }).toJSON === "function"
+      ? (data as { toJSON(): unknown }).toJSON()
+      : data;
+  const single = JSON.stringify(value) ?? "null";
+  if (Buffer.byteLength(single, "utf8") <= maxLineBytes) return single;
+  if (Array.isArray(value)) {
+    return `[\n${value.map((item) => compactMultilineJson(item, maxLineBytes)).join(",\n")}\n]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries: string[] = [];
+    for (const key of Object.keys(value)) {
+      const item = (value as Record<string, unknown>)[key];
+      if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+      entries.push(`${JSON.stringify(key)}:${compactMultilineJson(item, maxLineBytes)}`);
+    }
+    return `{\n${entries.join(",\n")}\n}`;
+  }
+  return single;
+}
 
 function jsonText(data: unknown): string {
   const pretty = JSON.stringify(data, null, 2);
-  return pretty.length > COMPACT_JSON_THRESHOLD ? JSON.stringify(data) : pretty;
+  return pretty.length > COMPACT_JSON_THRESHOLD ? compactMultilineJson(data) : pretty;
 }
 
 function okResult(data: unknown, text: string = jsonText(data)): ToolResult {

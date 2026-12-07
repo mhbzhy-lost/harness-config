@@ -12,7 +12,7 @@
  * 工具名支持短别名（inventory / slice / blast-radius / blast_radius / ledger）与完整名（code_review_*）。
  * 批量原语与 MCP 完全一致：`slice` 可传 `sliceIds` 一次读多个切片；`ledger` 的 `submit_candidates` 可顺带 `coverageEntries`，
  * `record_votes` 可一次提交全部三透镜投票（Verifier 禁止逐条 `record_vote` 串行）。
- * 输出：成功时把 `result.content[0].text`（`--raw-json` 时为 `JSON.stringify(result.structuredContent)`）写到 stdout 并退出 0；
+ * 输出：成功时把 `result.content[0].text`（`--raw-json` 时为 `compactMultilineJson(result.structuredContent)`，0 缩进多行）写到 stdout 并退出 0；
  *      参数错误或 `result.isError` 时把错误信息写到 stderr 并退出 1。stdout 只承载结果，不输出诊断。
  *
  * 注意：Node 版本校验、工具定义自检与 server 完全一致（import `server.ts` 时不会启动 stdio 循环）；
@@ -22,7 +22,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { callTool } from "./server.ts";
+import { callTool, compactMultilineJson } from "./server.ts";
 
 type ToolAlias = "inventory" | "slice" | "blast-radius" | "blast_radius" | "ledger";
 
@@ -50,7 +50,7 @@ const USAGE = [
   "选项：",
   "  --json <json>      直接给出参数 JSON（单引号包裹，避免 shell 展开）",
   "  --json-file <path> 从文件读取参数 JSON",
-  "  --raw-json         成功时输出 structuredContent 的紧凑 JSON（默认输出 content[0].text：切片为 Markdown、报告为 Markdown、其余为 JSON）",
+  "  --raw-json         成功时输出 structuredContent 的 0 缩进多行紧凑 JSON（默认输出 content[0].text：切片 / 影响面 / 报告为 Markdown，其余为 JSON）",
   "  --help, -h         显示本帮助",
   "",
   "退出码：0 成功；1 参数错误或工具返回 isError（错误信息在 stderr）",
@@ -139,7 +139,8 @@ async function main(): Promise<number> {
     process.stderr.write(`${text}\n`);
     return 1;
   }
-  const output = rawJson ? `${JSON.stringify(result.structuredContent)}\n` : text.endsWith("\n") ? text : `${text}\n`;
+  // --raw-json：0 缩进多行 JSON（与 MCP 大体积 content.text 同一口径），避免单行 >50KB 落盘后无法分页读取
+  const output = rawJson ? `${compactMultilineJson(result.structuredContent)}\n` : text.endsWith("\n") ? text : `${text}\n`;
   process.stdout.write(output);
   return 0;
 }
