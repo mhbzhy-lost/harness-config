@@ -113,6 +113,10 @@ export const MAX_MATCHES_PER_SYMBOL = 50;
 export const DEFAULT_MAX_MATCHES_PER_FILE = 5;
 /** 影响面分析全部 callers 的总输出 token 预算：超限时按剩余符号数公平分配并截断，顶层标记 truncatedOutput。 */
 export const DEFAULT_BLAST_RADIUS_MAX_TOKENS = 8000;
+/** 影响面 omittedByFile 省略分布每个符号最多列出的文件数（其余折叠进 omittedFilesOverflowCount / omittedFilesOverflowCallers）。 */
+export const MAX_OMITTED_FILES_PER_SYMBOL = 20;
+/** 影响面 snippet（与 Markdown 签名行）的单行字符上限：超出截断并加 …[truncated]，杜绝 minified 单行撑爆响应。 */
+export const MAX_BLAST_SNIPPET_LINE_CHARS = 500;
 /** diff 模式小变更阈值：核心源码（非测试 / 非文档 / 非二进制）变更 < SMALL_DIFF_LINES 行且 <= SMALL_DIFF_FILES 个文件时自动收缩为单路。 */
 export const SMALL_DIFF_LINES = 200;
 export const SMALL_DIFF_FILES = 4;
@@ -762,6 +766,13 @@ export interface BlastRadiusCaller {
   snippet: string;
 }
 
+/** 省略分布条目：某文件因单文件封顶 / 单符号上限 / 总预算而未返回的 caller 数与其中最小行号。 */
+export interface BlastRadiusOmittedFile {
+  fileRef: FileRef;
+  omittedCount: number;
+  firstOmittedLine: number;
+}
+
 export interface BlastRadiusSymbol {
   name: string;
   sourceFile: FileRef;
@@ -772,8 +783,18 @@ export interface BlastRadiusSymbol {
   truncatedMatches: boolean;
   filteredOutNoiseCount: number;
   callers: BlastRadiusCaller[];
-  /** 因单文件封顶、maxMatchesPerSymbol 与总 token 预算而省略的 caller 总数（= totalRawMatches - filteredOutNoiseCount - callers.length）。 */
+  /**
+   * 因 offset 分页跳过、单文件封顶、maxMatchesPerSymbol 与总 token 预算而未返回的 caller 总数
+   * （= totalRawMatches - filteredOutNoiseCount - skippedByOffset - callers.length，offset 为 0 时即全部省略数）。
+   */
   omittedCallersCount: number;
+  /** 省略分布（按文件聚合，最多 MAX_OMITTED_FILES_PER_SYMBOL 项）；仅在存在省略时给出。 */
+  omittedByFile?: BlastRadiusOmittedFile[];
+  /** omittedByFile 超出上限的文件数及其 caller 合计；严格满足 sum(omittedByFile.omittedCount) + omittedFilesOverflowCallers === omittedCallersCount。 */
+  omittedFilesOverflowCount?: number;
+  omittedFilesOverflowCallers?: number;
+  /** 当前页未取完时给出，作为下一次调用的 offset（单符号分页；配合 omittedByFile 下钻）。 */
+  nextOffset?: number;
 }
 
 export interface BlastRadiusResult {

@@ -21,9 +21,10 @@
  */
 
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_BLAST_RADIUS_MAX_TOKENS,
   DEFAULT_MAX_MATCHES_PER_SYMBOL,
   DEFAULT_MAX_MATCHES_PER_FILE,
   DEFAULT_SLICE_TOKENS,
@@ -46,9 +47,12 @@ import {
   VOTE_LENSES,
   VOTE_VERDICTS,
   assertSupportedNodeVersion,
+  type BlastRadiusCaller,
+  type BlastRadiusResult,
   type CandidateFindingInput,
   type CoverageSummary,
   type DecisiveLocationInput,
+  type FileRef,
   type FindingSeverity,
   type InventoryParams,
   type SliceResult,
@@ -58,7 +62,7 @@ import {
   type VoteVerdict,
 } from "./types.ts";
 import { buildInventory, defaultBatchSliceBudget, readSlice, readSlices, type BatchSliceResult, type ReadSliceParams } from "./slicer.ts";
-import { analyzeBlastRadius, type BlastRadiusParams } from "./blast-radius.ts";
+import { analyzeBlastRadius, truncateSnippetLines, type BlastRadiusParams } from "./blast-radius.ts";
 import {
   getFindings,
   markCoverage,
@@ -299,7 +303,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: "code_review_blast_radius",
     description: [
       "跨仓影响面：对变更符号在已登记仓库（repoPath + relatedRepos）内做整词搜索，经 AST 过滤注释 / 字符串噪声后返回调用方 callers[]（fileRef / line / enclosingSymbol / snippet）。",
-      `每个符号每个文件最多保留 ${DEFAULT_MAX_MATCHES_PER_FILE} 处典型调用点，全部 callers 另有总 token 预算；被省略时 truncatedMatches / omittedCallersCount / truncatedOutput 如实标记，可缩小 symbols / repos 或分批查询。`,
+      `每个符号每个文件最多保留 ${DEFAULT_MAX_MATCHES_PER_FILE} 处典型调用点，全部 callers 另有总 token 预算；被省略时 truncatedMatches / omittedCallersCount / truncatedOutput 如实标记，并给出 omittedByFile 省略分布与 nextOffset，可按 files / offset 下钻或缩小 symbols / repos。`,
       "riskTags 含 signature_change / deleted_file / renamed 的文件其变更符号必查；0 命中返回空 callers，不是错误。astFiltered: false 表示退化为纯文本匹配。",
     ].join("\n"),
     inputSchema: {
@@ -316,6 +320,18 @@ export const TOOLS: readonly ToolDefinition[] = [
           description: `每个符号最多返回的命中数，${MIN_MATCHES_PER_SYMBOL}..${MAX_MATCHES_PER_SYMBOL}，默认 ${DEFAULT_MAX_MATCHES_PER_SYMBOL}`,
         },
         includeGitHistory: { type: "boolean", description: "附带命中文件的 gitHistory（键为 `${repo}:${path}`）" },
+        files: {
+          type: "array",
+          items: str("已登记仓内的文件：相对路径、绝对路径或 repo:relPath"),
+          minItems: 1,
+          description: "只看这些文件的调用点（逐项经仓边界校验，越界 / 未登记直接报错）；指定后放开单文件 5 处封顶，用于按 omittedByFile 下钻",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "单符号分页起点（默认 0；仅 symbols 恰好 1 个且不传 sliceId 时允许 > 0）：跳过前 offset 条有效调用点，配合返回的 nextOffset 翻页",
+        },
+        includeSnippets: { type: "boolean", description: "默认 true 附带代码片段（单行超 500 字符截断并标 …[truncated]）；false 置空以压缩输出" },
       },
       required: ["reviewId"],
       anyOf: [{ required: ["sliceId"] }, { required: ["symbols"] }],
@@ -567,6 +583,77 @@ function validateArguments(args: Record<string, unknown>, schema: JsonSchema): S
   return issues;
 }
 
+/**
+ * code_review_blast_radius 的 content.text：多行紧凑 Markdown（structuredContent 保持完整 BlastRadiusResult）。
+ * 顶部给 reviewId / astFiltered / reposSearched / 预算省略调用数；每个符号一节：定义与签名、命中与省略总数、下钻提示、逐条 caller（代码块经 truncateSnippetLines 限宽），
+ * 存在 omittedByFile 时追加「省略分布（按需下钻）」表与下钻参数示例；includeSnippets=false 时不输出代码围栏。
+ */
+export function renderBlastRadiusMarkdown(result: BlastRadiusResult): string {
+  const lines: string[] = [];
+  const multiRepo = result.reposSearched.length > 1;
+  const repoHint = (ref: FileRef): string => (multiRepo ? `（${basename(ref.repo)}）` : "");
+  const at = (caller: BlastRadiusCaller): string => `\`${caller.fileRef.path}:${caller.line}\`${repoHint(caller.fileRef)}`;
+  const totalReturned = result.symbols.reduce((sum, symbol) => sum + symbol.callers.length, 0);
+  const totalOmitted = result.symbols.reduce((sum, symbol) => sum + symbol.omittedCallersCount, 0);
+  lines.push(`# code_review_blast_radius \`${result.reviewId}\``, "");
+  const runtime = result.astRuntimeStatus ? `（${result.astRuntimeStatus.astMode}${result.astRuntimeStatus.fallbackReason ? ` / ${result.astRuntimeStatus.fallbackReason}` : ""}）` : "";
+  lines.push(`- astFiltered: ${result.astFiltered}${runtime}`);
+  if (multiRepo) {
+    lines.push(`- reposSearched（${result.reposSearched.length}）:`);
+    for (const repo of result.reposSearched) lines.push(`  - \`${repo}\``);
+  } else {
+    lines.push(`- reposSearched: \`${result.reposSearched[0] ?? ""}\``);
+  }
+  const budgetNote = result.truncatedOutput ? "，已超总预算截断；可缩小 symbols / repos 或调低 maxMatchesPerSymbol" : "";
+  lines.push(`- 预算省略调用数: ${result.omittedCallersCount ?? 0}（总预算 ${DEFAULT_BLAST_RADIUS_MAX_TOKENS} token${budgetNote}）`);
+  lines.push(`- 符号 ${result.symbols.length} 个 · 本页返回调用点 ${totalReturned} 处 · 省略合计 ${totalOmitted} 处（含 offset 跳过以外的单文件封顶 / 单符号上限 / 总预算）`);
+  lines.push(`- 完整结构化结果见 structuredContent；CLI 用 --raw-json`);
+  lines.push("");
+  for (const symbol of result.symbols) {
+    lines.push(`## ${symbol.name}`, "");
+    const source = symbol.sourceFile.path === "" ? "（未在本次审查登记的变更符号中找到定义）" : `\`${symbol.sourceFile.path}\`${repoHint(symbol.sourceFile)}`;
+    lines.push(`- 定义: ${source} · 签名变化: ${symbol.signatureChanged ? "是" : "否"}`);
+    if (symbol.oldSignature) lines.push(`- 旧签名: \`${truncateSnippetLines(symbol.oldSignature)}\``);
+    if (symbol.newSignature) lines.push(`- 新签名: \`${truncateSnippetLines(symbol.newSignature)}\``);
+    lines.push(
+      `- 命中: 原始 ${symbol.totalRawMatches} · 噪声剔除 ${symbol.filteredOutNoiseCount} · 本页返回 ${symbol.callers.length} · 省略 ${symbol.omittedCallersCount}${symbol.truncatedMatches ? "" : "（完整）"}`,
+    );
+    const drills: string[] = [];
+    if (symbol.nextOffset !== undefined) drills.push(`下一页传 \`offset: ${symbol.nextOffset}\`（仅单符号）`);
+    if (symbol.omittedByFile && symbol.omittedByFile.length > 0) drills.push(`只看某文件全部调用点传 \`files: ["${symbol.omittedByFile[0].fileRef.path}"]\`（放开单文件封顶）`);
+    drills.push("压缩输出传 `includeSnippets: false`");
+    lines.push(`- 下钻: ${drills.join("；")}`);
+    if (symbol.callers.length === 0) lines.push("- 调用点: （无）");
+    for (const caller of symbol.callers) {
+      lines.push(`- ${at(caller)}${caller.enclosingSymbol ? ` · in \`${caller.enclosingSymbol}\`` : ""}`);
+      if (caller.snippet !== "") {
+        const fence = fenceFor(caller.snippet);
+        lines.push(`${fence}ts`, truncateSnippetLines(caller.snippet), fence);
+      }
+    }
+    if (symbol.omittedByFile && symbol.omittedByFile.length > 0) {
+      lines.push("", "### 省略分布（按需下钻）", "");
+      lines.push("| 文件 | 省略数 | 首个省略行 |");
+      lines.push("| --- | --- | --- |");
+      for (const item of symbol.omittedByFile) {
+        lines.push(`| \`${item.fileRef.path}\`${repoHint(item.fileRef)} | ${item.omittedCount} | ${item.firstOmittedLine} |`);
+      }
+      if (symbol.omittedFilesOverflowCount && symbol.omittedFilesOverflowCallers) {
+        lines.push(`| …另有 ${symbol.omittedFilesOverflowCount} 个文件 | ${symbol.omittedFilesOverflowCallers} | |`);
+      }
+      lines.push("");
+      if (symbol.nextOffset !== undefined) {
+        lines.push(`- 下一页示例: \`{ "reviewId": "${result.reviewId}", "symbols": ["${symbol.name}"], "offset": ${symbol.nextOffset} }\``);
+      }
+      lines.push(
+        `- 单文件下钻示例: \`{ "reviewId": "${result.reviewId}", "symbols": ["${symbol.name}"], "files": ["${symbol.omittedByFile[0].fileRef.path}"], "includeSnippets": false }\``,
+      );
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // 工具分发
 // ---------------------------------------------------------------------------
@@ -782,8 +869,10 @@ async function dispatchTool(name: ToolName, args: Record<string, unknown>): Prom
       const slice = await readSlice(args as unknown as ReadSliceParams);
       return { data: slice, text: renderSliceMarkdown(slice) };
     }
-    case "code_review_blast_radius":
-      return { data: await analyzeBlastRadius(args as unknown as BlastRadiusParams) };
+    case "code_review_blast_radius": {
+      const data = await analyzeBlastRadius(args as unknown as BlastRadiusParams);
+      return { data, text: renderBlastRadiusMarkdown(data) };
+    }
     case "code_review_ledger":
       return dispatchLedger(args);
     default:

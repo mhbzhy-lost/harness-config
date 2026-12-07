@@ -27,9 +27,11 @@ import {
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_ACTIONS,
+  MAX_BLAST_SNIPPET_LINE_CHARS,
   MAX_GET_FINDINGS_IDS,
   MAX_GET_FINDINGS_LIMIT,
   MAX_MATCHES_PER_SYMBOL,
+  MAX_OMITTED_FILES_PER_SYMBOL,
   MAX_SLICE_TOKENS,
   MIN_MATCHES_PER_SYMBOL,
   MAX_BATCH_SLICE_IDS,
@@ -412,8 +414,13 @@ test("test_mcp_initialize_and_tools_list_schemas", { timeout: TEST_TIMEOUT_MS },
 
     assert.deepEqual(blast.inputSchema.required, ["reviewId"]);
     assert.deepEqual(Object.keys(blast.inputSchema.properties).sort(), [
-      "includeGitHistory", "maxMatchesPerSymbol", "repos", "reviewId", "sliceId", "symbols",
+      "files", "includeGitHistory", "includeSnippets", "maxMatchesPerSymbol", "offset", "repos", "reviewId", "sliceId", "symbols",
     ]);
+    assert.equal(blast.inputSchema.properties.files.minItems, 1);
+    assert.equal(blast.inputSchema.properties.files.items.type, "string");
+    assert.equal(blast.inputSchema.properties.includeSnippets.type, "boolean");
+    assert.deepEqual(numericBounds(blast.inputSchema.properties.offset, "offset"), [0, undefined]);
+    assert.ok(blast.inputSchema.properties.offset.description.includes("单符号"), "offset 说明应写明仅单符号查询");
     assert.deepEqual(numericBounds(blast.inputSchema.properties.maxMatchesPerSymbol, "maxMatchesPerSymbol"), [MIN_MATCHES_PER_SYMBOL, MAX_MATCHES_PER_SYMBOL]);
     assert.equal(blast.inputSchema.properties.maxMatchesPerSymbol.minimum, 1);
     assert.equal(blast.inputSchema.properties.maxMatchesPerSymbol.maximum, 50);
@@ -609,10 +616,13 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     const blastResult = await client.callTool("code_review_blast_radius", { reviewId: inventory.reviewId, symbols: ["computeDiscount"], includeGitHistory: true });
     assert.equal(blastResult.isError, undefined, JSON.stringify(blastResult.structuredContent).slice(0, 800));
     const blast = blastResult.structuredContent;
-    // inventory / blast_radius 的 content.text 仍是 structuredContent 的 JSON，但超过 4096 字符后改用紧凑格式（无 2 空格缩进）
+    // blast_radius 的 content.text 改为多行紧凑 Markdown（structuredContent 仍为完整 BlastRadiusResult）
     const blastText = blastResult.content[0].text;
-    assert.deepEqual(JSON.parse(blastText), blast);
-    if (blastText.length > 4096) assert.doesNotMatch(blastText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
+    assert.ok(blastText.startsWith("# code_review_blast_radius `"), blastText.slice(0, 200));
+    assert.match(blastText, /## computeDiscount/);
+    assert.match(blastText, /`src\/checkout\.ts:4`/);
+    assert.match(blastText, /```ts[\s\S]*computeDiscount\(price, 1\)/);
+    assert.doesNotMatch(blastText, /^\{"reviewId"/m, "不再是单行 JSON");
     const inventoryText = inventoryResult.content[0].text;
     assert.deepEqual(JSON.parse(inventoryText), inventory);
     if (inventoryText.length > 4096) assert.doesNotMatch(inventoryText, /\n {2}"/, "大体积 JSON 不应使用 2 空格缩进浪费 token");
@@ -1203,6 +1213,139 @@ test("test_mcp_batch_primitives_sliceIds_coverageEntries_and_record_votes_cut_tu
     assert.match(report.singleVoterWarnings[0], /verifier-batch.*2 个透镜/);
     assert.ok(client.alive());
     assert.equal(client.stderr, "", `批量原语不应产生 stderr 噪声:\n${client.stderr}`);
+  } finally {
+    await client.close();
+  }
+});
+
+// ---- 5. blast_radius：omittedByFile 省略分布 + files / offset / includeSnippets 下钻 + 超长单行封顶 ----
+
+test("test_blast_radius_omitted_by_file_drill_down_and_long_line_cap", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  assert.equal(MAX_BLAST_SNIPPET_LINE_CHARS, 500);
+  assert.equal(MAX_OMITTED_FILES_PER_SYMBOL, 20);
+  const stateDir = makeTempDir(t, "cr-server-state-");
+  const repo = initRepo(makeTempDir(t, "cr-server-repo-"));
+  // 定义 1 处 + 两个文件各 8 处调用 + 1 个含 2000 字符单行的 minified 文件 = 18 处有效命中
+  write(repo, "pricing.ts", "export function computeDiscount(price: number): number {\n  return price;\n}\n");
+  const callSites = (prefix) => Array.from({ length: 8 }, (_, index) => `export const ${prefix}${index + 1} = (): number => computeDiscount(${index + 1});`).join("\n") + "\n";
+  write(repo, "src/a.ts", callSites("a"));
+  write(repo, "src/b.ts", callSites("b"));
+  write(repo, "src/min.ts", `const m = computeDiscount(1); // ${"x".repeat(2000)}\n`);
+  write(repo, "AGENTS.md", "# repo\n");
+  commitAll(repo, "chore: baseline");
+  const client = await startServer(t, { stateDir });
+  const assertOmittedInvariant = (symbol, label) => {
+    const listed = (symbol.omittedByFile ?? []).reduce((sum, item) => sum + item.omittedCount, 0);
+    assert.equal(
+      listed + (symbol.omittedFilesOverflowCallers ?? 0),
+      symbol.omittedCallersCount,
+      `${label}: sum(omittedByFile.omittedCount) + (omittedFilesOverflowCallers ?? 0) === omittedCallersCount`,
+    );
+    for (const item of symbol.omittedByFile ?? []) assert.ok(Number.isInteger(item.firstOmittedLine) && item.firstOmittedLine >= 1);
+  };
+  try {
+    const inventoryResult = await client.callTool("code_review_inventory", { repoPath: repo, mode: "audit", effort: "low" });
+    assert.equal(inventoryResult.isError, undefined, JSON.stringify(inventoryResult.structuredContent).slice(0, 800));
+    const reviewId = inventoryResult.structuredContent.reviewId;
+    const call = (args) => client.callTool("code_review_blast_radius", { reviewId, ...args });
+    const at = (caller) => `${caller.fileRef.path}:${caller.line}`;
+
+    // ① maxMatchesPerSymbol: 2 触发截断：nextOffset / omittedByFile 与精确不变量；Markdown 顶部「预算省略」+ 每节「省略分布」+ 下钻提示
+    const cappedResult = await call({ symbols: ["computeDiscount"], maxMatchesPerSymbol: 2 });
+    assert.equal(cappedResult.isError, undefined, JSON.stringify(cappedResult.structuredContent).slice(0, 800));
+    const capped = cappedResult.structuredContent;
+    assert.equal(capped.symbols.length, 1);
+    const symbol = capped.symbols[0];
+    assert.equal(symbol.totalRawMatches, 1 + 8 + 8 + 1);
+    assert.equal(symbol.filteredOutNoiseCount, 0);
+    assert.equal(symbol.truncatedMatches, true);
+    assert.deepEqual(symbol.callers.map(at), ["pricing.ts:1", "src/a.ts:1"]);
+    assert.equal(symbol.nextOffset, 2);
+    assert.equal(symbol.omittedCallersCount, 16, "allValid(18) - skippedByOffset(0) - kept(2)");
+    assertOmittedInvariant(symbol, "offset=0");
+    assert.deepEqual(
+      symbol.omittedByFile.map((item) => [item.fileRef.path, item.omittedCount, item.firstOmittedLine]),
+      [
+        ["src/a.ts", 7, 2],
+        ["src/b.ts", 8, 1],
+        ["src/min.ts", 1, 1],
+      ],
+    );
+    assert.equal(symbol.omittedFilesOverflowCount, undefined);
+    assert.equal(symbol.omittedFilesOverflowCallers, undefined);
+    assert.equal(capped.truncatedOutput, undefined, "未触及总预算时不标 truncatedOutput");
+    const text = cappedResult.content[0].text;
+    assert.ok(text.startsWith("# code_review_blast_radius `"), text.slice(0, 200));
+    assert.match(text, /预算省略/);
+    assert.match(text, /### 省略分布（按需下钻）/);
+    assert.match(text, /"offset": 2/);
+    assert.match(text, /"files": \["src\/a\.ts"\]/);
+    assert.match(text, /includeSnippets/);
+    assert.match(text, /```ts\n\s*1: export function computeDiscount/);
+    assert.match(text, /签名/);
+
+    // ② offset 分页与越界分页：不抛错且严格满足不变量
+    const page2 = (await call({ symbols: ["computeDiscount"], maxMatchesPerSymbol: 2, offset: 2 })).structuredContent.symbols[0];
+    assert.deepEqual(page2.callers.map(at), ["src/a.ts:2", "src/a.ts:3"]);
+    assert.deepEqual([page2.nextOffset, page2.omittedCallersCount], [4, 14], "offset=2 跳过 2 条后：18 - 2 - 2 = 14");
+    assertOmittedInvariant(page2, "offset=2");
+    const beyond = (await call({ symbols: ["computeDiscount"], maxMatchesPerSymbol: 2, offset: 999 })).structuredContent.symbols[0];
+    assert.deepEqual(beyond.callers, []);
+    assert.equal(beyond.nextOffset, undefined);
+    assert.equal(beyond.omittedCallersCount, 6, "越界分页时 skippedByOffset = pagePool 长度，仅剩单文件封顶溢出");
+    assertOmittedInvariant(beyond, "offset=999");
+    assert.deepEqual(
+      beyond.omittedByFile.map((item) => [item.fileRef.path, item.omittedCount, item.firstOmittedLine]),
+      [
+        ["src/a.ts", 3, 6],
+        ["src/b.ts", 3, 6],
+      ],
+    );
+    // offset > 0 仅允许单符号查询
+    const multi = await call({ symbols: ["computeDiscount", "noSuchSymbolAnywhere"], offset: 1 });
+    expectErrorCode(multi, { code: "TOOL_ERROR", tool: "code_review_blast_radius", message: /单符号/ });
+
+    // ③ files 下钻：仅返回该文件且放开单文件 5 处封顶；越界 / 穿越路径直接拒绝（绝不传给 rg）
+    const drill = (await call({ symbols: ["computeDiscount"], files: ["src/b.ts"] })).structuredContent;
+    const drilled = drill.symbols[0];
+    assert.deepEqual(drilled.callers.map((c) => c.fileRef.path), Array(8).fill("src/b.ts"));
+    assert.deepEqual(drilled.callers.map((c) => c.line), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual([drilled.totalRawMatches, drilled.filteredOutNoiseCount, drilled.omittedCallersCount, drilled.truncatedMatches, drilled.nextOffset], [8, 0, 0, false, undefined]);
+    assert.equal(drilled.omittedByFile, undefined);
+    const drillPrefixed = (await call({ symbols: ["computeDiscount"], files: [`${repo}:src/b.ts`] })).structuredContent;
+    assert.deepEqual(drillPrefixed.symbols[0].callers, drilled.callers, "repo:relPath 显式带仓前缀等价");
+    // files 与 offset 叠加：有 files 时 pagePool = 该文件全部有效调用点
+    const drillPaged = (await call({ symbols: ["computeDiscount"], files: ["src/b.ts"], maxMatchesPerSymbol: 3, offset: 2 })).structuredContent.symbols[0];
+    assert.deepEqual(drillPaged.callers.map((c) => c.line), [3, 4, 5]);
+    assert.deepEqual([drillPaged.nextOffset, drillPaged.omittedCallersCount], [5, 3]);
+    assertOmittedInvariant(drillPaged, "files+offset");
+    for (const bad of ["/etc/hosts", "../outside.ts", "/nonexistent/dir/x.ts"]) {
+      const rejected = await call({ symbols: ["computeDiscount"], files: [bad] });
+      expectErrorCode(rejected, { code: "TOOL_ERROR", tool: "code_review_blast_radius", message: /越界|未登记/ });
+    }
+
+    // ④ includeSnippets: false：caller 集合不变、snippet 为空串、Markdown 无代码围栏
+    const plain = (await call({ symbols: ["computeDiscount"], maxMatchesPerSymbol: 4, includeSnippets: false })).structuredContent.symbols[0];
+    const withSnippets = (await call({ symbols: ["computeDiscount"], maxMatchesPerSymbol: 4 })).structuredContent.symbols[0];
+    assert.deepEqual(plain.callers.map((c) => [c.fileRef, c.line, c.enclosingSymbol]), withSnippets.callers.map((c) => [c.fileRef, c.line, c.enclosingSymbol]));
+    assert.ok(plain.callers.every((c) => c.snippet === ""));
+    assert.ok(withSnippets.callers.every((c) => c.snippet.length > 0));
+    assert.equal(plain.omittedCallersCount, withSnippets.omittedCallersCount, "省略口径不受 includeSnippets 影响");
+    const plainText = (await call({ symbols: ["computeDiscount"], includeSnippets: false })).content[0].text;
+    assert.doesNotMatch(plainText, /```/, "includeSnippets=false 时 Markdown 不含代码围栏");
+
+    // ⑤ minified 2000 字符单行：snippet 单行截断到 MAX_BLAST_SNIPPET_LINE_CHARS 并加 …[truncated]，Markdown 任意单行 <= 600
+    const minifiedResult = await call({ symbols: ["computeDiscount"], files: ["src/min.ts"] });
+    const minified = minifiedResult.structuredContent.symbols[0];
+    assert.equal(minified.callers.length, 1);
+    assert.ok(minified.callers[0].snippet.includes("…[truncated]"));
+    assert.ok(minified.callers[0].snippet.split("\n").every((line) => line.length <= MAX_BLAST_SNIPPET_LINE_CHARS), JSON.stringify(minified.callers[0].snippet.length));
+    const minifiedText = minifiedResult.content[0].text;
+    assert.ok(minifiedText.includes("…[truncated]"));
+    const longest = Math.max(...minifiedText.split("\n").map((line) => line.length));
+    assert.ok(longest <= 600, `Markdown 任意单行长度 <= 600，实际 ${longest}`);
+    assert.ok(client.alive());
+    assert.equal(client.stderr, "", `不应产生 stderr 噪声:\n${client.stderr}`);
   } finally {
     await client.close();
   }

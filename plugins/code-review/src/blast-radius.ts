@@ -1,11 +1,11 @@
 /**
  * `plugins/code-review/src/blast-radius.ts` — 跨仓影响面分析（Task 5）。
  *
- * 流程：`loadLedger` → 校验 `repos` 为已登记 `[repoPath, ...relatedRepos]` 的规范子集 → 以 `rg --json` 在各仓搜索符号名
- * （退出码 1 视为 0 命中，返回空 `callers`）→ 每个命中文件读取前经 `assertPathWithinRepos` 拦截软链逃逸 →
- * `filterReferencesWithAst` 剔除注释 / 字符串误匹配 → 每文件封顶 `DEFAULT_MAX_MATCHES_PER_FILE` 处典型调用点 →
- * 按 `maxMatchesPerSymbol` 截断 → 全部 callers 按 `DEFAULT_BLAST_RADIUS_MAX_TOKENS` 总预算封顶（顶层 `truncatedOutput` /
- * `omittedCallersCount`）→ 可选 `getFileGitHistory`（键为 `canonicalFileKey`）。
+ * 流程：`loadLedger` → 校验 `repos` 为已登记 `[repoPath, ...relatedRepos]` 的规范子集 → 可选 `files` 逐项经 `resolveFileRef` 解析为规范键集合（越界直接抛错，绝不传给 rg）
+ * → 以 `rg --json` 在各仓搜索符号名（退出码 1 视为 0 命中，返回空 `callers`）→ 每个命中文件读取前经 `assertPathWithinRepos` 拦截软链逃逸 → 按 `files` 键集合过滤命中文件
+ * → `filterReferencesWithAst` 剔除注释 / 字符串误匹配 → 全部有效调用点拆为 `pagePool`（无 `files` 时每文件封顶 `DEFAULT_MAX_MATCHES_PER_FILE` 条）与 `cappedOverflow`
+ * → `offset` 跳过 → `maxMatchesPerSymbol` 截断 → 全部 callers 按 `DEFAULT_BLAST_RADIUS_MAX_TOKENS` 总预算封顶 → 汇总 `omittedCallersCount` / `omittedByFile` / `nextOffset`
+ * → 可选 `getFileGitHistory`（键为 `canonicalFileKey`）。snippet 单行经 `truncateSnippetLines` 限宽，`includeSnippets: false` 时置空。
  *
  * 约束：外部进程只经 git.ts 的 `runExecFile`（execFileSync 参数数组，无 shell）；
  * 不重复实现 types / ast / git / ledger 已有能力，只做编排。
@@ -18,15 +18,19 @@ import { join, relative } from "node:path";
 import {
   DEFAULT_BLAST_RADIUS_MAX_TOKENS,
   DEFAULT_MAX_MATCHES_PER_FILE,
+  MAX_BLAST_SNIPPET_LINE_CHARS,
+  MAX_OMITTED_FILES_PER_SYMBOL,
   assertPathWithinRepos,
   canonicalFileKey,
   canonicalRepoRoot,
   clampMaxMatchesPerSymbol,
   estimateTokens,
   findOwnerRepo,
+  resolveFileRef,
   toPosixPath,
   type AstRuntimeStatus,
   type BlastRadiusCaller,
+  type BlastRadiusOmittedFile,
   type BlastRadiusResult,
   type BlastRadiusSymbol,
   type ChangedSymbolInfo,
@@ -47,9 +51,13 @@ export interface BlastRadiusParams {
   repos?: string[];
   maxMatchesPerSymbol?: number;
   includeGitHistory?: boolean;
+  /** 只看这些文件的调用点（每项为已登记仓内路径：相对路径、绝对路径或 `repo:relPath`），指定后放开单文件封顶。 */
+  files?: string[];
+  /** 单符号分页起点（默认 0，非负整数）：跳过前 offset 条有效调用点（经单文件封顶后）；`> 0` 仅允许单符号查询。 */
+  offset?: number;
+  /** 默认 true；false 时 caller.snippet 置空串以压缩输出。 */
+  includeSnippets?: boolean;
 }
-
-/** 由 sliceId 派生符号时的数量上限：优先 signature_change / deleted 符号，其次全部变更符号，去重后截取。 */
 const MAX_SLICE_DERIVED_SYMBOLS = 50;
 const RG_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 
@@ -222,13 +230,68 @@ function searchSymbol(name: string, repos: readonly string[], cwd: string): Map<
   return hits;
 }
 
+function compareFileRefs(a: FileRef, b: FileRef): number {
+  return a.repo.localeCompare(b.repo) || a.path.localeCompare(b.path);
+}
+
 function compareCallers(a: BlastRadiusCaller, b: BlastRadiusCaller): number {
-  return a.fileRef.repo.localeCompare(b.fileRef.repo) || a.fileRef.path.localeCompare(b.fileRef.path) || a.line - b.line;
+  return compareFileRefs(a.fileRef, b.fileRef) || a.line - b.line;
+}
+
+/** snippet 单行截断标记。 */
+export const SNIPPET_TRUNCATION_MARKER = "…[truncated]";
+
+/**
+ * 每行超过 `maxChars` 的行截断并加 `…[truncated]`（结果行长 <= maxChars）；幂等。
+ * 供 blast-radius 生成 caller snippet 与 server.ts Markdown 渲染共用同一口径，杜绝 minified 单行撑爆响应。
+ */
+export function truncateSnippetLines(snippet: string, maxChars: number = MAX_BLAST_SNIPPET_LINE_CHARS): string {
+  return snippet
+    .split("\n")
+    .map((line) => (line.length > maxChars ? `${line.slice(0, Math.max(0, maxChars - SNIPPET_TRUNCATION_MARKER.length))}${SNIPPET_TRUNCATION_MARKER}` : line))
+    .join("\n");
+}
+
+function tryCanonicalRepo(path: string): string | undefined {
+  try {
+    return canonicalRepoRoot(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `files` 逐项解析为规范 `canonicalFileKey` 集合：支持 `repo:relPath`（冒号前恰好命中已登记仓）、绝对路径或无歧义相对路径；
+ * 任何越界 / 未登记 / 穿越路径直接抛错；扫描仍只在 `repos` 内运行，按该集合后过滤命中，绝不把用户输入传给 rg。
+ */
+function resolveFilterFiles(files: unknown, repos: readonly string[]): Set<string> | undefined {
+  if (files === undefined) return undefined;
+  if (!Array.isArray(files) || files.length === 0) throw new Error("files 必须是非空字符串数组");
+  const keys = new Set<string>();
+  for (const input of files) {
+    if (typeof input !== "string" || input.trim() === "") throw new Error("files 含空项");
+    let entry: { repo?: string; file: string } = { file: input };
+    const colon = input.indexOf(":");
+    if (colon > 0) {
+      // 仅当冒号前恰好是已登记仓（realpath 归一后）才拆为 repo + 相对路径，否则整体按路径处理
+      const canonical = tryCanonicalRepo(input.slice(0, colon));
+      if (canonical !== undefined && repos.includes(canonical)) entry = { repo: input.slice(0, colon), file: input.slice(colon + 1) };
+    }
+    try {
+      keys.add(canonicalFileKey(resolveFileRef(entry, repos)));
+    } catch (error) {
+      throw new Error(`files 含越界或非法路径，已拒绝: ${input}（${(error as Error).message}）`);
+    }
+  }
+  return keys;
 }
 
 /**
  * 跨仓影响面分析：对每个符号在已登记仓库内搜索引用，经 AST 过滤注释 / 字符串噪声后返回调用方。
  * - `repos` 必须是已登记仓库的规范子集（传 `"/"` 或未登记目录直接抛错）；
+ * - `files` 逐项经 `resolveFileRef` 校验后按 `canonicalFileKey` 过滤命中，越界直接抛错；指定后放开单文件封顶；
+ * - `offset > 0` 仅允许单符号查询；`omittedCallersCount = allValid - skippedByOffset - kept`，`omittedByFile` 严格满足
+ *   `sum(omittedCount) + (omittedFilesOverflowCallers ?? 0) === omittedCallersCount`；
  * - 每个命中文件读取前经 `assertPathWithinRepos` 拦截软链逃逸；
  * - 0 命中返回 `callers: []`，不抛错；`astFiltered: false` 表示退化为纯文本匹配。
  */
@@ -239,25 +302,47 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
   if (params.sliceId === undefined && params.symbols === undefined) throw new Error("sliceId 与 symbols 至少提供一个");
   const names = collectSymbolNames(state, params);
   const repos = resolveRepos(state, params.repos);
+  const filterKeys = resolveFilterFiles(params.files, repos);
+  const offset = params.offset ?? 0;
+  if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) throw new Error(`offset 必须是非负整数: ${offset}`);
+  if (offset > 0 && names.length > 1) {
+    throw new Error(`offset > 0 仅允许单符号查询（当前 ${names.length} 个符号：${names.join(", ")}），请拆成多次调用`);
+  }
+  const includeSnippets = params.includeSnippets !== false;
   const maxMatches = clampMaxMatchesPerSymbol(params.maxMatchesPerSymbol);
   const runtime = await getAstRuntimeStatus();
 
-  const symbols: BlastRadiusSymbol[] = [];
+  interface CollectedSymbol {
+    name: string;
+    source: { fileRef: FileRef; symbol?: ChangedSymbolInfo };
+    totalRawMatches: number;
+    filteredOutNoiseCount: number;
+    /** 单文件封顶后的有效调用点池（offset / maxMatches / 预算均从此池取）。 */
+    pagePool: BlastRadiusCaller[];
+    /** 仅因单文件封顶而直接溢出的调用点（始终计入省略）。 */
+    cappedOverflow: BlastRadiusCaller[];
+  }
+
+  // 阶段 1：搜索 + AST 过滤 + files 过滤，拆分 pagePool / cappedOverflow
+  const collected: CollectedSymbol[] = [];
   let allAstFiltered = runtime.astMode === "wasm";
   let fallbackStatus: AstRuntimeStatus | undefined = runtime.astMode === "wasm" ? undefined : runtime;
 
   for (const name of names) {
     const hits = searchSymbol(name, repos, state.repoPath);
+    const pagePool: BlastRadiusCaller[] = [];
+    const cappedOverflow: BlastRadiusCaller[] = [];
     let totalRawMatches = 0;
     let filteredOutNoiseCount = 0;
-    const callers: BlastRadiusCaller[] = [];
     for (const [absolutePath, lines] of hits) {
-      totalRawMatches += lines.length;
       // 每个落盘读取前必经：解析软链后必须仍在已登记仓库内
       const real = assertPathWithinRepos(absolutePath, repos);
       const owner = findOwnerRepo(real, repos);
       if (owner === undefined) throw new Error(`路径越界，拒绝访问: ${absolutePath}（解析为 ${real}，不在任何已登记仓库内）`);
       const fileRef: FileRef = { repo: owner, path: toPosixPath(relative(owner, real)) };
+      // files 下钻：按规范 FileRef 键过滤命中文件，保证 totalRawMatches / filteredOutNoiseCount / callers 统计口径一致
+      if (filterKeys !== undefined && !filterKeys.has(canonicalFileKey(fileRef))) continue;
+      totalRawMatches += lines.length;
       const filtered = await filterReferencesWithAst(real, readFileSync(real, "utf8"), name, lines);
       filteredOutNoiseCount += filtered.filteredOutCount;
       // 单文件 unsupported_language（如 Markdown / 配置文件 / shell 脚本）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
@@ -274,47 +359,84 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
           ...(filtered.detail ? { detail: filtered.detail } : {}),
         };
       }
-      // 单文件封顶：每个文件最多保留 DEFAULT_MAX_MATCHES_PER_FILE 处行号最小的典型调用点，避免单文件密集调用淹没输出
-      const keptInFile = [...filtered.matches].sort((a, b) => a.line - b.line).slice(0, DEFAULT_MAX_MATCHES_PER_FILE);
-      for (const match of keptInFile) {
-        callers.push({ fileRef, line: match.line, ...(match.enclosingSymbol !== undefined ? { enclosingSymbol: match.enclosingSymbol } : {}), snippet: match.snippet });
+      const inFile: BlastRadiusCaller[] = [...filtered.matches]
+        .sort((a, b) => a.line - b.line)
+        .map((match) => ({
+          fileRef,
+          line: match.line,
+          ...(match.enclosingSymbol !== undefined ? { enclosingSymbol: match.enclosingSymbol } : {}),
+          snippet: includeSnippets ? truncateSnippetLines(match.snippet) : "",
+        }));
+      // 单文件封顶仅在未指定 files 时生效：每文件最多保留 DEFAULT_MAX_MATCHES_PER_FILE 处行号最小的典型调用点；下钻单文件时看全该文件调用点
+      if (filterKeys !== undefined) pagePool.push(...inFile);
+      else {
+        pagePool.push(...inFile.slice(0, DEFAULT_MAX_MATCHES_PER_FILE));
+        cappedOverflow.push(...inFile.slice(DEFAULT_MAX_MATCHES_PER_FILE));
       }
     }
-    callers.sort(compareCallers);
-    const source = findSymbolSource(state, name);
-    symbols.push({
-      name,
-      sourceFile: source.fileRef,
-      signatureChanged: source.symbol?.signatureChanged ?? false,
-      ...(source.symbol?.oldSignature ? { oldSignature: source.symbol.oldSignature } : {}),
-      ...(source.symbol?.newSignature ? { newSignature: source.symbol.newSignature } : {}),
-      totalRawMatches,
-      truncatedMatches: false,
-      filteredOutNoiseCount,
-      omittedCallersCount: 0,
-      callers: callers.slice(0, maxMatches),
-    });
+    pagePool.sort(compareCallers);
+    cappedOverflow.sort(compareCallers);
+    collected.push({ name, source: findSymbolSource(state, name), totalRawMatches, filteredOutNoiseCount, pagePool, cappedOverflow });
   }
 
-  // 总输出预算：全部 callers 按 DEFAULT_BLAST_RADIUS_MAX_TOKENS 封顶（按剩余符号数公平分配额度，前序符号用不完的部分顺延给后续符号），
-  // 彻底杜绝单个符号数百处调用把响应撑到十万 token；每个符号至少保留 1 处调用点
+  // 阶段 2：offset 跳过 → 单符号上限 → 总预算，精确拆分五段并汇总省略分布
   let remaining = DEFAULT_BLAST_RADIUS_MAX_TOKENS;
   let omittedByBudget = 0;
-  for (const [index, symbol] of symbols.entries()) {
-    const share = Math.floor(remaining / (symbols.length - index));
+  const symbols: BlastRadiusSymbol[] = [];
+  for (const [index, item] of collected.entries()) {
+    const skippedByOffset = Math.min(offset, item.pagePool.length);
+    const remainingPool = item.pagePool.slice(skippedByOffset);
+    const afterSymbolLimit = remainingPool.slice(0, maxMatches);
+    const symbolLimitOverflow = remainingPool.slice(maxMatches);
+    // 公平分配：按剩余符号数均分剩余预算，前序符号用不完的部分顺延给后续符号；每个符号至少保留 1 处调用点
+    const share = Math.floor(remaining / (collected.length - index));
     const kept: BlastRadiusCaller[] = [];
     let used = 0;
-    for (const caller of symbol.callers) {
+    for (const caller of afterSymbolLimit) {
       const tokens = estimateTokens(JSON.stringify(caller));
       if (kept.length > 0 && used + tokens > share) break;
       kept.push(caller);
       used += tokens;
     }
-    omittedByBudget += symbol.callers.length - kept.length;
     remaining -= used;
-    symbol.callers = kept;
-    symbol.omittedCallersCount = symbol.totalRawMatches - symbol.filteredOutNoiseCount - kept.length;
-    symbol.truncatedMatches = symbol.omittedCallersCount > 0;
+    const budgetOverflow = afterSymbolLimit.slice(kept.length);
+    omittedByBudget += budgetOverflow.length;
+    const allOmitted = [...item.cappedOverflow, ...symbolLimitOverflow, ...budgetOverflow];
+    const omittedCallersCount = allOmitted.length;
+    // 省略分布：按文件聚合（行号最小的省略点为 firstOmittedLine），超过上限的文件折叠进 overflow 字段，维持精确不变量
+    const byFile = new Map<string, BlastRadiusOmittedFile>();
+    for (const caller of allOmitted) {
+      const key = canonicalFileKey(caller.fileRef);
+      const entry = byFile.get(key);
+      if (entry) {
+        entry.omittedCount += 1;
+        entry.firstOmittedLine = Math.min(entry.firstOmittedLine, caller.line);
+      } else {
+        byFile.set(key, { fileRef: caller.fileRef, omittedCount: 1, firstOmittedLine: caller.line });
+      }
+    }
+    const orderedFiles = [...byFile.values()].sort((a, b) => compareFileRefs(a.fileRef, b.fileRef));
+    const listed = orderedFiles.slice(0, MAX_OMITTED_FILES_PER_SYMBOL);
+    const overflow = orderedFiles.slice(MAX_OMITTED_FILES_PER_SYMBOL);
+    // 当前页未取完时给出下一页起点（仅单符号分页有意义）
+    const nextOffset = skippedByOffset + kept.length < item.pagePool.length ? skippedByOffset + kept.length : undefined;
+    symbols.push({
+      name: item.name,
+      sourceFile: item.source.fileRef,
+      signatureChanged: item.source.symbol?.signatureChanged ?? false,
+      ...(item.source.symbol?.oldSignature ? { oldSignature: item.source.symbol.oldSignature } : {}),
+      ...(item.source.symbol?.newSignature ? { newSignature: item.source.symbol.newSignature } : {}),
+      totalRawMatches: item.totalRawMatches,
+      truncatedMatches: omittedCallersCount > 0,
+      filteredOutNoiseCount: item.filteredOutNoiseCount,
+      callers: kept,
+      omittedCallersCount,
+      ...(listed.length > 0 ? { omittedByFile: listed } : {}),
+      ...(overflow.length > 0
+        ? { omittedFilesOverflowCount: overflow.length, omittedFilesOverflowCallers: overflow.reduce((sum, entry) => sum + entry.omittedCount, 0) }
+        : {}),
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+    });
   }
 
   const historyFiles: FileRef[] = [];

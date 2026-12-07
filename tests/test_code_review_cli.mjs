@@ -231,15 +231,29 @@ test("cli: 别名与完整名等价；--json / --json-file / stdin（含尾行�
   assert.equal(sliceRaw.reviewId, reviewId);
   assert.ok(Array.isArray(sliceRaw.items) && sliceRaw.items[0].blocks.some((block) => block.kind === "source"));
 
-  // blast-radius 与 blast_radius 两种别名等价
+  // blast-radius / blast_radius / code_review_blast_radius 三别名等价：默认输出多行紧凑 Markdown，--raw-json 为完整 BlastRadiusResult
   const blastArgs = JSON.stringify({ reviewId, symbols: ["computeDiscount"] });
-  const blastHyphen = JSON.parse(expectOk(t, stateDir, ["blast-radius", "--json", blastArgs]));
-  const blastUnderscore = JSON.parse(expectOk(t, stateDir, ["blast_radius", "--json", blastArgs]));
-  const blastFull = JSON.parse(expectOk(t, stateDir, ["code_review_blast_radius", "--json", blastArgs]));
-  assert.deepEqual(blastHyphen, blastUnderscore);
-  assert.deepEqual(blastHyphen, blastFull);
+  const blastHyphenText = expectOk(t, stateDir, ["blast-radius", "--json", blastArgs]);
+  const blastUnderscoreText = expectOk(t, stateDir, ["blast_radius", "--json", blastArgs]);
+  const blastFullText = expectOk(t, stateDir, ["code_review_blast_radius", "--json", blastArgs]);
+  assert.ok(blastHyphenText.startsWith("# code_review_blast_radius `"), blastHyphenText.slice(0, 200));
+  assert.equal(blastHyphenText, blastUnderscoreText);
+  assert.equal(blastHyphenText, blastFullText);
+  assert.match(blastHyphenText, /```ts[\s\S]*computeDiscount/);
+  assert.match(blastHyphenText, /`src\/call\.ts:2`/);
+  const blastRawText = expectOk(t, stateDir, ["blast-radius", "--raw-json", "--json", blastArgs]);
+  assert.doesNotMatch(blastRawText, /# code_review_blast_radius/);
+  const blastHyphen = JSON.parse(blastRawText);
   assert.equal(blastHyphen.symbols[0].name, "computeDiscount");
   assert.equal(blastHyphen.symbols[0].omittedCallersCount, 0);
+  assert.equal(blastHyphen.truncatedOutput, undefined);
+  // 下钻参数经与 MCP 同一份 schema / 业务校验：offset > 0 仅单符号、files 越界即拒绝
+  expectFail(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount", "pricing"], offset: 1 })], /执行失败[\s\S]*单符号/);
+  expectFail(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"], files: ["/etc/hosts"] })], /执行失败[\s\S]*越界|未登记/);
+  expectFail(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"], offset: -1 })], /入参校验失败[\s\S]*offset/);
+  expectFail(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"], files: [] })], /入参校验失败[\s\S]*files/);
+  const noSnippets = expectOk(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"], includeSnippets: false })]);
+  assert.doesNotMatch(noSnippets, /```/, "includeSnippets=false 时 Markdown 不含代码围栏");
 });
 
 // ---- 2. 台账动作与跨进程互通 ----
@@ -256,8 +270,12 @@ test("cli: ledger 别名完成 submit / vote / mark_coverage / render_report，�
   const slice = expectOk(t, stateDir, ["slice", "--json", JSON.stringify({ reviewId, sliceId: inventory.slices[0].sliceId })]);
   assert.match(slice, /```[\s\S]*computeDiscount\(price: number, rate: number\)/);
 
-  // CLI 查影响面 + 写台账（submit_candidates / mark_coverage），输出与 MCP 一致的紧凑摘要
-  const blast = JSON.parse(expectOk(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"] })]));
+  // CLI 查影响面：默认 Markdown（含代码块），--raw-json 为结构化对象；submit / mark_coverage 输出与 MCP 一致的紧凑摘要
+  const blastText = expectOk(t, stateDir, ["blast-radius", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"] })]);
+  assert.ok(blastText.startsWith("# code_review_blast_radius `"), blastText.slice(0, 200));
+  assert.match(blastText, /computeDiscount/);
+  assert.match(blastText, /```ts/);
+  const blast = JSON.parse(expectOk(t, stateDir, ["blast-radius", "--raw-json", "--json", JSON.stringify({ reviewId, symbols: ["computeDiscount"] })]));
   assert.equal(blast.symbols[0].callers.length, 3, "定义 + src/call.ts 的 import 与调用");
   const submission = JSON.parse(
     expectOk(
