@@ -68,8 +68,8 @@ export type CoverageTargetKind = "slice" | "part" | "file";
 export type InheritedStatus = "open" | "resolved" | "still_present" | "dismissed";
 /** markResolvedInherited 可写入的状态（不含 open）。 */
 export type InheritedResolutionStatus = "resolved" | "still_present" | "dismissed";
-/** code_review_ledger 的五个 action（`record_vote` 保留给补票 / 覆盖同 lens，`record_votes` 为批量投票）。 */
-export type LedgerAction = "mark_coverage" | "submit_candidates" | "record_vote" | "record_votes" | "render_report";
+/** code_review_ledger 的六个 action（`record_vote` 保留给补票 / 覆盖同 lens，`record_votes` 为批量投票，`get_findings` 为 Verifier 增量查账）。 */
+export type LedgerAction = "mark_coverage" | "submit_candidates" | "record_vote" | "record_votes" | "render_report" | "get_findings";
 
 // ---------------------------------------------------------------------------
 // 枚举值元组（供 MCP inputSchema.enum 与运行时校验复用，顺序即展示顺序）
@@ -83,7 +83,9 @@ export const FILE_CHANGE_STATUSES: readonly FileChangeStatus[] = ["added", "modi
 export const VOTE_LENSES: readonly VoteLens[] = ["REACHABILITY", "IMPACT", "DEFENSES"];
 export const VOTE_VERDICTS: readonly VoteVerdict[] = ["TRUE_POSITIVE", "FALSE_POSITIVE"];
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ["info", "low", "medium", "high", "critical"];
-export const LEDGER_ACTIONS: readonly LedgerAction[] = ["mark_coverage", "submit_candidates", "record_vote", "record_votes", "render_report"];
+export const VERIFICATION_STATUSES: readonly VerificationStatus[] = ["unverified", "verified", "rejected_false_positive"];
+// get_findings 必须位于末尾：既有测试以 /mark_coverage \/ submit_candidates \/ ... \/ render_report/ 匹配 enum 报错文案
+export const LEDGER_ACTIONS: readonly LedgerAction[] = ["mark_coverage", "submit_candidates", "record_vote", "record_votes", "render_report", "get_findings"];
 export const INHERITED_RESOLUTION_STATUSES: readonly InheritedResolutionStatus[] = ["resolved", "still_present", "dismissed"];
 
 // ---------------------------------------------------------------------------
@@ -133,6 +135,10 @@ export const MAX_BATCH_SLICE_IDS = 8;
 export const MAX_BATCH_SLICE_TOKENS = 18000;
 /** code_review_ledger record_votes 单批投票上限。 */
 export const MAX_RECORD_VOTES = 100;
+/** code_review_ledger get_findings：单批 findingIds 上限（去重后），以及索引模式分页的默认 / 最大每页条数。 */
+export const MAX_GET_FINDINGS_IDS = 20;
+export const DEFAULT_GET_FINDINGS_LIMIT = 50;
+export const MAX_GET_FINDINGS_LIMIT = 200;
 export const LEDGER_SCHEMA_VERSION = 1;
 /** 各 effort 档的并行检测路数（high 为 2 路 + 强制 blast_radius，max 为 3 路 + Sweep 补盲）。 */
 export const EFFORT_PASSES: Readonly<Record<EffortLevel, number>> = { low: 1, medium: 2, high: 2, max: 3 };

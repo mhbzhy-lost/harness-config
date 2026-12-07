@@ -20,7 +20,10 @@
  * - 三透镜投票状态机：0/1 票 → unverified；2/2 或 2/3 TP → verified 且封顶 medium；3/3 → verified high；
  *   totalVotes >= 2 且 tpVotes < 2 → rejected_false_positive。同一非空 voterId 投满多个透镜产生 `singleVoterWarnings`。
  * - 覆盖率：`skipped` 必须带 reason；`markCoverage` 后按 coverage[] 实时回写 `files[].coverageStatus`；
- *   `pending > 0` 的报告以 `INCOMPLETE_COVERAGE` 标注并给出遗漏清单；未知 target 报错附带合法 sliceId / 待覆盖 partId 样例。
+ *   `pending > 0` 的报告以 `INCOMPLETE_COVERAGE` 标注并给出遗漏清单；未知 target 报错附带合法 sliceId / 待覆盖 partId 样例；
+ *   `includeCoverage: false` 时省略覆盖率明细表与逐条遗漏清单，仅保留告警与待覆盖计数。
+ * - `render_report` 每条 finding 标题行显式带 `findingId`；`get_findings` 为只读增量查账（status / minSeverity 过滤 + offset / limit 分页的紧凑索引，
+ *   或按 findingIds 批量取完整详情），与 render_report 共用 compareFindings 确定性排序与 revisionStamp，不改写台账。
  * - `revisionStamp` 为剔除墙钟字段后的确定性内容哈希，`renderedAt` 独立返回、不进入 markdown。
  *
  * 约束：仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法；仅依赖 `node:*` 与 `./types.ts`；
@@ -79,13 +82,17 @@ import {
   DEDUP_HIGH_SIMILARITY_LINE_GAP,
   DEDUP_LINE_GAP,
   DEDUP_TITLE_JACCARD,
+  DEFAULT_GET_FINDINGS_LIMIT,
   EFFORT_LEVELS,
   EMPTY_TREE_HASH,
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_SCHEMA_VERSION,
+  MAX_GET_FINDINGS_IDS,
+  MAX_GET_FINDINGS_LIMIT,
   MAX_RECORD_VOTES,
   REVIEW_MODES,
+  VERIFICATION_STATUSES,
   VOTE_LENSES,
   VOTE_VERDICTS,
   assertPathWithinRepos,
@@ -208,6 +215,8 @@ export interface RenderReportOptions {
   requireVerification?: boolean;
   /** 默认 "info"：低于该严重度的 finding 不进入报告列表（仍保留在台账）。 */
   minSeverity?: FindingSeverity;
+  /** 默认 true：输出「覆盖率明细」表与逐条 pendingTargets 遗漏清单；false 仅保留 INCOMPLETE_COVERAGE 告警与待覆盖计数。 */
+  includeCoverage?: boolean;
   /** 对 inheritedFindings 的处理结论，渲染时原子写入台账。 */
   markResolvedInherited?: InheritedResolutionInput[];
 }
@@ -1388,6 +1397,41 @@ function toRenderedFinding(finding: StoredFinding): RenderedFinding {
   };
 }
 
+/** render_report / get_findings 的 finding 紧凑摘要：只含定位与状态所需字段，描述 / 证据 / 投票详情留在台账，按需以 findingIds 批量取详情。 */
+export interface RenderedFindingSummary {
+  findingId: string;
+  category: string;
+  severity: FindingSeverity;
+  title: string;
+  fileRef: FileRef;
+  startLine: number;
+  endLine: number;
+  location: string;
+  verificationStatus: VerificationStatus;
+  confidence: ConfidenceLevel;
+  totalVotes: number;
+  tpVotes: number;
+  fpVotes: number;
+}
+
+export function renderedFindingSummary(finding: RenderedFinding): RenderedFindingSummary {
+  return {
+    findingId: finding.findingId,
+    category: finding.category,
+    severity: finding.severity,
+    title: finding.title,
+    fileRef: finding.fileRef,
+    startLine: finding.startLine,
+    endLine: finding.endLine,
+    location: finding.location,
+    verificationStatus: finding.verificationStatus,
+    confidence: finding.confidence,
+    totalVotes: finding.totalVotes,
+    tpVotes: finding.tpVotes,
+    fpVotes: finding.fpVotes,
+  };
+}
+
 function collectSingleVoterWarnings(findings: readonly StoredFinding[]): string[] {
   const warnings: string[] = [];
   for (const finding of [...findings].sort(compareFindings)) {
@@ -1441,7 +1485,7 @@ function indentBlock(text: string, indent: string): string {
 
 function renderFindingBlock(finding: RenderedFinding, ordinal: number): string[] {
   const lines: string[] = [];
-  lines.push(`### ${ordinal}. [${finding.confidence}] ${finding.title}`, "");
+  lines.push(`### ${ordinal}. [${finding.confidence}] \`${finding.findingId}\` ${finding.title}`, "");
   lines.push(`- 定位: \`${finding.location}\``);
   lines.push(`- 分类: \`${finding.category}\` · 严重度: \`${finding.severity}\` · 状态: \`${finding.verificationStatus}\` / \`${finding.confidence}\``);
   lines.push(`- 票型: TRUE_POSITIVE ${finding.tpVotes}/${finding.totalVotes} · FALSE_POSITIVE ${finding.fpVotes}`);
@@ -1525,6 +1569,7 @@ export async function renderReport(reviewId: string, options: RenderReportOption
       singleVoterWarnings,
       requireVerification,
       minSeverity,
+      includeCoverage: options.includeCoverage !== false,
     });
     return {
       result: { revisionStamp, renderedAt: nowIso(), coverage, verifiedFindings, unverifiedFindings, filteredFalsePositives, singleVoterWarnings, markdown, state },
@@ -1543,6 +1588,8 @@ interface RenderContext {
   singleVoterWarnings: string[];
   requireVerification: boolean;
   minSeverity: FindingSeverity;
+  /** false：省略「覆盖率明细」表与逐条 pendingTargets，仅保留 INCOMPLETE_COVERAGE 告警与待覆盖计数。 */
+  includeCoverage: boolean;
 }
 
 /** 纯函数：同一台账状态（含相同选项）必然产出完全一致的 markdown，不包含任何渲染时间戳。 */
@@ -1562,8 +1609,14 @@ function renderMarkdown(context: RenderContext): string {
   lines.push("");
   if (coverage.pending > 0) {
     lines.push(`> [!WARNING] INCOMPLETE_COVERAGE`);
-    lines.push(`> 仍有 ${coverage.pending} 个目标未完成覆盖，本报告结论不完整，遗漏清单：`);
-    for (const target of coverage.pendingTargets) lines.push(`> - \`${target}\``);
+    if (context.includeCoverage) {
+      lines.push(`> 仍有 ${coverage.pending} 个目标未完成覆盖，本报告结论不完整，遗漏清单：`);
+      for (const target of coverage.pendingTargets) lines.push(`> - \`${target}\``);
+    } else {
+      lines.push(
+        `> 仍有 ${coverage.pending} 个目标未完成覆盖，本报告结论不完整（includeCoverage=false：已省略逐条遗漏清单与覆盖率明细，传 includeCoverage: true 查看完整 pendingTargets）。`,
+      );
+    }
     lines.push("");
   }
 
@@ -1591,13 +1644,174 @@ function renderMarkdown(context: RenderContext): string {
   }
   lines.push("");
 
-  lines.push(`## 覆盖率明细（${coverage.total}）`, "");
-  lines.push("| target | repo | 状态 | 原因 |");
-  lines.push("| --- | --- | --- | --- |");
-  if (state.coverage.length === 0) lines.push("| （无） | | | |");
-  for (const entry of state.coverage) {
-    lines.push(`| \`${entry.target}\` | ${entry.repo ? `\`${entry.repo}\`` : ""} | ${entry.status} | ${escapeCell(entry.reason ?? "")} |`);
+  if (context.includeCoverage) {
+    lines.push(`## 覆盖率明细（${coverage.total}）`, "");
+    lines.push("| target | repo | 状态 | 原因 |");
+    lines.push("| --- | --- | --- | --- |");
+    if (state.coverage.length === 0) lines.push("| （无） | | | |");
+    for (const entry of state.coverage) {
+      lines.push(`| \`${entry.target}\` | ${entry.repo ? `\`${entry.repo}\`` : ""} | ${entry.status} | ${escapeCell(entry.reason ?? "")} |`);
+    }
+    lines.push("");
   }
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// get_findings：Verifier 增量查账（只读，不取锁）
+// ---------------------------------------------------------------------------
+
+export interface GetFindingsOptions {
+  /** 精确取这些 finding（去重后 1..MAX_GET_FINDINGS_IDS 条）；任何缺失 ID 抛错并列出（命中 inheritedFindings 另给提示）。 */
+  findingIds?: string[];
+  /** 按验证状态过滤；缺省不过滤。 */
+  status?: VerificationStatus;
+  /** 默认 "info"：低于该严重度的 finding 不进入结果。 */
+  minSeverity?: FindingSeverity;
+  /** 缺省：传了 findingIds 为 true（完整 RenderedFinding），否则 false（紧凑索引）。 */
+  includeDetails?: boolean;
+  /** 分页起点（默认 0，非负整数）；越界返回空页而不报错。 */
+  offset?: number;
+  /** 每页条数（默认 DEFAULT_GET_FINDINGS_LIMIT，1..MAX_GET_FINDINGS_LIMIT）。 */
+  limit?: number;
+}
+
+export interface GetFindingsResult {
+  reviewId: string;
+  revisionStamp: string;
+  /** 过滤（status / minSeverity / findingIds）后命中的总数，不受分页影响。 */
+  totalMatched: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  includeDetails: boolean;
+  findings: RenderedFindingSummary[] | RenderedFinding[];
+  /** 索引模式为紧凑多行表格（每行带 `findingId`）；详情模式复用 renderFindingBlock。 */
+  markdown: string;
+}
+
+/**
+ * 只读增量查账：与 render_report 共用 compareFindings 确定性排序与 revisionStamp，不改写台账。
+ * 两步用法：先 `getFindings({ status: "unverified" })` 取紧凑索引并分页，再按 `findingIds` 批量取完整详情。
+ */
+export function getFindings(reviewId: string, options: GetFindingsOptions = {}): GetFindingsResult {
+  assertValidReviewId(reviewId);
+  if (!options || typeof options !== "object") throw new Error("getFindings 入参必须是对象");
+  const includeDetails = options.includeDetails ?? (options.findingIds !== undefined);
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? DEFAULT_GET_FINDINGS_LIMIT;
+  const minSeverity = options.minSeverity ?? "info";
+  if (!FINDING_SEVERITIES.includes(minSeverity)) {
+    throw new Error(`minSeverity 非法: ${String(minSeverity)}（仅允许 ${FINDING_SEVERITIES.join(" / ")}）`);
+  }
+  if (options.status !== undefined && !VERIFICATION_STATUSES.includes(options.status)) {
+    throw new Error(`status 非法: ${String(options.status)}（仅允许 ${VERIFICATION_STATUSES.join(" / ")}）`);
+  }
+  if (!Number.isInteger(offset) || offset < 0) throw new Error(`offset 必须是非负整数: ${offset}`);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_GET_FINDINGS_LIMIT) {
+    throw new Error(`limit 必须是 1..${MAX_GET_FINDINGS_LIMIT} 的整数: ${limit}`);
+  }
+  let wanted: string[] | undefined;
+  if (options.findingIds !== undefined) {
+    if (!Array.isArray(options.findingIds) || options.findingIds.length === 0) throw new Error("findingIds 必须是非空字符串数组");
+    wanted = [];
+    for (const id of options.findingIds) {
+      if (typeof id !== "string" || id === "") throw new Error(`findingIds 含非法 findingId: ${String(id)}`);
+      if (!wanted.includes(id)) wanted.push(id);
+    }
+    if (wanted.length > MAX_GET_FINDINGS_IDS) throw new Error(`findingIds 去重后最多 ${MAX_GET_FINDINGS_IDS} 个（实际 ${wanted.length}）`);
+  }
+  const state = loadLedger(reviewId);
+  if (wanted !== undefined) {
+    const missing = wanted.filter((id) => !state.findings.some((finding) => finding.findingId === id));
+    if (missing.length > 0) {
+      const inheritedIds = new Set(state.inheritedFindings.map((finding) => finding.findingId));
+      const described = missing.map((id) => (inheritedIds.has(id) ? `${id}（属于 inheritedFindings，请用 render_report 查看）` : id));
+      throw new Error(`findingIds 不存在: ${described.join(", ")}（review ${reviewId} 共 ${state.findings.length} 条 finding）`);
+    }
+  }
+
+  const matched = state.findings
+    .filter((finding) => meetsMinSeverity(finding.severity, minSeverity))
+    .filter((finding) => options.status === undefined || finding.verificationStatus === options.status)
+    .filter((finding) => wanted === undefined || wanted.includes(finding.findingId))
+    .sort(compareFindings);
+  const totalMatched = matched.length;
+  const sliced = matched.slice(offset, offset + limit);
+  const hasMore = offset + sliced.length < totalMatched;
+  const rendered = sliced.map(toRenderedFinding);
+  const findings: RenderedFindingSummary[] | RenderedFinding[] = includeDetails ? rendered : rendered.map(renderedFindingSummary);
+  const revisionStamp = computeRevisionStamp(state);
+  return {
+    reviewId: state.reviewId,
+    revisionStamp,
+    totalMatched,
+    offset,
+    limit,
+    hasMore,
+    includeDetails,
+    findings,
+    markdown: renderGetFindingsMarkdown({
+      state,
+      revisionStamp,
+      totalMatched,
+      offset,
+      limit,
+      hasMore,
+      includeDetails,
+      findings,
+      wanted,
+      status: options.status,
+      minSeverity,
+    }),
+  };
+}
+
+interface GetFindingsRenderContext {
+  state: LedgerState;
+  revisionStamp: string;
+  totalMatched: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  includeDetails: boolean;
+  findings: RenderedFindingSummary[] | RenderedFinding[];
+  wanted: string[] | undefined;
+  status: VerificationStatus | undefined;
+  minSeverity: FindingSeverity;
+}
+
+/** 纯函数：索引模式为紧凑表格（每行带 `findingId`），详情模式复用 renderFindingBlock；不含墙钟字段。 */
+function renderGetFindingsMarkdown(context: GetFindingsRenderContext): string {
+  const { state, revisionStamp, totalMatched, offset, limit, hasMore, includeDetails, findings, wanted, status, minSeverity } = context;
+  const lines: string[] = [];
+  lines.push(`# code_review_get_findings \`${state.reviewId}\``, "");
+  lines.push(`- revisionStamp: \`${revisionStamp}\``);
+  const filters: string[] = [];
+  if (wanted !== undefined) filters.push(`findingIds=${wanted.length}`);
+  if (status !== undefined) filters.push(`status=${status}`);
+  if (minSeverity !== "info") filters.push(`minSeverity=${minSeverity}`);
+  filters.push(`offset=${offset}`, `limit=${limit}`);
+  lines.push(`- 筛选: ${filters.join(" · ")}`);
+  lines.push(`- 命中 ${totalMatched} 条 · 本页 ${findings.length} 条${hasMore ? ` · 还有更多（下一页 offset=${offset + findings.length}）` : ""}`);
+  if (!includeDetails) lines.push("- 紧凑索引（不含描述 / 证据 / 投票明细）：取详情请传 findingIds（缺省 includeDetails=true）");
   lines.push("");
+  if (findings.length === 0) {
+    lines.push("（无）", "");
+  } else if (includeDetails) {
+    (findings as RenderedFinding[]).forEach((finding, index) => lines.push(...renderFindingBlock(finding, offset + index + 1)));
+  } else {
+    // 单仓时省去 repo 绝对路径前缀以压缩每行体积；多仓时保留完整 locationKey 以消除同名路径歧义
+    const multiRepo = state.relatedRepos.length > 0;
+    lines.push("| # | findingId | 严重度 | 状态 / 置信度 | 位置 | 标题 |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const [index, summary] of (findings as RenderedFindingSummary[]).entries()) {
+      const where = multiRepo ? summary.location : summary.location.slice(summary.fileRef.repo.length + 1);
+      lines.push(
+        `| ${offset + index + 1} | \`${summary.findingId}\` | ${summary.severity} | ${summary.verificationStatus} / ${summary.confidence} | \`${where}\` | ${escapeCell(summary.title)} |`,
+      );
+    }
+    lines.push("");
+  }
   return lines.join("\n");
 }

@@ -20,12 +20,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  DEFAULT_GET_FINDINGS_LIMIT,
   DEFAULT_MAX_MATCHES_PER_SYMBOL,
   DEFAULT_SLICE_TOKENS,
   EFFORT_LEVELS,
   FINDING_SEVERITIES,
   INHERITED_RESOLUTION_STATUSES,
   LEDGER_ACTIONS,
+  MAX_GET_FINDINGS_IDS,
+  MAX_GET_FINDINGS_LIMIT,
   MAX_MATCHES_PER_SYMBOL,
   MAX_SLICE_TOKENS,
   MIN_MATCHES_PER_SYMBOL,
@@ -39,6 +42,7 @@ import {
   VOTE_VERDICTS,
   canonicalFileKey,
   locationKey,
+  VERIFICATION_STATUSES,
 } from "../plugins/code-review/src/types.ts";
 
 const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
@@ -423,13 +427,23 @@ test("test_mcp_initialize_and_tools_list_schemas", { timeout: TEST_TIMEOUT_MS },
 
     assert.deepEqual(ledger.inputSchema.required, ["action", "reviewId"]);
     assert.deepEqual(Object.keys(ledger.inputSchema.properties).sort(), [
-      "action", "coverageEntries", "decisiveLocation", "entries", "findingId", "findings", "lens", "markResolvedInherited", "minSeverity", "passId", "rationale",
-      "requireVerification", "reviewId", "reviewerModel", "verdict", "voterId", "votes",
+      "action", "coverageEntries", "decisiveLocation", "entries", "findingId", "findingIds", "findings", "includeCoverage", "includeDetails", "lens", "limit", "markResolvedInherited", "minSeverity", "offset", "passId", "rationale",
+      "requireVerification", "reviewId", "reviewerModel", "status", "verdict", "voterId", "votes",
     ]);
     const props = ledger.inputSchema.properties;
     assert.deepEqual(props.action.enum, [...LEDGER_ACTIONS]);
+    assert.deepEqual([...LEDGER_ACTIONS].slice(-1), ["get_findings"], "get_findings 追加在末尾以保持既有 enum 报错正则兼容");
     assert.deepEqual(props.lens.enum, [...VOTE_LENSES]);
     assert.deepEqual(props.verdict.enum, [...VOTE_VERDICTS]);
+    assert.deepEqual(props.status.enum, [...VERIFICATION_STATUSES]);
+    assert.equal(props.findingIds.minItems, 1);
+    assert.equal(props.findingIds.maxItems, MAX_GET_FINDINGS_IDS);
+    assert.equal(props.findingIds.items.type, "string");
+    assert.equal(props.includeDetails.type, "boolean");
+    assert.equal(props.includeCoverage.type, "boolean");
+    assert.deepEqual(numericBounds(props.offset, "offset"), [0, undefined]);
+    assert.equal(props.offset.type, "integer");
+    assert.deepEqual(numericBounds(props.limit, "limit"), [1, MAX_GET_FINDINGS_LIMIT]);
     assert.deepEqual(props.findings.items.properties.severity.enum, [...FINDING_SEVERITIES]);
     assert.deepEqual(props.findings.items.required, ["file", "startLine", "title", "category", "severity", "description", "evidence"]);
     assert.deepEqual(Object.keys(props.findings.items.properties).sort(), [
@@ -818,6 +832,8 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
       "verificationStatus",
     ], "verifiedFindings[] 为紧凑摘要");
     assert.equal(report.verifiedFindings[0].findingId, findingId);
+    assert.ok(report.markdown.includes(`\`${findingId}\``), "报告 markdown 每条 finding 显式带 findingId");
+    assert.match(report.markdown, new RegExp(`^### 1\\. \\[high\\] \`${findingId}\` computeDiscount 新增 rate 参数但未校验范围$`, "m"));
     assert.deepEqual(report.verifiedFindings[0].fileRef, { repo: repoA, path: "pricing.ts" });
     assert.equal(report.verifiedFindings[0].confidence, "high");
     assert.equal(report.verifiedFindings[0].verificationStatus, "verified");
@@ -843,6 +859,54 @@ test("test_mcp_full_cross_repo_review_lifecycle", { timeout: TEST_TIMEOUT_MS }, 
     assert.deepEqual(rerendered.verifiedFindings, report.verifiedFindings);
     const lenient = (await client.callTool("code_review_ledger", { action: "render_report", reviewId: inventory.reviewId, requireVerification: false, minSeverity: "high" })).structuredContent;
     assert.equal(lenient.revisionStamp, report.revisionStamp, "渲染选项不影响 revisionStamp");
+
+    // ledger: get_findings（Verifier 两步查账）——紧凑索引（status 过滤 + 分页）→ 按 findingIds 批量取详情
+    const indexResult = await client.callTool("code_review_ledger", { action: "get_findings", reviewId: inventory.reviewId, status: "verified" });
+    assert.equal(indexResult.isError, undefined, JSON.stringify(indexResult.structuredContent).slice(0, 800));
+    const index = indexResult.structuredContent;
+    assert.equal(index.action, "get_findings");
+    const indexText = indexResult.content[0].text;
+    assert.ok(indexText.startsWith("# code_review_get_findings `"), "get_findings 的 content.text 直接输出 markdown（不重复进 structuredContent）");
+    assert.deepEqual(Object.keys(index).sort(), [
+      "action",
+      "findings",
+      "hasMore",
+      "includeDetails",
+      "limit",
+      "offset",
+      "reviewId",
+      "revisionStamp",
+      "totalMatched",
+    ], "get_findings 不回传 state 与 markdown，findings 按模式为紧凑摘要或完整 RenderedFinding");
+    assert.equal(index.markdown, undefined);
+    assert.deepEqual([index.totalMatched, index.offset, index.limit, index.hasMore, index.includeDetails, index.findings.length], [1, 0, DEFAULT_GET_FINDINGS_LIMIT, false, false, 1]);
+    assert.equal(index.findings[0].findingId, findingId);
+    assert.equal(index.findings[0].description, undefined, "紧凑索引不含 description / evidence / votes");
+    assert.ok(indexText.includes(`| \`${findingId}\` |`), "索引每行带 findingId");
+    assert.equal(index.revisionStamp, report.revisionStamp);
+    const detailResult = await client.callTool("code_review_ledger", { action: "get_findings", reviewId: inventory.reviewId, findingIds: [findingId] });
+    assert.equal(detailResult.isError, undefined, JSON.stringify(detailResult.structuredContent).slice(0, 800));
+    const detail = detailResult.structuredContent;
+    assert.equal(detail.includeDetails, true, "传 findingIds 默认取详情");
+    assert.equal(detail.findings[0].description, "rate 由调用方传入，负数或 NaN 会直接进入价格计算。");
+    assert.equal(detail.findings[0].evidence, "pricing.ts:2 `return price * rate;`");
+    assert.match(detailResult.content[0].text, new RegExp(`^### 1\\. \\[high\\] \`${findingId}\` computeDiscount 新增 rate 参数但未校验范围$`, "m"), "详情 markdown 复用 renderFindingBlock 且带 findingId");
+    assert.match(detailResult.content[0].text, /- 投票明细:/);
+    const paged = (await client.callTool("code_review_ledger", { action: "get_findings", reviewId: inventory.reviewId, offset: 5, limit: 1 })).structuredContent;
+    assert.deepEqual([paged.totalMatched, paged.offset, paged.limit, paged.hasMore, paged.findings.length], [1, 5, 1, false, 0], "越界分页返回空页而不抛错");
+    const missing = await client.callTool("code_review_ledger", { action: "get_findings", reviewId: inventory.reviewId, findingIds: [findingId, "F-000000000000"] });
+    expectErrorCode(missing, { code: "TOOL_ERROR", tool: "code_review_ledger", message: /F-000000000000/ });
+
+    // render_report(includeCoverage: false)：省略覆盖率明细表，revisionStamp 与结论不受影响
+    const slimResult = await client.callTool("code_review_ledger", { action: "render_report", reviewId: inventory.reviewId, includeCoverage: false });
+    assert.equal(slimResult.isError, undefined, JSON.stringify(slimResult.structuredContent).slice(0, 800));
+    const slim = slimResult.structuredContent;
+    assert.equal(slim.revisionStamp, report.revisionStamp, "includeCoverage 不影响 revisionStamp");
+    assert.match(report.markdown, /## 覆盖率明细/);
+    assert.doesNotMatch(slim.markdown, /## 覆盖率明细/);
+    assert.ok(slim.markdown.includes(`\`${findingId}\``));
+    assert.equal(slimResult.content[0].text, slim.markdown);
+    assert.deepEqual(slim.coverage, report.coverage);
 
     // 服务仍存活且响应正常
     assert.deepEqual((await client.request("ping")).result, {});
@@ -929,6 +993,17 @@ test("test_mcp_rejects_invalid_args_and_unknown_tools_cleanly", { timeout: TEST_
       ["code_review_ledger", { action: "submit_candidates", reviewId: "r-x", passId: "p", findings: [{ ...finding, severity: "blocker" }] }, ["findings[0].severity"], /info \/ low \/ medium \/ high \/ critical/],
       ["code_review_ledger", { action: "render_report", reviewId: "r-x", minSeverity: "blocker" }, ["minSeverity"], /info \/ low \/ medium \/ high \/ critical/],
       ["code_review_ledger", { action: "render_report", reviewId: "r-x", markResolvedInherited: [{ findingId: "F-1", status: "gone" }] }, ["markResolvedInherited[0].status"], /resolved \/ still_present \/ dismissed/],
+      // get_findings / includeCoverage 新增 schema 键：未知枚举、越界、空数组、类型错误
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", status: "maybe" }, ["status"], /unverified \/ verified \/ rejected_false_positive/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", offset: -1 }, ["offset"], />= 0/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", offset: 1.5 }, ["offset"], /integer.*number/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", limit: 0 }, ["limit"], /1\.\.200/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", limit: MAX_GET_FINDINGS_LIMIT + 1 }, ["limit"], /1\.\.200/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", findingIds: [] }, ["findingIds"], /至少 1 项/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", findingIds: Array.from({ length: MAX_GET_FINDINGS_IDS + 1 }, (_, index) => `F-${index}`) }, ["findingIds"], /最多 20 项/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", findingIds: ["F-1", ""] }, ["findingIds[1]"], /minLength|长度/],
+      ["code_review_ledger", { action: "get_findings", reviewId: "r-x", includeDetails: "yes" }, ["includeDetails"], /boolean.*string/],
+      ["code_review_ledger", { action: "render_report", reviewId: "r-x", includeCoverage: 1 }, ["includeCoverage"], /boolean.*number/],
       // 类型错误
       ["code_review_inventory", { ...inventoryArgs, relatedRepos: "/tmp" }, ["relatedRepos"], /array.*string/],
       ["code_review_inventory", { ...inventoryArgs, relatedRepos: [repo, 42] }, ["relatedRepos[1]"], /string.*number/],

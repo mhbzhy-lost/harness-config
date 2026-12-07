@@ -317,6 +317,26 @@ test("cli: ledger 别名完成 submit / vote / mark_coverage / render_report，�
   assert.equal(report.state, undefined);
   assert.equal(report.verifiedFindings[0].findingId, findingId);
   assert.equal(report.verifiedFindings[0].totalVotes, 3);
+  assert.ok(reportText.includes(`\`${findingId}\``), "报告 markdown 每条 finding 显式带 findingId");
+
+  // CLI get_findings：默认 Markdown 索引，--raw-json 为结构化对象（与 MCP 同一契约）
+  const getIndexText = expectOk(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "get_findings", reviewId, status: "verified" })]);
+  assert.match(getIndexText, /^# code_review_get_findings `r-/);
+  assert.ok(getIndexText.includes(`| \`${findingId}\` |`), "索引每行带 findingId");
+  assert.doesNotMatch(getIndexText, /### /, "紧凑索引不展开详情块");
+  const getIndex = JSON.parse(expectOk(t, stateDir, ["ledger", "--raw-json", "--json", JSON.stringify({ action: "get_findings", reviewId, findingIds: [findingId] })]));
+  assert.equal(getIndex.action, "get_findings");
+  assert.equal(getIndex.includeDetails, true, "传 findingIds 默认取详情");
+  assert.equal(getIndex.totalMatched, 1);
+  assert.equal(getIndex.findings[0].findingId, findingId);
+  assert.ok(getIndex.findings[0].description.length > 0);
+  assert.equal(getIndex.markdown, undefined, "markdown 仅作为 content.text，不进 structuredContent");
+  // includeCoverage: false 经 CLI 同样生效
+  const slimText = expectOk(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "render_report", reviewId, includeCoverage: false })]);
+  assert.doesNotMatch(slimText, /## 覆盖率明细/);
+  assert.ok(slimText.includes(`\`${findingId}\``));
+  // 未知 findingId：业务错误 → isError → stderr + 退出 1
+  expectFail(t, stateDir, ["ledger", "--json", JSON.stringify({ action: "get_findings", reviewId, findingIds: ["F-000000000000"] })], /执行失败[\s\S]*F-000000000000/);
 
   // 进程内核验：三路（MCP / CLI）写入落在同一份台账文件
   const state = loadLedger(reviewId);

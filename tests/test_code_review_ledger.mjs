@@ -38,9 +38,14 @@ import {
   DEDUP_CROSS_PASS_LINE_GAP,
   DEDUP_HIGH_SIMILARITY_JACCARD,
   DEDUP_HIGH_SIMILARITY_LINE_GAP,
+  DEFAULT_GET_FINDINGS_LIMIT,
+  MAX_GET_FINDINGS_IDS,
+  MAX_GET_FINDINGS_LIMIT,
+  VERIFICATION_STATUSES,
   canonicalFileKey,
   DEFAULT_SLICE_TOKENS,
   EMPTY_TREE_HASH,
+  locationKey,
 } from "../plugins/code-review/src/types.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1535,4 +1540,173 @@ test("test_submit_candidates_with_coverage_entries_is_atomic_and_reports_coverag
     assert.equal("coverageSummary" in emptyCoverage, false);
     state = ledger.loadLedger(reviewId);
     assert.equal(state.findings.length, 3);
+  }));
+
+// ---------------------------------------------------------------------------
+// 15. render_report 必打 findingId + includeCoverage + get_findings 增量查询（Verifier 两步查账）
+// ---------------------------------------------------------------------------
+
+test("test_render_report_includes_finding_id_and_get_findings_supports_index_and_batch_details", async () =>
+  withStateDir(async ({ base }) => {
+    assert.deepEqual([...VERIFICATION_STATUSES], ["unverified", "verified", "rejected_false_positive"]);
+    assert.deepEqual([MAX_GET_FINDINGS_IDS, DEFAULT_GET_FINDINGS_LIMIT, MAX_GET_FINDINGS_LIMIT], [20, 50, 200]);
+    const repo = join(base, "repo");
+    const head = initGitRepo(repo, { "src/a.ts": sourceLines(100, "a"), "src/b.ts": sourceLines(100, "b") });
+    const reviewId = "review-get-findings";
+    const inherited = {
+      findingId: "F-inherited0001",
+      reviewId,
+      category: "security",
+      severity: "medium",
+      title: "Inherited issue from previous review",
+      description: "inherited",
+      evidence: "inherited evidence",
+      fileRef: { repo, path: "src/b.ts" },
+      startLine: 40,
+      endLine: 40,
+      reportedByPasses: ["old-pass"],
+      reviewerModels: [],
+      votes: {},
+      verificationStatus: "unverified",
+      confidence: "unverified",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      sourceReviewId: "review-old",
+      inheritedStatus: "open",
+    };
+    ledger.createLedger(
+      makeInit(reviewId, repo, {
+        headCommit: head,
+        repoHeadCommits: { [repo]: head },
+        coverage: [
+          { target: "slice-1", kind: "slice", status: "pending" },
+          { target: "src/a.ts#part1", repo, kind: "part", status: "pending" },
+        ],
+        inheritedFindings: [inherited],
+      }),
+    );
+    // 3 条不同严重度 / 状态的 finding：critical 经 3 票 verified，medium / low 保持 unverified
+    const submitted = await ledger.submitCandidates(reviewId, {
+      passId: "p1",
+      findings: [
+        candidate("src/a.ts", 10, { title: "Critical race on shared counter", category: "correctness", severity: "critical", description: "critical desc", evidence: "critical evidence" }),
+        candidate("src/a.ts", 50, { title: "Medium unchecked input flows into query", category: "logic", severity: "medium", description: "medium desc", evidence: "medium evidence" }),
+        candidate("src/b.ts", 20, { title: "Low unused variable left behind", category: "style", severity: "low", description: "low desc", evidence: "low evidence" }),
+      ],
+    });
+    assert.equal(submitted.accepted.length, 3, JSON.stringify(submitted.rejected));
+    const [criticalId, mediumId, lowId] = submitted.accepted.map((f) => f.findingId);
+    for (const [index, lens] of ["REACHABILITY", "IMPACT", "DEFENSES"].entries()) {
+      await ledger.recordVote(reviewId, { ...vote(criticalId, lens, "TRUE_POSITIVE", `voter-${index}`, 10), rationale: `${lens} confirmed` });
+    }
+    assert.equal(ledger.loadLedger(reviewId).findings.find((f) => f.findingId === criticalId).verificationStatus, "verified");
+    const revisionBefore = ledger.loadLedger(reviewId).revision;
+
+    // ① render_report：每条 finding 的标题行显式带 `findingId`（verified / unverified 两个列表都带）
+    const report = await ledger.renderReport(reviewId, { requireVerification: false });
+    assert.match(report.markdown, new RegExp(`^### 1\\. \\[high\\] \`${criticalId}\` Critical race on shared counter$`, "m"));
+    assert.match(report.markdown, new RegExp(`^### 1\\. \\[unverified\\] \`${mediumId}\` Medium unchecked input flows into query$`, "m"));
+    assert.match(report.markdown, new RegExp(`^### 2\\. \\[unverified\\] \`${lowId}\` Low unused variable left behind$`, "m"));
+    assert.equal((report.markdown.match(new RegExp(`^### \\d+\\. \\[\\w+\\] \`${"F-"}`, "gm")) ?? []).length, 3, "恰好 3 个 finding 标题均以 `findingId` 起头");
+
+    // ② includeCoverage: false：省略「覆盖率明细」表与逐条遗漏清单，但保留 INCOMPLETE_COVERAGE 告警、待覆盖计数与查询提示；revisionStamp 不变
+    const slim = await ledger.renderReport(reviewId, { requireVerification: false, includeCoverage: false });
+    assert.equal(slim.revisionStamp, report.revisionStamp, "includeCoverage 不影响 revisionStamp");
+    assert.deepEqual(slim.coverage, report.coverage, "结构化 coverage 摘要不受 includeCoverage 影响");
+    assert.equal(slim.coverage.pending, 2);
+    assert.match(report.markdown, /## 覆盖率明细（2）/);
+    assert.match(report.markdown, /> - `slice-1`/);
+    assert.match(report.markdown, /> - `[^`]*src\/a\.ts#part1`/);
+    assert.doesNotMatch(slim.markdown, /## 覆盖率明细/);
+    assert.doesNotMatch(slim.markdown, /> - `/, "不再逐条展开 pendingTargets");
+    assert.match(slim.markdown, /> \[!WARNING\] INCOMPLETE_COVERAGE/);
+    assert.match(slim.markdown, /仍有 2 个目标未完成覆盖/);
+    assert.match(slim.markdown, /includeCoverage/);
+    assert.ok(slim.markdown.length < report.markdown.length, "省略后报告应更短");
+    for (const id of [criticalId, mediumId, lowId]) assert.ok(slim.markdown.includes(`\`${id}\``), "省略覆盖率不应影响 finding 标题");
+
+    // ③ get_findings：status 过滤，默认 includeDetails=false → 紧凑索引（无 description / evidence）+ 多行 Markdown，每行带 `findingId`
+    const unverified = ledger.getFindings(reviewId, { status: "unverified" });
+    assert.equal(unverified.reviewId, reviewId);
+    assert.equal(unverified.revisionStamp, report.revisionStamp);
+    assert.equal(unverified.totalMatched, 2);
+    assert.equal(unverified.includeDetails, false);
+    assert.deepEqual([unverified.offset, unverified.limit, unverified.hasMore], [0, DEFAULT_GET_FINDINGS_LIMIT, false]);
+    assert.deepEqual(unverified.findings.map((f) => f.findingId), [mediumId, lowId], "compareFindings 确定性顺序");
+    for (const summary of unverified.findings) {
+      assert.equal(summary.description, undefined);
+      assert.equal(summary.evidence, undefined);
+      assert.equal(summary.votes, undefined);
+      assert.equal(summary.location, locationKey(summary.fileRef, summary.startLine, summary.endLine));
+      assert.equal(summary.verificationStatus, "unverified");
+    }
+    assert.match(unverified.markdown, /^# code_review_get_findings `review-get-findings`$/m);
+    assert.match(unverified.markdown, /\| # \| findingId \|/);
+    for (const summary of unverified.findings) assert.ok(unverified.markdown.includes(`| \`${summary.findingId}\` |`), "索引每行带 `findingId`");
+    assert.doesNotMatch(unverified.markdown, /### /, "索引模式不展开 renderFindingBlock");
+
+    // ④ 分页：offset / limit 切片，hasMore 由 offset + 本页条数 < totalMatched 决定
+    const page = ledger.getFindings(reviewId, { status: "unverified", offset: 1, limit: 1 });
+    assert.deepEqual([page.totalMatched, page.offset, page.limit, page.hasMore, page.findings.length], [2, 1, 1, false, 1]);
+    assert.equal(page.findings[0].findingId, lowId);
+    const firstPage = ledger.getFindings(reviewId, { status: "unverified", offset: 0, limit: 1 });
+    assert.deepEqual([firstPage.hasMore, firstPage.findings[0].findingId], [true, mediumId]);
+    const beyond = ledger.getFindings(reviewId, { offset: 999 });
+    assert.deepEqual([beyond.totalMatched, beyond.offset, beyond.hasMore, beyond.findings.length], [3, 999, false, 0], "越界 offset 返回空页而不抛错");
+
+    // ⑤ findingIds 批量详情：默认 includeDetails=true，按 compareFindings 顺序返回完整 RenderedFinding，markdown 复用 renderFindingBlock
+    const details = ledger.getFindings(reviewId, { findingIds: [lowId, mediumId] });
+    assert.equal(details.includeDetails, true);
+    assert.deepEqual([details.totalMatched, details.offset, details.limit, details.hasMore], [2, 0, DEFAULT_GET_FINDINGS_LIMIT, false]);
+    assert.deepEqual(details.findings.map((f) => f.findingId), [mediumId, lowId]);
+    const descriptions = { [mediumId]: "medium desc", [lowId]: "low desc" };
+    for (const finding of details.findings) {
+      assert.equal(finding.description, descriptions[finding.findingId]);
+      assert.equal(finding.evidence, `${finding.findingId === mediumId ? "medium" : "low"} evidence`);
+      assert.ok(details.markdown.includes(`\`${finding.findingId}\` ${finding.title}`));
+    }
+    assert.match(details.markdown, new RegExp(`^### 1\\. \\[unverified\\] \`${mediumId}\` Medium unchecked input flows into query$`, "m"));
+    assert.match(details.markdown, /^# code_review_get_findings `review-get-findings`$/m);
+    // findingIds 去重、可与 status / minSeverity 叠加
+    assert.deepEqual(ledger.getFindings(reviewId, { findingIds: [mediumId, mediumId] }).findings.map((f) => f.findingId), [mediumId]);
+    const onlyMedium = ledger.getFindings(reviewId, { findingIds: [mediumId, lowId], minSeverity: "medium", status: "unverified" });
+    assert.deepEqual([onlyMedium.totalMatched, ...onlyMedium.findings.map((f) => f.findingId)], [1, mediumId], "minSeverity 与 status 可与 findingIds 叠加");
+
+    // ⑥ 未知 / 继承 findingId：不得静默忽略，抛错并列出缺失 ID；命中 inheritedFindings 另给提示
+    assert.throws(
+      () => ledger.getFindings(reviewId, { findingIds: [mediumId, "F-000000000000"] }),
+      (error) => /F-000000000000/.test(error.message) && !/inheritedFindings/.test(error.message) && !/F-000000000000.*F-000000000000/.test(error.message),
+    );
+    assert.throws(
+      () => ledger.getFindings(reviewId, { findingIds: [inherited.findingId] }),
+      (error) => /F-inherited0001/.test(error.message) && /inheritedFindings/.test(error.message) && /render_report/.test(error.message),
+    );
+    // 非法入参
+    assert.throws(() => ledger.getFindings(reviewId, { findingIds: [] }), /findingIds/);
+    assert.throws(() => ledger.getFindings(reviewId, { findingIds: ["", mediumId] }), /findingIds/);
+    assert.throws(() => ledger.getFindings(reviewId, { findingIds: Array.from({ length: MAX_GET_FINDINGS_IDS + 1 }, (_, index) => `F-${index}`) }), /findingIds/);
+    assert.throws(
+      () => ledger.getFindings(reviewId, { findingIds: Array.from({ length: MAX_GET_FINDINGS_IDS }, (_, index) => `F-${index}`) }),
+      /不存在/,
+      "恰好 20 个 id 不触发上限（此处因全部缺失而报不存在）",
+    );
+    assert.throws(() => ledger.getFindings(reviewId, { offset: -1 }), /offset/);
+    assert.throws(() => ledger.getFindings(reviewId, { offset: 1.5 }), /offset/);
+    assert.throws(() => ledger.getFindings(reviewId, { limit: 0 }), /limit/);
+    assert.throws(() => ledger.getFindings(reviewId, { limit: MAX_GET_FINDINGS_LIMIT + 1 }), /limit/);
+    assert.throws(() => ledger.getFindings(reviewId, { status: "maybe" }), /status/);
+    assert.throws(() => ledger.getFindings(reviewId, { minSeverity: "severe" }), /minSeverity/);
+    assert.throws(() => ledger.getFindings("r-no-such-review", {}), /台账|review/);
+    assert.equal(ledger.loadLedger(reviewId).revision, revisionBefore, "get_findings 为只读查询，不得改写台账");
+
+    // ⑦ minSeverity 过滤：low 被滤掉；verified 状态可单独取（含投票详情）
+    const mediumPlus = ledger.getFindings(reviewId, { minSeverity: "medium" });
+    assert.deepEqual([mediumPlus.totalMatched, ...mediumPlus.findings.map((f) => f.findingId)], [2, criticalId, mediumId]);
+    const verifiedOnly = ledger.getFindings(reviewId, { status: "verified" });
+    assert.deepEqual(verifiedOnly.findings.map((f) => f.findingId), [criticalId]);
+    assert.equal(verifiedOnly.findings[0].confidence, "high");
+    const verifiedDetail = ledger.getFindings(reviewId, { status: "verified", includeDetails: true });
+    assert.deepEqual(Object.keys(verifiedDetail.findings[0].votes).sort(), ["DEFENSES", "IMPACT", "REACHABILITY"]);
+    assert.equal(verifiedDetail.findings[0].tpVotes, 3);
+    assert.match(verifiedDetail.markdown, /- 投票明细:/);
   }));

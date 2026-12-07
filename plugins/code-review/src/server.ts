@@ -4,7 +4,7 @@
  * 协议：换行分隔的 JSON-RPC 2.0，零框架依赖（与 plugins/deepseek-search/src/server.ts 同范式），实现
  * `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`（外加空的 `resources/list`、`prompts/list`）。
  * 工具面精确 4 个：code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger，
- * 分别编排 slicer.buildInventory / slicer.readSlice / blast-radius.analyzeBlastRadius / ledger 的四个动作。
+ * 分别编排 slicer.buildInventory / slicer.readSlice / blast-radius.analyzeBlastRadius / ledger 的六个动作。
  *
  * 严格入参：`tools/list` 暴露的 inputSchema 与 `tools/call` 分发前的运行时校验共用同一份 schema（validateAgainstSchema），
  * 缺失必填（含按 action 的条件必填）、未知枚举、越界数值、类型错误、未知属性（顶层与嵌套）、未知工具名一律返回
@@ -14,7 +14,7 @@
  * 请求按到达顺序串行处理（响应顺序确定、便于调试）；stdin 关闭后排空队列（含未以换行结尾的尾行）、stdout 刷写完毕后以 0 退出。
  * stdout 只承载协议，诊断信息只写 stderr；正常会话不输出 stderr。
  * 响应体瘦身：`content[0].text` 对超过 4096 字符的 JSON 改用紧凑序列化；`code_review_slice` 直接输出可读 Markdown 切片，
- * `render_report` 直接输出 markdown 报告；台账四个动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
+ * `render_report` / `get_findings` 直接输出 markdown；台账写动作仅返回摘要（不回传完整 state），避免宿主截断大响应。
  * 作为模块被 import 时不启动 stdio 循环（仅直接执行时启动）：薄 CLI `src/cli.ts` 复用导出的 `callTool`，
  * 与 MCP 共享同一份 Schema 校验、业务分发与跨进程台账锁。
  * 仅使用 Node >= 22.18.0 可直接剥离的 erasable TypeScript 语法。
@@ -33,6 +33,8 @@ import {
   LEDGER_ACTIONS,
   MAX_BATCH_SLICE_IDS,
   MAX_BATCH_SLICE_TOKENS,
+  MAX_GET_FINDINGS_IDS,
+  MAX_GET_FINDINGS_LIMIT,
   MAX_MATCHES_PER_SYMBOL,
   MAX_RECORD_VOTES,
   MAX_SLICE_TOKENS,
@@ -40,6 +42,7 @@ import {
   MIN_SLICE_TOKENS,
   REVIEW_MODES,
   SLICE_FORMATS,
+  VERIFICATION_STATUSES,
   VOTE_LENSES,
   VOTE_VERDICTS,
   assertSupportedNodeVersion,
@@ -48,19 +51,21 @@ import {
   type DecisiveLocationInput,
   type FindingSeverity,
   type InventoryParams,
-  type RenderedFinding,
   type SliceResult,
   type StoredFinding,
+  type VerificationStatus,
   type VoteLens,
   type VoteVerdict,
 } from "./types.ts";
 import { buildInventory, defaultBatchSliceBudget, readSlice, readSlices, type BatchSliceResult, type ReadSliceParams } from "./slicer.ts";
 import { analyzeBlastRadius, type BlastRadiusParams } from "./blast-radius.ts";
 import {
+  getFindings,
   markCoverage,
   recordVote,
   recordVotes,
   renderReport,
+  renderedFindingSummary,
   submitCandidates,
   voteSummary,
   type InheritedResolutionInput,
@@ -326,7 +331,8 @@ export const TOOLS: readonly ToolDefinition[] = [
       "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并；可顺带 coverageEntries 在同一次锁内闭合覆盖（响应附 coverageSummary），Detector 收尾一次调用完成；",
       "record_vote：Verifier 三透镜（REACHABILITY / IMPACT / DEFENSES）投票 TRUE_POSITIVE / FALSE_POSITIVE，decisiveLocation 必须亲自核对；同 (findingId, lens) 只保留最新票；",
       "record_votes：一次批量提交全部投票（1..100 条，字段与 record_vote 相同，voterId 可由顶层继承），单条非法进 rejected[] 不阻断其他票——Verifier 必须用它代替逐条 record_vote；",
-      "render_report：由代码计票出报告（verified / unverified / 单投票者警告 / INCOMPLETE_COVERAGE），返回 revisionStamp 与 markdown，同状态重复渲染产物一致。",
+      "render_report：由代码计票出报告（verified / unverified / 单投票者警告 / INCOMPLETE_COVERAGE），每条 finding 标题行显式带 findingId，返回 revisionStamp 与 markdown，同状态重复渲染产物一致；includeCoverage=false 可省略覆盖率明细表与逐条遗漏清单；",
+      "get_findings：Verifier 增量查账（只读）——按 status / minSeverity 过滤后返回紧凑索引（缺省 includeDetails=false，支持 offset / limit 分页），或按 findingIds（最多 20 个）批量取完整详情（缺省 includeDetails=true）；缺失 ID 报错并列出。",
     ].join("\n"),
     inputSchema: {
       type: "object",
@@ -361,6 +367,30 @@ export const TOOLS: readonly ToolDefinition[] = [
           type: "array",
           items: INHERITED_RESOLUTION_SCHEMA,
           description: "render_report：对 inheritedFindings 的处理结论，渲染时原子写入台账",
+        },
+        includeCoverage: {
+          type: "boolean",
+          description: "render_report：默认 true 输出「覆盖率明细」表与逐条 pendingTargets 遗漏清单；false 仅保留 INCOMPLETE_COVERAGE 告警与待覆盖计数",
+        },
+        // get_findings
+        findingIds: {
+          type: "array",
+          items: str("findingId（code_review_inventory 之后的 submit_candidates 返回的 F- 开头 ID）"),
+          minItems: 1,
+          maxItems: MAX_GET_FINDINGS_IDS,
+          description: `get_findings：精确取这些 finding 的完整详情（去重后最多 ${MAX_GET_FINDINGS_IDS} 个）；任何缺失 ID 报错并列出，缺省 includeDetails=true`,
+        },
+        status: { type: "string", enum: VERIFICATION_STATUSES, description: "get_findings：按验证状态过滤（缺省不过滤）" },
+        includeDetails: {
+          type: "boolean",
+          description: "get_findings：true 返回完整 RenderedFinding（含描述 / 证据 / 投票明细）并用 renderFindingBlock 渲染；false 返回紧凑索引表格。缺省：传了 findingIds 为 true，否则 false",
+        },
+        offset: { type: "integer", minimum: 0, description: "get_findings：分页起点（默认 0）；越界返回空页" },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_GET_FINDINGS_LIMIT,
+          description: `get_findings：每页条数（默认 50，1..${MAX_GET_FINDINGS_LIMIT}）`,
         },
       },
       required: ["action", "reviewId"],
@@ -571,24 +601,6 @@ function findingSummary(finding: StoredFinding) {
   };
 }
 
-function renderedFindingSummary(finding: RenderedFinding) {
-  return {
-    findingId: finding.findingId,
-    category: finding.category,
-    severity: finding.severity,
-    title: finding.title,
-    fileRef: finding.fileRef,
-    startLine: finding.startLine,
-    endLine: finding.endLine,
-    location: finding.location,
-    verificationStatus: finding.verificationStatus,
-    confidence: finding.confidence,
-    totalVotes: finding.totalVotes,
-    tpVotes: finding.tpVotes,
-    fpVotes: finding.fpVotes,
-  };
-}
-
 /** 围栏长度需严格大于内容中最长的反引号串，避免源码中的 ``` 提前闭合。 */
 function fenceFor(content: string): string {
   const longest = content.match(/`{3,}/g)?.reduce((max, run) => Math.max(max, run.length), 2) ?? 2;
@@ -718,6 +730,7 @@ async function dispatchLedger(args: Record<string, unknown>): Promise<{ data: un
       const report = await renderReport(reviewId, {
         ...(args.requireVerification !== undefined ? { requireVerification: args.requireVerification as boolean } : {}),
         ...(args.minSeverity !== undefined ? { minSeverity: args.minSeverity as FindingSeverity } : {}),
+        ...(args.includeCoverage !== undefined ? { includeCoverage: args.includeCoverage as boolean } : {}),
         ...(args.markResolvedInherited !== undefined
           ? { markResolvedInherited: args.markResolvedInherited as InheritedResolutionInput[] }
           : {}),
@@ -739,6 +752,17 @@ async function dispatchLedger(args: Record<string, unknown>): Promise<{ data: un
         },
         text: report.markdown,
       };
+    }
+    case "get_findings": {
+      const { markdown, ...result } = getFindings(reviewId, {
+        ...(args.findingIds !== undefined ? { findingIds: args.findingIds as string[] } : {}),
+        ...(args.status !== undefined ? { status: args.status as VerificationStatus } : {}),
+        ...(args.minSeverity !== undefined ? { minSeverity: args.minSeverity as FindingSeverity } : {}),
+        ...(args.includeDetails !== undefined ? { includeDetails: args.includeDetails as boolean } : {}),
+        ...(args.offset !== undefined ? { offset: args.offset as number } : {}),
+        ...(args.limit !== undefined ? { limit: args.limit as number } : {}),
+      });
+      return { data: { action, ...result }, text: markdown };
     }
     default:
       throw new Error(`未实现的台账动作: ${String(action)}`);
