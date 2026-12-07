@@ -11,8 +11,9 @@
  *   未传 --json / --json-file 且 stdin 非 TTY 时，从 stdin 读取 JSON（允许尾行无换行；为空视为 `{}`）。
  * 工具名支持短别名（inventory / slice / blast-radius / blast_radius / ledger）与完整名（code_review_*）。
  * 批量原语与 MCP 完全一致：`slice` 可传 `sliceIds` 一次读多个切片；`ledger` 的 `submit_candidates` 可顺带 `coverageEntries`，
- * `record_votes` 可一次提交全部三透镜投票（Verifier 禁止逐条 `record_vote` 串行）。
+ * `record_votes` 可一次提交全部三透镜投票（Verifier 禁止逐条 `record_vote` 串行）；`get_findings` 为只读增量查账。
  * 输出：成功时把 `result.content[0].text`（`--raw-json` 时为 `compactMultilineJson(result.structuredContent)`，0 缩进多行）写到 stdout 并退出 0；
+ *      切片 / 影响面 / 报告 / get_findings 的 text 为可读 Markdown，其余为 JSON；
  *      参数错误或 `result.isError` 时把错误信息写到 stderr 并退出 1。stdout 只承载结果，不输出诊断。
  *
  * 注意：Node 版本校验、工具定义自检与 server 完全一致（import `server.ts` 时不会启动 stdio 循环）；
@@ -47,10 +48,16 @@ const USAGE = [
   "  ledger  --json '{\"action\":\"submit_candidates\",...,\"coverageEntries\":[{\"target\":\"slice-1\",\"status\":\"scanned\"}]}'   候选 + 覆盖闭合一次完成",
   "  ledger  --json '{\"action\":\"record_votes\",\"reviewId\":\"r-...\",\"voterId\":\"v\",\"votes\":[{\"findingId\":\"F-...\",\"lens\":\"IMPACT\",\"verdict\":\"TRUE_POSITIVE\",\"decisiveLocation\":{\"file\":\"a.ts\",\"line\":1},\"rationale\":\"...\"}]}'   一次批量投票",
   "",
+  "下钻与查账（防宿主截断，输出默认为多行紧凑 Markdown，--raw-json 为 JSON）：",
+  "  blast-radius --json '{\"reviewId\":\"r-...\",\"symbols\":[\"computeDiscount\"],\"includeSnippets\":false}'   只看调用方不看 snippet",
+  "  blast-radius --json '{\"reviewId\":\"r-...\",\"symbols\":[\"computeDiscount\"],\"files\":[\"src/a.ts\"],\"offset\":20}'   按 omittedByFile 以 files 过滤下钻；offset>0 仅限单个 symbol，nextOffset 给出下一页",
+  "  ledger  --json '{\"action\":\"get_findings\",\"reviewId\":\"r-...\",\"status\":\"unverified\",\"offset\":0,\"limit\":50}'   紧凑索引（status / minSeverity 过滤 + 分页）",
+  "  ledger  --json '{\"action\":\"get_findings\",\"reviewId\":\"r-...\",\"findingIds\":[\"F-...\"],\"includeDetails\":true}'   按 findingIds（最多 20 个）批量取完整详情",
+  "",
   "选项：",
   "  --json <json>      直接给出参数 JSON（单引号包裹，避免 shell 展开）",
   "  --json-file <path> 从文件读取参数 JSON",
-  "  --raw-json         成功时输出 structuredContent 的 0 缩进多行紧凑 JSON（默认输出 content[0].text：切片 / 影响面 / 报告为 Markdown，其余为 JSON）",
+  "  --raw-json         成功时输出 structuredContent 的 0 缩进多行紧凑 JSON（默认输出 content[0].text：切片 / 影响面 / 报告 / get_findings 为 Markdown，其余为 JSON）",
   "  --help, -h         显示本帮助",
   "",
   "退出码：0 成功；1 参数错误或工具返回 isError（错误信息在 stderr）",

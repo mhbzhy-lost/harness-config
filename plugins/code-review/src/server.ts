@@ -269,6 +269,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     description: [
       "读取切片内容（Detector 阅读用）：按 shuffleSeed 确定性重排条目并渲染（dirty 读快照、committed 读登记 blob），行号均为 1-based 闭区间；deleted 文件为 old 坐标空间。",
       "批量：传 sliceIds（1..8 个）一次取回多个切片，content[0].text 为分节 Markdown（每节附 sliceId 与 coverageTargets），总输出按 maxTokens（默认 min(48000, maxSliceTokens*2, 18000)）截断保护；传单个 sliceId 时行为不变。",
+      "宿主截断提示：默认预算兼容大上下文宿主；在单次 MCP 输出上限约 20KB（≈5,000 tokens）的宿主（如 Pi / pi-worker）中仅合并合计 <= 4500 tokens 的小切片，大切片单独读取；遇到 [Full output: ... (read it with offset/limit)] 落盘提示时用 read(offset/limit) 分页读完，不要把多个切片打包进一次 codemode 调用。",
       "format：diff_ast（默认，hunk 扩展到完整语法节点）/ skeleton（签名级摘要）/ full（整文件）；文件 ≤ 150 行时默认附完整带行号源码（diff 模式下的测试文件除外）。",
       "返回 estimatedTokens、truncated、items[]（fileRef / partId / blocks[]）与 coverageTargets[]（可直接喂给 code_review_ledger 的 submit_candidates(coverageEntries) / mark_coverage）。",
     ].join("\n"),
@@ -305,6 +306,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     description: [
       "跨仓影响面：对变更符号在已登记仓库（repoPath + relatedRepos）内做整词搜索，经 AST 过滤注释 / 字符串噪声后返回调用方 callers[]（fileRef / line / enclosingSymbol / snippet）。",
       `每个符号每个文件最多保留 ${DEFAULT_MAX_MATCHES_PER_FILE} 处典型调用点，全部 callers 另有总 token 预算；被省略时 truncatedMatches / omittedCallersCount / truncatedOutput 如实标记，并给出 omittedByFile 省略分布与 nextOffset，可按 files / offset 下钻或缩小 symbols / repos。`,
+      "输出：content[0].text 默认为多行紧凑 Markdown（可直接阅读），structuredContent / --raw-json 为同一份数据的 JSON；includeSnippets=false 置空代码片段以压缩输出，files 按 omittedByFile 过滤（指定后放开单文件封顶），offset 仅单符号分页、与 nextOffset 配合翻页。",
       "riskTags 含 signature_change / deleted_file / renamed 的文件其变更符号必查；0 命中返回空 callers，不是错误。astFiltered: false 表示退化为纯文本匹配。",
     ].join("\n"),
     inputSchema: {
@@ -345,7 +347,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     description: [
       "审查台账（按 action 分派，per-review 跨进程排他锁，所有结论只认台账）：",
       "mark_coverage：把 sliceId / partId / 文件标为 scanned 或 skipped（skipped 必须给 reason），返回 coverage 汇总；",
-      "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并；可顺带 coverageEntries 在同一次锁内闭合覆盖（响应附 coverageSummary），Detector 收尾一次调用完成；",
+      "submit_candidates：Detector 提交候选 finding，机械校验文件归属与行号（非法项进 rejected[]），同 passId 重提幂等、相近候选确定性合并（跨 pass 仅在行距 <= 3 且共享具体代码标识符时合并，排除与文件名容器词干同名的类名与同 receiver 互斥成员）；有合并时响应附 mergedDetails[]（findingId / matchRule / candidateIndices / 并集行区间）供核验；可顺带 coverageEntries 在同一次锁内闭合覆盖（响应附 coverageSummary），Detector 收尾一次调用完成；",
       "record_vote：Verifier 三透镜（REACHABILITY / IMPACT / DEFENSES）投票 TRUE_POSITIVE / FALSE_POSITIVE，decisiveLocation 必须亲自核对；同 (findingId, lens) 只保留最新票；",
       "record_votes：一次批量提交全部投票（1..100 条，字段与 record_vote 相同，voterId 可由顶层继承），单条非法进 rejected[] 不阻断其他票——Verifier 必须用它代替逐条 record_vote；",
       "render_report：由代码计票出报告（verified / unverified / 单投票者警告 / INCOMPLETE_COVERAGE），每条 finding 标题行显式带 findingId，返回 revisionStamp 与 markdown，同状态重复渲染产物一致；includeCoverage=false 可省略覆盖率明细表与逐条遗漏清单；",
@@ -425,7 +427,9 @@ export const TOOLS: readonly ToolDefinition[] = [
 
 const INSTRUCTIONS = [
   "code-review：跨仓通用代码审查，底层四工具 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger，完整流程见 code-review 技能。",
-  "顺序：① code_review_inventory 建账，记下 reviewId，按返回的 recommendedStrategy（passes / shuffleSeeds / autoContracted）派单；② 各路只读 Detector 用 code_review_slice（小切片优先 sliceIds 批量读，各路传自己的 shuffleSeed）与 code_review_blast_radius 深挖，收尾用 code_review_ledger(submit_candidates + coverageEntries) 一次完成候选提交与覆盖闭合；③ 独立 Verifier 用 code_review_ledger(record_votes) 一次批量投三透镜（禁止逐条 record_vote 串行），decisiveLocation 必须亲自核对；④ code_review_ledger(render_report) 收口。",
+  "顺序：① code_review_inventory 建账，记下 reviewId，按返回的 recommendedStrategy（passes / shuffleSeeds / autoContracted）派单；② 各路只读 Detector 用 code_review_slice（小切片优先 sliceIds 批量读，各路传自己的 shuffleSeed）与 code_review_blast_radius 深挖，收尾用 code_review_ledger(submit_candidates + coverageEntries) 一次完成候选提交与覆盖闭合；③ 独立 Verifier 先 code_review_ledger(get_findings, status=unverified) 取紧凑索引，再按需 get_findings(findingIds=[4..6 条], includeDetails=true) 分批取详情，然后用 code_review_ledger(record_votes) 一次批量投三透镜（禁止逐条 record_vote 串行），decisiveLocation 必须亲自核对；④ code_review_ledger(render_report) 收口。",
+  "code_review_blast_radius 默认输出多行紧凑 Markdown（structuredContent 为 JSON），被省略的调用点按 omittedByFile / nextOffset 用 files / offset（仅单符号）下钻，includeSnippets=false 可压缩输出；submit_candidates 有合并时返回 mergedDetails（matchRule / candidateIndices）供核验。",
+  "宿主截断：在支持延迟加载 MCP 工具的宿主（如 Pi / pi-worker）中先 tool_search(\"code_review\") 加载 MCP 工具，确认无 MCP 后再回退薄 CLI（plugins/code-review/src/cli.ts）；单次 MCP 输出上限约 20KB 的宿主仅批量合并合计 <= 4500 tokens 的小切片，遇到 [Full output: ... (read it with offset/limit)] 落盘提示时用 read(offset/limit) 分页读完，禁止用 codemode 把多切片原样打包造成二次截断。",
   "所有结论只认台账，不认子代理自述；coverage 仍有 pending 时报告会标 INCOMPLETE_COVERAGE，不得宣称完整。",
   "入参不合法或业务失败会返回 isError: true 与 structuredContent.error（code / message / details），按提示修正后重试即可，服务不会因此退出。",
 ].join("\n");

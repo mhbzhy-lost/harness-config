@@ -162,6 +162,9 @@ test("cli: --help 与 -h 退出 0 并列出别名；缺少工具名或未知参�
     assert.match(out, /^用法：node <plugin_root>\/src\/cli\.ts <tool>/);
     for (const alias of ["inventory", "slice", "blast-radius", "blast_radius", "ledger"]) assert.ok(out.includes(`  ${alias.padEnd(14)} → code_review_`), `帮助应列出别名 ${alias}`);
     assert.ok(out.includes("--json-file") && out.includes("--raw-json") && out.includes("stdin"));
+    // Task 5 契约：帮助文本必须覆盖 get_findings 查账与 blast-radius 下钻参数（files / offset / includeSnippets）
+    for (const keyword of ["get_findings", "includeSnippets", "offset", "files"]) assert.ok(out.includes(keyword), `帮助应提及 ${keyword}`);
+    assert.ok(out.includes("Markdown") && out.includes("--raw-json"), "帮助应说明默认 Markdown 输出与 --raw-json 多行紧凑 JSON");
   }
   expectOk(t, stateDir, ["inventory", "--help"]);
   assert.match(expectOk(t, stateDir, []), /^用法：/, "无参数时同样打印帮助");
