@@ -35,12 +35,12 @@ interface ModelBinding {
 
 /** 模型 → workflow 绑定。节点 ID 为对应图的内部契约，改图时需同步更新。 */
 const MODEL_BINDINGS: Record<string, ModelBinding> = {
-	"oneObsessionAnima_v40.safetensors": {
-		// 抄自 Mac ~/yugang/src/tools/draw/workflow-interaction-single.json（API 格式）；
-		// 原图 node4 为 AnimaLoRARemapTagLoader（lab 实例未装），仓内副本已适配为 LoraLoader（输出槽同 MODEL/CLIP）。
-		workflow: "workflows/anima-interaction-single.json",
+	"DeltaMix 3.8B V8.safetensors": {
+		// 对齐 yugang V8 生产单人管线：AnimaLoRARemapTagLoader（自动 28→52 块重映射）+ HaDeS +
+		// 原生 shift=3.0 + 40 步初采样 + 默认 1.4x（4x-AnimeSharp × 0.35）20 步精修。
+		workflow: "workflows/deltamix-38b-v8.json",
 		local: true,
-		defaultUpscale: 2,
+		defaultUpscale: 1.4,
 		hires: {
 			scaleNode: "23",
 			modelFactor: 4,
@@ -48,14 +48,8 @@ const MODEL_BINDINGS: Record<string, ModelBinding> = {
 			pruneNodes: ["21", "22", "23", "24", "25", "26", "27", "28"],
 		},
 	},
-	"Moody-Krea2-Mix-v7-fp8.safetensors": {
-		// 由 anima-prod 的 UI 图 Krea2_Moody_v7.json 转换而来（Krea2 管线，无超分链/LoRA）
-		workflow: "workflows/krea2-moody-v7.json",
-		local: true,
-		defaultUpscale: 1,
-	},
 };
-const DEFAULT_MODEL = "oneObsessionAnima_v40.safetensors";
+const DEFAULT_MODEL = "DeltaMix 3.8B V8.safetensors";
 
 async function comfyuiGenerate(args: Record<string, unknown>) {
 	try {
@@ -78,11 +72,14 @@ async function comfyuiGenerateInner(args: Record<string, unknown>) {
 
 	const exec = (command: string, t = 60) => execRemote("wsl", command, t);
 
-	// 1) API 存活；未运行时自启（经用户的 comfy-start.sh，脱离 SSH 存活）
+	// 1) API 存活；未运行时自启（经 ~/.config/comfy-start.sh 调 setup.sh start，脱离 SSH 存活）
 	const stats = await comfyCurl("/system_stats", { curlTimeoutSec: 8, execTimeoutSec: 45 });
 	let autostarted = false;
 	if (stats.result.code !== 0 || !stats.result.stdout.trim()) {
-		const start = await exec(`nohup bash ${COMFY_START_SCRIPT} >/dev/null 2>&1 & echo comfyui-started`, 60);
+		const start = await exec(
+			`mkdir -p ~/comfyui/logs && nohup bash ${COMFY_START_SCRIPT} >> ~/comfyui/logs/autostart.log 2>&1 & echo comfyui-started`,
+			60,
+		);
 		if (start.result.code !== 0) return failure(`ComfyUI 自启失败: ${start.result.stderr.trim()}`);
 		autostarted = true;
 		let up = false;
@@ -91,7 +88,7 @@ async function comfyuiGenerateInner(args: Record<string, unknown>) {
 			const probe = await comfyCurl("/system_stats", { curlTimeoutSec: 8, execTimeoutSec: 45 });
 			if (probe.result.code === 0 && probe.result.stdout.includes("comfyui_version")) { up = true; break; }
 		}
-		if (!up) return failure("ComfyUI 自启后 180s 内仍未就绪；请在 WSL 上检查 ~/anima-lab/comfy.log");
+		if (!up) return failure("ComfyUI 自启后 180s 内仍未就绪；请在 WSL 上检查 ~/comfyui/logs/comfyui.log 与 ~/comfyui/logs/autostart.log");
 	}
 
 	// 2) 按绑定加载图（仓内文件或 WSL 侧文件）
@@ -187,9 +184,16 @@ async function comfyuiGenerateInner(args: Record<string, unknown>) {
 		"python3 -c '",
 		"import json, os, subprocess, sys",
 		"items = json.load(sys.stdin)",
-		`pids = subprocess.run(["pgrep", "-f", "main.py.*--port ${COMFY_PORT}"], capture_output=True, text=True).stdout.split()`,
-		'pids = [p for p in pids if p != str(os.getpid())]',
-		'pid = pids[0] if pids else ""',
+		'pid = ""',
+		'pid_file = os.path.expanduser("~/comfyui/comfyui.pid")',
+		"if os.path.isfile(pid_file):",
+		'    cand = open(pid_file, encoding="utf-8").read().strip()',
+		'    if cand.isdigit() and os.path.isdir("/proc/" + cand): pid = cand',
+		"if not pid:",
+		`    pids = subprocess.run(["pgrep", "-f", "main.py.*--port ${COMFY_PORT}"], capture_output=True, text=True).stdout.split()`,
+		'    skip = {str(os.getpid()), str(os.getppid())}',
+		'    pids = [p for p in pids if p not in skip]',
+		'    pid = pids[0] if pids else ""',
 		'cwd = os.readlink("/proc/" + pid + "/cwd") if pid else ""',
 		'base = ""',
 		"if pid:",
@@ -197,7 +201,7 @@ async function comfyuiGenerateInner(args: Record<string, unknown>) {
 		'    if "--base-directory" in parts:',
 		'        i = parts.index("--base-directory")',
 		"        if i + 1 < len(parts): base = parts[i + 1]",
-		'roots = ([os.path.join(base, "output")] if base else []) + [os.path.join(cwd, "output"), os.path.join(cwd, "ComfyUI", "output"), os.path.expanduser("~/anima-prod/output"), os.path.expanduser("~/anima-lab/ComfyUI/output")]',
+		'roots = ([os.path.join(base, "output")] if base else []) + [os.path.join(cwd, "output"), os.path.join(cwd, "ComfyUI", "output"), os.path.expanduser("~/comfyui/ComfyUI/output")]',
 		"for it in items:",
 		'    rel = os.path.join(it.get("subfolder") or "", it["filename"])',
 		"    for r in roots:",
@@ -324,7 +328,7 @@ export const COMFYUI_TOOLS: ToolDefinition[] = [
 				model: { type: "string", description: `模型名（comfyui_list 中 bound=true 的可用）；默认 ${DEFAULT_MODEL}。` },
 				width: { type: "number", description: "基础分辨率宽（不改动 pose scene_json）。" },
 				height: { type: "number", description: "基础分辨率高。" },
-				upscale: { type: "number", minimum: 1, description: "超分净倍率：1=仅基础分辨率（bypass 超分链），2=2 倍最终输出；默认取绑定值。无超分链的绑定只能为 1。" },
+				upscale: { type: "number", minimum: 1, description: "超分净倍率：1=仅基础分辨率（bypass 超分链），默认取绑定值（DeltaMix 3.8B V8 为 1.4）。" },
 				lora: { type: "string", description: "LoRA 名（comfyui_list 查询）；none=零强度 bypass；省略=用 workflow 自带 LoRA。" },
 				timeoutSec: { type: "number", minimum: 30, maximum: 1800, description: "整体超时秒数（运维参数），默认 600。" },
 			},

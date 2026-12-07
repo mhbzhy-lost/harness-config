@@ -77,6 +77,20 @@ export function patchComfyGraph(graph: ComfyGraph, o: {
 				}
 			}
 		}
+		if (node.class_type === "AnimaLoRARemapTagLoader" && typeof ins.text === "string") {
+			loraNodes++;
+			if (o.lora !== undefined) {
+				if (o.lora === "none") {
+					ins.text = "";
+					ins.weight_multiplier = 0;
+					notes.push(`${id}.lora(bypass)`);
+				} else {
+					ins.text = `<lora:${o.lora}:1>`;
+					ins.weight_multiplier = 1;
+					notes.push(`${id}.lora_text`);
+				}
+			}
+		}
 		if (node.class_type === "SaveImage" && typeof ins.filename_prefix === "string") { ins.filename_prefix = o.filenamePrefix; notes.push(`${id}.filename_prefix`); }
 	}
 	if (o.lora !== undefined && loraNodes === 0) throw new Error("指定了 lora 但该 workflow 没有 LoraLoader 节点（其 LoRA 由图内建节点管理或不含 LoRA）");

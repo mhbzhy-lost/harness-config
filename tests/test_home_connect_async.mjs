@@ -391,3 +391,57 @@ test("comfyuiList fetches object_info nodes concurrently via Promise.all", async
     await new Promise((resolve) => server.close(() => resolve()));
   }
 });
+
+test("deltamix-38b-v8 workflow binds exclusively and supports AnimaLoRARemapTagLoader patching/bypass", async () => {
+  const graphUrl = pathToFileURL(join(ROOT, "plugins", "home-connect", "src", "graph.ts")).href;
+  const wfPath = join(ROOT, "plugins", "home-connect", "workflows", "deltamix-38b-v8.json");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    import { patchComfyGraph } from ${JSON.stringify(graphUrl)};
+
+    const raw = JSON.parse(readFileSync(${JSON.stringify(wfPath)}, "utf8"));
+    assert.equal(raw["1"].inputs.unet_name, "DeltaMix 3.8B V8.safetensors");
+    assert.equal(raw["4"].class_type, "AnimaLoRARemapTagLoader");
+    assert.equal(raw["101"].class_type, "HaDeSAnimaAttentionGuidance");
+    assert.equal(raw["11"].inputs.steps, 40);
+    assert.equal(raw["27"].inputs.steps, 20);
+    assert.equal(raw["23"].inputs.scale_by, 0.35);
+
+    const g1 = structuredClone(raw);
+    const notes1 = patchComfyGraph(g1, {
+      prompt: "1girl, solo, blue hair",
+      negativePrompt: "extra fingers",
+      lora: "claude_girl_anima_lora_clean.safetensors",
+      filenamePrefix: "home-connect/test1",
+    });
+    assert.ok(notes1.includes("4.lora_text"));
+    assert.equal(g1["4"].inputs.text, "<lora:claude_girl_anima_lora_clean.safetensors:1>");
+    assert.equal(g1["4"].inputs.weight_multiplier, 1);
+    assert.ok(g1["7"].inputs.text.endsWith("1girl, solo, blue hair"));
+    assert.ok(g1["25"].inputs.text.endsWith("1girl, solo, blue hair"));
+    assert.ok(g1["8"].inputs.text.endsWith("extra fingers"));
+    assert.ok(g1["26"].inputs.text.endsWith("extra fingers"));
+    assert.equal(g1["12"].inputs.filename_prefix, "home-connect/test1");
+    assert.equal(g1["38"].inputs.filename_prefix, "home-connect/test1");
+
+    const g2 = structuredClone(raw);
+    const notes2 = patchComfyGraph(g2, {
+      prompt: "landscape",
+      lora: "none",
+      filenamePrefix: "home-connect/test2",
+    });
+    assert.ok(notes2.includes("4.lora(bypass)"));
+    assert.equal(g2["4"].inputs.text, "");
+    assert.equal(g2["4"].inputs.weight_multiplier, 0);
+  `;
+  const childRes = await new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+    child.on("close", (status) => resolve({ status, stderr }));
+  });
+  assert.equal(childRes.status, 0, `graph patch test failed: ${childRes.stderr}`);
+});

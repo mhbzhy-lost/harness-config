@@ -13,19 +13,21 @@ description: Use when the user asks to download models, LoRAs, upscalers or VAEs
 - 用法：远程命令里 `TOKEN=$(cat ~/.config/civitai/token)` 后 `curl -H "Authorization: Bearer $TOKEN" ...`；**不要回显、打印 token，也不要拼进 `?token=` URL（会进日志）**。
 - 缺失时（新机器）向用户索取，经 `home_exec` 写入：`mkdir -p ~/.config/civitai && chmod 700 ~/.config/civitai`，写文件后 `chmod 600`；写入命令本身不要带 echo/cat 回显。
 
-## 目标目录（共享模型根）
+## 目标目录（统一模型根）
 
-模型经 `extra_model_paths.yaml` 挂在共享根 `~/anima-lab/models/`，**lab 与 prod 两个 ComfyUI 实例都可见**；下载到这里一次生效两边：
+全部模型统一存放在 `~/comfyui/models/`（由 `~/comfyui/ComfyUI/extra_model_paths.yaml` 映射给 ComfyUI）：
 
-| Civitai 类型 | 子目录 |
+| 资源类型 | 子目录（位于 `~/comfyui/models/` 下） |
 |---|---|
-| Checkpoint / Diffusion model | `Stable-diffusion` |
-| LORA | `Lora` |
-| Upscaler | `ESRGAN` |
-| VAE | `VAE` |
-| TextEncoder | `text_encoder` |
-
-（prod 实例另有 `~/anima-prod/models/*` 私有根；仅当用户明确要 prod 私有时才放那里。）
+| Checkpoint / Diffusion model | `diffusion_models` |
+| LORA | `loras` |
+| Upscaler | `upscale_models` |
+| VAE | `vae` |
+| TextEncoder | `text_encoders` |
+| ControlNet | `controlnet` |
+| Model Patch（姿态/区域补丁） | `model_patches` |
+| Ultralytics（检测器） | `ultralytics/bbox` 或 `ultralytics/segm` |
+| SAM | `sams` |
 
 ## 流程
 
@@ -37,7 +39,7 @@ description: Use when the user asks to download models, LoRAs, upscalers or VAEs
    `curl -L -H "Authorization: Bearer $CIVITAI_TOKEN" -o <目标路径> <downloadUrl>`；
    先 `mkdir -p` 子目录；断点续传加 `-C -`。
 4. 校验：本地 `stat` 大小与 API `sizeKB` 对比；可选 `sha256sum` 对比 `hashes.SHA256`。
-5. 生效验证：`comfyui_list` 看新资源是否出现（object_info 会重扫目录）；未出现再考虑重启实例（`~/.config/comfy-start.sh`）。
+5. 生效验证：`comfyui_list` 看新资源是否出现（object_info 会重扫目录）；未出现再重启实例（`bash ~/yugang-src/scripts/comfyui/setup.sh restart --root ~/comfyui --wait-idle`，未运行时由 `~/.config/comfy-start.sh` 拉起）。
 6. 可选 sidecar：用户目录惯例保存 `<name>.civitai.info` / `.json` / `.preview.png`（API 响应与 images 字段），便于追溯。
 
 ## 边界

@@ -58,8 +58,8 @@ rpc node src/server.ts                                  # home_status home_exec 
 rpc env HOME_CONNECT_AGY_ASYNC=1 node src/server.ts     # AGY 异步模式额外暴露 home_exec_bg / home_copy_bg
 rpc node src/server-comfyui.ts                          # comfyui_generate comfyui_list
 
-# 异步工具面回归测试
-node --test tests/test_home_connect_async.mjs
+# 异步工具面回归测试（在仓库根执行，或从本目录跑 ../../tests/...）
+node --test ../../tests/test_home_connect_async.mjs
 
 # 经运行时加载：Pi 会话内输入 /mcp，应看到来源为 agent-plugins 扩展的 home 与 comfyui。
 # 注意 `pi mcp list --json`（PI_CODING_AGENT_DIR 可指定配置根目录）不加载扩展、只读 <配置根>/mcp.json，

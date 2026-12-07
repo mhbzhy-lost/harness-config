@@ -21,7 +21,7 @@
     }
   },
   "4": {
-    "class_type": "LoraLoader",
+    "class_type": "AnimaLoRARemapTagLoader",
     "inputs": {
       "model": [
         "1",
@@ -31,15 +31,20 @@
         "2",
         0
       ],
-      "lora_name": "aigrilsV1.0.safetensors",
-      "strength_model": 1,
-      "strength_clip": 1
+      "text": "<lora:aigrilsV1.0.safetensors:1>",
+      "default_weight": 1,
+      "weight_multiplier": 1,
+      "auto_remap": true,
+      "save_remapped": false,
+      "extend_to_new_layers": false,
+      "extend_strength": 0.5,
+      "manifest": "Auto (Recommended)"
     }
   },
   "7": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "masterpiece, best quality, absurdres, score_7, score_8, score_9, anime, detailed, intricate, film grain, depth of field",
+      "text": "anime, official art, illustration, masterpiece, best quality, absurdres, highres, score_7, score_8, score_9",
       "clip": [
         "4",
         1
@@ -49,7 +54,7 @@
   "8": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "low quality, worst quality, score_1, score_2, score_3, early, old, monochrome, shiny skin, abs, sketch",
+      "text": "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia, signature, artist name, bad hands, fused hands, pubic hair, lips, shiny skin, old, early, mature female, mother, grandmother",
       "clip": [
         "4",
         1
@@ -59,8 +64,8 @@
   "10": {
     "class_type": "EmptySD3LatentImage",
     "inputs": {
-      "width": 912,
-      "height": 1216,
+      "width": 1152,
+      "height": 1536,
       "batch_size": 1
     }
   },
@@ -68,7 +73,7 @@
     "class_type": "KSampler",
     "inputs": {
       "model": [
-        "1",
+        "101",
         0
       ],
       "positive": [
@@ -84,7 +89,7 @@
         0
       ],
       "seed": 1,
-      "steps": 30,
+      "steps": 40,
       "cfg": 4.5,
       "sampler_name": "dpmpp_2m",
       "scheduler": "sgm_uniform",
@@ -98,7 +103,7 @@
         "14",
         0
       ],
-      "filename_prefix": "interaction/t/initial"
+      "filename_prefix": "home-connect/initial"
     }
   },
   "14": {
@@ -141,7 +146,7 @@
         0
       ],
       "upscale_method": "lanczos",
-      "scale_by": 0.5
+      "scale_by": 0.35
     }
   },
   "24": {
@@ -160,7 +165,7 @@
   "25": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "masterpiece, best quality, absurdres, score_7, score_8, score_9, anime, detailed, intricate, film grain, depth of field",
+      "text": "anime, official art, illustration, masterpiece, best quality, absurdres, highres, score_7, score_8, score_9",
       "clip": [
         "4",
         1
@@ -170,7 +175,7 @@
   "26": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "low quality, worst quality, score_1, score_2, score_3, early, old, monochrome, shiny skin, abs, sketch",
+      "text": "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia, signature, artist name, bad hands, fused hands, pubic hair, lips, shiny skin, old, early, mature female, mother, grandmother",
       "clip": [
         "4",
         1
@@ -197,11 +202,11 @@
         0
       ],
       "seed": 2,
-      "steps": 16,
-      "cfg": 4.5,
+      "steps": 20,
+      "cfg": 3.0,
       "sampler_name": "dpmpp_2m",
       "scheduler": "sgm_uniform",
-      "denoise": 0.25
+      "denoise": 0.32
     }
   },
   "28": {
@@ -224,7 +229,23 @@
         "28",
         0
       ],
-      "filename_prefix": "interaction/t/final"
+      "filename_prefix": "home-connect/final"
+    }
+  },
+  "101": {
+    "class_type": "HaDeSAnimaAttentionGuidance",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "guidance_preset": "Custom",
+      "nag_scale": 3.0,
+      "nag_alpha": 0.35,
+      "nag_tau": 2.5,
+      "start_percent": 0.0,
+      "end_percent": 0.65,
+      "only_anima": true
     }
   }
 }

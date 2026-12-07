@@ -25,15 +25,15 @@ description: Use when the user asks to generate images with ComfyUI on the home 
 | 参数 | 说明 |
 |---|---|
 | `prompt` / `negativePrompt` | 场景与主体内容；**拼接到 workflow 内置基础提示词之后**（基础质量词/LoRA 触发词已固化在图里，只写场景，不要堆质量词） |
-| `model` | 模型名；默认 `oneObsessionAnima_v40.safetensors`；`bound=false` 的模型会被拒绝 |
-| `width` / `height` | 基础分辨率 |
-| `upscale` | 超分**净倍率**：1=仅基础分辨率（bypass 超分链），2=最终 2 倍；默认取模型绑定值 |
+| `model` | 模型名；默认 `DeltaMix 3.8B V8.safetensors`；`bound=false` 的模型会被拒绝 |
+| `width` / `height` | 基础分辨率（默认 `1152×1536`） |
+| `upscale` | 超分**净倍率**：1=仅基础分辨率（bypass 精修链），默认取模型绑定值（V8 为 `1.4`） |
 | `lora` | LoRA 名；`none`=零强度 bypass；省略=用 workflow 自带 LoRA |
 | `timeoutSec` | 运维超时，默认 600 |
 
 **模型 → workflow 绑定内置于工具实现，agent 不感知也不传 workflow**：不同模型自动用各自绑定的图（含采样细节 steps/cfg/sampler/scheduler/denoise）。seed 由工具内部随机。其余一切细节由 workflow json 控制。
 
-当前绑定：`oneObsessionAnima_v40` → 仓内 `workflows/anima-interaction-single.json`（抄自 yugang `src/tools/draw/workflow-interaction-single.json`，单角色 + LoRA + 4x 超分链，默认 2 倍；原图 remap-tag LoRA 节点已适配为 LoraLoader；基础正向/负向 = 纯质量词）；`Moody-Krea2-Mix-v7-fp8` → 仓内 `workflows/krea2-moody-v7.json`（Krea2 管线：无超分链、无 LoRA、负向为零化条件——传 `negativePrompt`/`lora`/`upscale>1` 会报错；基础正向为风格中立的天然语言质量句，该模型线在 Civitai 无 trainedWords，采样用作者推荐的 Euler A + BETA 8 步）。
+当前绑定：仅绑定 `DeltaMix 3.8B V8.safetensors` → 仓内 `workflows/deltamix-38b-v8.json`（对齐 yugang V8 生产单人管线：`AnimaLoRARemapTagLoader` 自动 28→52 块重映射 + `HaDeSAnimaAttentionGuidance` + 原生 shift=3.0 + 40 步初采样 + 默认 1.4× 20 步 Stage 2a 精修；`upscale=1` 关闭精修链，`lora=none` 跳过 LoRA）。
 
 **角色 LoRA 的触发词属于内容面，由 prompt 提供**，不要指望 workflow 兜底：`aigrilsV1.0` 是 aiseaK 的「AI娘合集」角色 LoRA（Civitai model 3031455，deepseek/Grok/GPT/claude/Gemini/Kimi/GLM/Qwen 拟人角色，anima 与 krea2 通用）——触发词为角色名（如 `deepseek`）+ 角色外观 tag（鲸鱼娘示例：`blue hair, gradient hair, very long hair, wavy hair, ahoge, blue eyes, fins, cetacean tail`），多人用 `deepseek:xxx, claude:xxx, both:xxx, scene:xxx` 格式；画非角色图时可传 `lora: none` 零强度 bypass。
 
@@ -43,4 +43,4 @@ description: Use when the user asks to generate images with ComfyUI on the home 
 - 超时返回带 `promptId`：任务可能仍在队列/运行中，稍后查 `/history` 而非盲目重试。
 - 图校验失败返回 `node_errors`（含可用模型清单）；据此改参数，不要猜名字。
 - ComfyUI 未运行时自动经 `~/.config/comfy-start.sh` 启动。
-- 示例：`{"prompt": "masterpiece, best quality, 1girl, solo, countryside, sunset", "upscale": 2}`。
+- 示例：`{"prompt": "1girl, solo, countryside, sunset", "upscale": 1.4}`。
