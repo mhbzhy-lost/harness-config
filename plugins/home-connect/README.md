@@ -1,6 +1,6 @@
 # home-connect-mcp
 
-Agent Plugins 1.0.0 包：把家中 Mac / Windows / WSL 的连接能力收敛成 MCP 工具，替代原来的「连接 CLI + 踩坑手册」组合。
+Agent Plugins 1.0.0 包：把家中 Mac / Windows / WSL / Linux（Native Ubuntu）的连接能力收敛成 MCP 工具，替代原来的「连接 CLI + 踩坑手册」组合。
 
 ## 包结构（仓内真身）
 
@@ -14,12 +14,25 @@ plugins/home-connect/
 ├── src/server.ts                # home MCP stdio 服务端，通道/引号/重试/截断都在这里
 ├── src/server-comfyui.ts        # comfyui MCP stdio 服务端（独立入口）
 ├── src/server-http.ts           # 宿主模式 Streamable HTTP 入口（见下文）
-├── scripts/                     # connect.sh 入口 + 8 个通道脚本 + deploy-host.sh / host-cert.sh
+├── scripts/                     # connect.sh 入口 + 9 个通道脚本（含 linux.sh）+ deploy-host.sh / host-cert.sh
 ├── skills/                      # home-connect / comfyui / comfyui-download 三个 skill
 └── README.md
 ```
 
 凭据与主机事实（`.env`、`.ssh/`、`config/*.env`、`.remote-files/`；宿主模式另有 `host.json`、`tls/`）均放在仓内插件目录的 gitignore 位置，`config/` 只保留 `*.example` 模板。连接层 `src/connection.ts` 以 `RUNTIME_ROOT`（`$HARNESS_CONFIG_ROOT/plugins/home-connect`，无锚点时回退插件自定位）作为配置/身份根，并以 `HOME_CONNECT_ROOT` 传给脚本；脚本缺该变量时同样回退到自身目录的上一级。
+
+## 目标与选路
+
+四个并列目标（`Target` / 工具参数 `target`），`wsl` 与 `linux` 是两个独立通道、互不替代：
+
+| target | 机器 | shell | 自动选路（按序） | 唤醒 |
+|---|---|---|---|---|
+| `mac` | 家中 Mac | bash | 上传走 LAN；下载 LAN 优先、否则杭州中继 | — |
+| `windows` | 家中 Windows（OpenSSH） | PowerShell | LAN 直连 → Tailscale 直连 → 杭州中继兜底 | — |
+| `wsl` | Windows 内的 WSL2 Ubuntu | bash | LAN 直连 → 杭州中继兜底（不经 Tailscale） | `home_wake`（idle 约 60 秒自动关机） |
+| `linux` | Native Ubuntu（5090D，Tailscale 名 `ubuntu-5090d`） | bash | LAN 直连 → Tailscale 直连 → 杭州中继兜底 | — 无需 |
+
+`linux` 通道（`scripts/linux.sh`，强制选路入口 `linux-ts` / `linux-relay`）向后兼容未迁移的机器：配置优先 `config/linux.env`，缺失回退 `config/wsl.env`；中继指纹优先 `config/linux-known-hosts`，回退 `config/wsl-known-hosts`；中继回环端口优先 `LINUX_RELAY_PORT`，回退 `WSL_RELAY_PORT`。中继一跳复用 `scripts/relay.sh` 的 `linux` profile。
 
 ## 工具面
 
@@ -28,9 +41,9 @@ plugins/home-connect/
 | server | 工具 | 说明 |
 |---|---|---|
 | `home`（`src/server.ts`） | `home_status` | Tailscale 在线、是否在家（LAN）、目标通道可达性、实际走 LAN 还是中继 |
-| | `home_exec` | 通道内执行平台原生命令：`windows`=PowerShell，`mac`/`wsl`=bash；真实退出码 |
-| | `home_copy` | 文件传输：mac 上传走 LAN、下载按 LAN 选路；windows 仅上传（多文件用 `files` 批量模式，单条 sftp 会话）；wsl 双向。同一时刻只允许一个 copy 任务（含批量），并发立即报错 |
-| | `home_wake` | 显式唤醒 WSL（`home_exec` 已自动重试一次） |
+| | `home_exec` | 通道内执行平台原生命令：`windows`=PowerShell，`mac`/`wsl`/`linux`=bash；真实退出码 |
+| | `home_copy` | 文件传输：mac 上传走 LAN、下载按 LAN 选路；windows 仅上传（多文件用 `files` 批量模式，单条 sftp 会话）；wsl / linux 双向。同一时刻只允许一个 copy 任务（含批量），并发立即报错 |
+| | `home_wake` | 显式唤醒 WSL（`home_exec` 对 `wsl` 已自动重试一次；`linux` 无需唤醒） |
 | | `home_reset` | 救援工具：终止 home-connect 正在执行的远程命令/传输，清理本机 SSH ControlMaster 复用状态（卡死或 `Session open refused by peer` 时调用） |
 | | `home_exec_bg` / `home_copy_bg` | 仅 `HOME_CONNECT_AGY_ASYNC=1` 时暴露（AGY 经 `mcp_config.json` 启用，并标记 `background: always`）：长时命令/大文件传输交由 Antigravity 宿主作为后台任务执行、完成后唤醒主会话 |
 | `comfyui`（`src/server-comfyui.ts`） | `comfyui_generate` / `comfyui_list` | 文生图与结果/模型列表；与 home server 独立入口、共用连接层 |
@@ -74,7 +87,7 @@ node --test ../../tests/test_home_connect_async.mjs
 
 | 路径 | 内容 |
 |---|---|
-| `/home` | `home_status` / `home_exec` / `home_copy` / `home_wake` / `home_reset` |
+| `/home` | `home_status` / `home_exec` / `home_copy` / `home_wake` / `home_reset`（`target` 同样支持 `linux`） |
 | `/comfyui` | `comfyui_generate` / `comfyui_list`；图片随结果内联为 image 内容块（远端读不到 localPath） |
 | `/ca.crt` | 公开（不需要 token）下发中继路的 CA 证书，手机浏览器打开即下载 |
 
@@ -84,6 +97,7 @@ node --test ../../tests/test_home_connect_async.mjs
 - `windows` 只走 LAN，用 `HOME_CONNECT_WIN_KEY` 指向 mac 上已有的密钥（不新增凭据，也没有中继备路）
 - `wsl` 没有密钥，经 Windows 的 `wsl.exe`（`scripts/wsl-via-win.sh`）；Windows OpenSSH 默认 shell 是 cmd.exe，
   **单引号不成组**，交互走 stdin、文件走 base64
+- `linux`（Native Ubuntu）沿用 stdio 版同一套 `scripts/linux.sh`：在家庭 LAN 上直连，不在家时依次尝试 Tailscale 与杭州中继（需 mac 上有对应配置，缺配置时由脚本明确报错）
 - ComfyUI 从本机直连 `COMFYUI_URL`（默认 mac 上到 WSL 的回环隧道 `127.0.0.1:18190`，只接受回环地址）
 
 ### 两条接入路径

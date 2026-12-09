@@ -1,0 +1,6 @@
+# Native Ubuntu（linux 通道）经杭州中继连接时的主机指纹（ssh 以 HostKeyAlias=linux-relay-home + StrictHostKeyChecking=yes 校验）。
+# 格式与 config/wsl-known-hosts 相同：<别名> <密钥类型> <公钥>；别名固定为 linux-relay-home，不带 [..]:端口 前缀。
+# 生成：在杭州中继机上执行 ssh-keyscan -p <LINUX_RELAY_PORT> -t ed25519 127.0.0.1，
+#       把每行第一列的 [127.0.0.1]:端口 替换为 linux-relay-home 后写入 config/linux-known-hosts。
+# 向后兼容：本文件缺失时回退 config/wsl-known-hosts（别名随之沿用 wsl-relay-home）；LAN / Tailscale 直连不使用本文件。
+# linux-relay-home ssh-ed25519 <AAAA...>

@@ -1,5 +1,5 @@
 /**
- * 连接层：家中 Mac / Windows / WSL 的传输与执行原语，供 home 与 comfyui 两个 MCP server 共享。
+ * 连接层：家中 Mac / Windows / WSL / Linux（Native Ubuntu）的传输与执行原语，供 home 与 comfyui 两个 MCP server 共享。
  *
  * SSH/SCP 拼接、通道选择、引号与 heredoc、ControlMaster、WSL idle 唤醒、输出截断
  * 全部在这一层完成；工具模块只组合这些原语，不碰 ssh 细节。
@@ -40,7 +40,11 @@ export const WAKE_TIMEOUT_SEC = 120;
 const CONNECTION_FAILURE = /connection refused|connection timed out|no route to host|kex_exchange|broken pipe|closed by remote host|operation timed out|network is unreachable/i;
 const CM_DIR = `/tmp/home-connect-cm-${process.getuid?.() ?? "unknown"}`;
 
-export type Target = "mac" | "windows" | "wsl";
+/** 四个并列目标：mac / windows / wsl（Windows 内的 WSL2）/ linux（Native Ubuntu，与 wsl 互不替代）。 */
+export type Target = "mac" | "windows" | "wsl" | "linux";
+
+/** 与 Target 同源的目标清单：MCP 工具参数的 enum 一律从这里取，避免各处手写数组漂移。 */
+export const TARGETS: readonly Target[] = ["mac", "windows", "wsl", "linux"];
 
 export interface RunResult {
 	code: number;
@@ -244,7 +248,7 @@ async function lanAvailable(): Promise<boolean> {
 	return probe;
 }
 
-/** mac 需要显式选 LAN/中继；windows 与 wsl 由 connect.sh 内部按 LAN 优先自动选路。 */
+/** mac 需要显式选 LAN/中继；windows、wsl 与 linux 由 connect.sh 内部按 LAN 优先自动选路。 */
 export function channelFor(target: Target, lan: boolean): string {
 	if (target === "mac") return lan ? "lan" : "relay";
 	return "auto";
@@ -265,6 +269,8 @@ export async function reachable(target: Target, lan: boolean): Promise<RunResult
 	}
 	const lanState = lan ? "available" : "unavailable";
 	if (target === "windows") return run(["windows", "windows-check"], { timeoutSec: CHECK_TIMEOUT_SEC, lanState });
+	// linux（Native Ubuntu）没有 idle 自动关机：只探测，不唤醒重试
+	if (target === "linux") return run(["linux", "--check"], { timeoutSec: CHECK_TIMEOUT_SEC, lanState });
 	const prefix = wslPrefix();
 	const direct = await run([...prefix, "--check"], { timeoutSec: CHECK_TIMEOUT_SEC, lanState });
 	if (direct.code === 0) return direct;
@@ -276,6 +282,7 @@ export async function reachable(target: Target, lan: boolean): Promise<RunResult
 function execPrefix(target: Target, lan: boolean): string[] {
 	if (target === "mac") return lan ? ["mac", "lan", "sh"] : ["mac", "sh"];
 	if (target === "windows") return ["windows", "win-sh"];
+	if (target === "linux") return ["linux", "sh"];
 	return [...wslPrefix(), "sh"];
 }
 
@@ -346,6 +353,10 @@ export async function copyFile(
 		}
 		return { result: await run(["windows", "win-put", localPath, remotePath], runOpts), channel: channelFor(target, lan) };
 	}
+	if (target === "linux") {
+		const args = direction === "put" ? ["linux", "put", localPath, remotePath] : ["linux", "get", remotePath, localPath];
+		return { result: await run(args, runOpts), channel: channelFor(target, lan) };
+	}
 	const args = direction === "put" ? ["wsl", "put", localPath, remotePath] : ["wsl", "get", remotePath, localPath];
 	return { result: await run(args, runOpts), channel: channelFor(target, lan) };
 }
@@ -388,7 +399,7 @@ export async function resetHomeConnect() {
 	// 脚本可能经仓库实体路径或 extensions/.agents 软链接路径启动，两种 cmdline 都要匹配。
 	const patterns = [
 		`ssh: ${CM_DIR}/`,
-		`/(plugins|extensions)/home-connect/scripts/(connect|windows|wsl|mac|relay|windows-ssh)\\.sh|/home-connect-host/scripts/`,
+		`/(plugins|extensions)/home-connect/scripts/(connect|windows|wsl|linux|mac|relay|windows-ssh)\\.sh|/home-connect-host/scripts/`,
 	];
 	for (const pattern of patterns) {
 		const killer = spawn("/usr/bin/pkill", ["-TERM", "-f", pattern], { stdio: "ignore" });

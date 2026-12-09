@@ -4,7 +4,7 @@
  */
 
 import {
-	CHECK_TIMEOUT_SEC, DEFAULT_EXEC_TIMEOUT_SEC, WAKE_TIMEOUT_SEC,
+	CHECK_TIMEOUT_SEC, DEFAULT_EXEC_TIMEOUT_SEC, TARGETS, WAKE_TIMEOUT_SEC,
 	acquireCopy, capOutput, channelFor, copyBatchWindows, copyFile, copyBusy,
 	execRemote, isResetInProgress, keyValues, reachable, releaseCopy, resetHomeConnect, run, wslPrefix,
 	type Target,
@@ -12,7 +12,7 @@ import {
 import { failure, textResult, type ToolDefinition } from "./mcp.ts";
 
 function asTarget(value: unknown): Target | undefined {
-	return value === "mac" || value === "windows" || value === "wsl" ? value : undefined;
+	return typeof value === "string" && (TARGETS as readonly string[]).includes(value) ? (value as Target) : undefined;
 }
 
 const AGY_ASYNC_ENABLED = process.env.HOME_CONNECT_AGY_ASYNC === "1";
@@ -20,7 +20,7 @@ const AGY_ASYNC_ENABLED = process.env.HOME_CONNECT_AGY_ASYNC === "1";
 const COPY_INPUT_SCHEMA: Record<string, unknown> = {
 	type: "object",
 	properties: {
-		target: { type: "string", enum: ["mac", "windows", "wsl"], description: "文件通道。" },
+		target: { type: "string", enum: TARGETS, description: "文件通道。" },
 		direction: { type: "string", enum: ["put", "get"], description: "put=本地上传，get=远端下载。" },
 		localPath: { type: "string", description: "单文件模式：本地路径（绝对路径最稳）。与 files 二选一。" },
 		remotePath: { type: "string", description: "单文件模式：远端路径；windows 必须是盘符绝对路径且不含空格。与 files 二选一。" },
@@ -47,13 +47,13 @@ const BASE_HOME_TOOLS: ToolDefinition[] = [
 	{
 		name: "home_status",
 		description:
-			"检查家中设备的网络层与传输层状态：Tailscale 是否在线、是否在家庭局域网、指定通道（mac/windows/wsl）是否可达、实际会走 LAN 还是中继。任何连接失败先跑这个，不要先猜。",
+			"检查家中设备的网络层与传输层状态：Tailscale 是否在线、是否在家庭局域网、指定通道（mac/windows/wsl/linux）是否可达、实际会走 LAN 还是中继。任何连接失败先跑这个，不要先猜。",
 		inputSchema: {
 			type: "object",
 			properties: {
 				target: {
 					type: "string",
-					enum: ["mac", "windows", "wsl"],
+					enum: TARGETS,
 					description: "要检查的通道；省略时只返回网络层（Tailscale + LAN）结论。",
 				},
 			},
@@ -64,12 +64,12 @@ const BASE_HOME_TOOLS: ToolDefinition[] = [
 	{
 		name: "home_exec",
 		description:
-			"在目标通道上执行命令，用平台原生语义：windows 是远程 PowerShell，mac/wsl 是远程 bash。命令可多行，无需自行转义引号或拼 ssh。返回真实退出码与 stdout/stderr。WSL 因 idle 关机导致的连接失败会自动唤醒并重试一次。",
+			"在目标通道上执行命令，用平台原生语义：windows 是远程 PowerShell，mac/wsl/linux 是远程 bash。命令可多行，无需自行转义引号或拼 ssh。返回真实退出码与 stdout/stderr。wsl（Windows 内的 WSL2）因 idle 关机导致的连接失败会自动唤醒并重试一次；linux（Native Ubuntu）不做唤醒重试，选路为 LAN → Tailscale → 杭州中继。",
 		inputSchema: {
 			type: "object",
 			properties: {
-				target: { type: "string", enum: ["mac", "windows", "wsl"], description: "执行通道。" },
-				command: { type: "string", minLength: 1, description: "平台原生命令；windows 用 PowerShell，mac/wsl 用 bash。" },
+				target: { type: "string", enum: TARGETS, description: "执行通道：linux=Native Ubuntu，wsl=Windows 内的 WSL2，二者是不同机器。" },
+				command: { type: "string", minLength: 1, description: "平台原生命令；windows 用 PowerShell，mac/wsl/linux 用 bash。" },
 				timeoutSec: { type: "number", minimum: 1, maximum: 1800, description: "超时秒数，默认 120。" },
 			},
 			required: ["target", "command"],
@@ -79,12 +79,12 @@ const BASE_HOME_TOOLS: ToolDefinition[] = [
 	{
 		name: "home_copy",
 		description:
-			"在本地与家中设备之间传文件。mac 上传走 LAN、下载按 LAN 可用性选自连或中继；windows 只支持上传（下载应在远端直连拉取，避免中继计费）；wsl 支持双向。大文件不要走中继。单文件模式传 localPath/remotePath；批量模式传 files 数组（仅 windows put，单条 sftp 会话内串行传输）。同一时刻只允许一个传输任务（含批量），并发调用会立即报错。",
+			"在本地与家中设备之间传文件。mac 上传走 LAN、下载按 LAN 可用性选直连或中继；windows 只支持上传（下载应在远端直连拉取，避免中继计费）；wsl / linux 支持双向。大文件不要走中继。单文件模式传 localPath/remotePath；批量模式传 files 数组（仅 windows put，单条 sftp 会话内串行传输）。同一时刻只允许一个传输任务（含批量），并发调用会立即报错。",
 		inputSchema: COPY_INPUT_SCHEMA,
 	},
 	{
 		name: "home_wake",
-		description: "唤醒 WSL（WSL2 约 60 秒无活动会自动关机，sshd 与反向隧道随之消失）。home_exec 遇到连接失败会自动尝试，仅在需要显式保活时单独调用。",
+		description: "唤醒 WSL（WSL2 约 60 秒无活动会自动关机，sshd 与反向隧道随之消失）。home_exec 对 target=wsl 遇到连接失败会自动尝试，仅在需要显式保活时单独调用。linux（Native Ubuntu）没有 idle 自动关机，无需唤醒。",
 		inputSchema: { type: "object", properties: {}, additionalProperties: false },
 	},
 	{
@@ -103,8 +103,8 @@ const AGY_BG_HOME_TOOLS: ToolDefinition[] = [
 		inputSchema: {
 			type: "object",
 			properties: {
-				target: { type: "string", enum: ["mac", "windows", "wsl"], description: "执行通道。" },
-				command: { type: "string", minLength: 1, description: "平台原生命令；windows 用 PowerShell，mac/wsl 用 bash。" },
+				target: { type: "string", enum: TARGETS, description: "执行通道：linux=Native Ubuntu，wsl=Windows 内的 WSL2，二者是不同机器。" },
+				command: { type: "string", minLength: 1, description: "平台原生命令；windows 用 PowerShell，mac/wsl/linux 用 bash。" },
 				timeoutSec: { type: "number", minimum: 0, description: "可选本地超时秒数；0 或省略表示不设本地超时（默认 0）。" },
 			},
 			required: ["target", "command"],
@@ -126,8 +126,9 @@ export const HOME_TOOLS: ToolDefinition[] = AGY_ASYNC_ENABLED
 const BASE_HOME_INSTRUCTIONS = [
 	"家中设备连接只经本服务的工具，禁止自行拼 ssh/scp/tailscale 命令：",
 	"先 home_status 拿网络层与通道结论，再 home_exec 执行平台原生命令。",
-	"windows 通道是 PowerShell，mac/wsl 是 bash；通道选择与引号处理由服务端完成。",
+	"windows 通道是 PowerShell，mac/wsl/linux 是 bash；通道选择与引号处理由服务端完成。",
 	"WSL 连接失败先 home_wake，或依赖 home_exec 的自动唤醒重试。",
+	"linux（Native Ubuntu，Tailscale 名 ubuntu-5090d）与 wsl（Windows 内的 WSL2）是两个独立目标：选路 LAN 直连 → Tailscale → 杭州中继，不做唤醒重试；WSL ComfyUI 生图/模型目录仍用 wsl。",
 	"home_copy 同一时刻只允许一个任务（含批量）；多文件优先用 files 批量模式（windows put），或串行单文件调用。",
 	"home-connect 卡死或 SSH 复用通道损坏时调用 home_reset；它只清理本机连接状态，不终止远端脱离 SSH 的后台任务。",
 	"WSL ComfyUI 生图用独立的 comfyui 服务（comfyui_generate），不在本服务内。",

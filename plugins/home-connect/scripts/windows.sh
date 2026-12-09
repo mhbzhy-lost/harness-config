@@ -3,10 +3,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${HOME_CONNECT_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 LAN="$SCRIPT_DIR/lan.sh"
+TS="$SCRIPT_DIR/tailscale.sh"
 WIN="$SCRIPT_DIR/windows-ssh.sh"
 WINDOWS_LAN_HOST="${HOME_WINDOWS_LAN_HOST:-192.168.31.25}"
 WSL_DISTRO="${HOME_WSL_DISTRO:-Ubuntu}"
 for s in "$LAN" "$WIN"; do [[ -x "$s" ]] || { echo "missing dependency: $s" >&2; exit 1; }; done
+
+tailscale_windows_available() {
+  [[ -x "$TS" && -f "$ROOT/config/windows.env" ]] || return 1
+  "$TS" status 2>/dev/null | grep -qx 'tailscale=running' || return 1
+  local cfg_host=""
+  cfg_host="$(awk -F= '/^WINDOWS_HOST=/{print $2; exit}' "$ROOT/config/windows.env" | tr -d '\r"'\'' ')"
+  [[ -n "$cfg_host" && "$cfg_host" != "$WINDOWS_LAN_HOST" ]]
+}
 
 network_check() {
   unset WINDOWS_HOST_OVERRIDE || true
@@ -16,14 +25,22 @@ network_check() {
     WINDOWS_SELECTED_PATH=relay
     return 0
   fi
+  if [[ "${WINDOWS_FORCE_TS:-0}" == "1" ]]; then
+    WINDOWS_SELECTED_PATH=tailscale
+    return 0
+  fi
   if "$LAN" require >/dev/null 2>&1; then
     export WINDOWS_HOST_OVERRIDE="$WINDOWS_LAN_HOST"
     WINDOWS_SELECTED_PATH=lan
+  elif tailscale_windows_available && "$WIN" --check >/dev/null 2>&1; then
+    WINDOWS_SELECTED_PATH=tailscale
   elif [[ -f "$ROOT/config/relay.env" ]] && grep -Eq '^WINDOWS_RELAY_PORT=[0-9]+' "$ROOT/config/relay.env"; then
     export WINDOWS_VIA_RELAY=1
     WINDOWS_SELECTED_PATH=relay
+  elif tailscale_windows_available; then
+    WINDOWS_SELECTED_PATH=tailscale
   else
-    echo "lan=unproven：Windows 管理入口需要家庭局域网或配置 WINDOWS_RELAY_PORT 中继" >&2
+    echo "lan=unproven：Windows 管理入口需要家庭局域网、Tailscale 在线或 WINDOWS_RELAY_PORT 中继" >&2
     exit 1
   fi
 }
@@ -56,7 +73,13 @@ case "${1:-windows}" in
     fi
     [[ -s "$tmp_ps" ]] || { echo "win-sh 脚本为空" >&2; exit 2; }
     # 复用 win-exec 的完整通道（编码/落盘/执行全走同一份逻辑）；不用 exec——要保住 EXIT trap 清理
-    "$0" win-exec "$tmp_ps"
+    if [[ "${WINDOWS_SELECTED_PATH:-}" == "tailscale" ]]; then
+      WINDOWS_FORCE_TS=1 "$0" win-exec "$tmp_ps"
+    elif [[ "${WINDOWS_SELECTED_PATH:-}" == "relay" ]]; then
+      WINDOWS_FORCE_RELAY=1 "$0" win-exec "$tmp_ps"
+    else
+      "$0" win-exec "$tmp_ps"
+    fi
     rc=$?
     rm -f "$tmp_ps"
     exit $rc
@@ -210,25 +233,23 @@ PY
     network_check
     script_file="${1:?用法: connect.sh win-exec <本地脚本文件>}"
     [[ -f "$script_file" ]] || { echo "脚本不存在: $script_file" >&2; exit 1; }
-    encoded="$(python3 - "$script_file" <<'PY'
-import base64, sys
+    rendered_ps="$(mktemp /tmp/win-exec-XXXXXXXXXXXX)" || exit 1
+    trap 'rm -f "$rendered_ps"' EXIT
+    python3 - "$script_file" "$rendered_ps" <<'PY'
+import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 src = src.replace("\r\n", "\n").replace("\n", "\r\n")
-# 头部注入 UTF-8 输出设置（消除 GBK 乱码：远程 PowerShell 默认按代码页 936 输出，
-# SSH 原样字节回来本地 UTF-8 终端就是天书）+ BOM（-File 对带 BOM 的 .ps1 才认 UTF-8 中文）
+# 头部注入 UTF-8 输出设置（消除 GBK 乱码）+ BOM（-File 对带 BOM 的 .ps1 才认 UTF-8 中文）
 prefix = "chcp 65001 > $null; [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8; $__e0 = @($Error).Count; "
-# 尾部收尾出码：PS 5.1 的 -File 下脚本运行时错误退出码恒为 0，agent 无法判成败——
-# 用 $Error 增量（本次脚本有无报错）与 $LASTEXITCODE（末次原生命令退出码）补丁；
-# 用户脚本自带 exit N 时尾部不执行，N 原样透传
+# 尾部收尾出码：PS 5.1 的 -File 下脚本运行时错误退出码恒为 0，用 $Error 增量与 $LASTEXITCODE 补丁
 tail = "\r\nif (@($Error).Count -gt $__e0) { exit 1 }\r\nelseif ($LASTEXITCODE) { exit $LASTEXITCODE }\r\nelse { exit 0 }\r\n"
-print(base64.b64encode(b"\xef\xbb\xbf" + (prefix + src + tail).encode("utf-8")).decode())
+open(sys.argv[2], "wb").write(b"\xef\xbb\xbf" + (prefix + src + tail).encode("utf-8"))
 PY
-)"
-    # 落盘：base64 走 SSH stdin（远程命令行只有一句短小的解码语句——不触发 Defender 的
-    # 「长 EncodedCommand」特征，也没有 cmd 8191 字符上限；任意大小脚本都安全）
-    printf '%s' "$encoded" | "$WIN" -- 'powershell.exe -NoProfile -NonInteractive -Command "$b=[Console]::In.ReadToEnd(); [IO.File]::WriteAllBytes(\"D:\yugang-agent-task.ps1\", [Convert]::FromBase64String($b))"'
-    # 执行：-File 直跑（退出码语义由脚本内嵌尾部处理，见上方编码器 tail）
-    exec "$WIN" -- "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\\yugang-agent-task.ps1"
+    # 落盘：改走 sftp 子系统，彻底避开 Windows OpenSSH 多路复用 exec channel 的 stdin 死锁
+    "$WIN" --sftp-put "$rendered_ps" 'D:\yugang-agent-task.ps1' >/dev/null
+    rm -f "$rendered_ps"
+    # 执行：-File 直跑（关闭 stdin 防挂起）
+    exec "$WIN" -- "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\\yugang-agent-task.ps1" </dev/null
     ;;
   win-put)
     # 上传文件到 Windows：sftp 子系统（与 ssh 同一账户/密钥/通道配置，无需额外凭据）+ 远程大小核验。

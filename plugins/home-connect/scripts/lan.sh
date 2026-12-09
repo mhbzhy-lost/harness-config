@@ -8,6 +8,9 @@ NC_BIN="${NC_BIN:-$(command -v nc)}"
 [[ -f "$CONFIG" ]] || { echo 'home-connect LAN config is missing' >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$CONFIG"
+# 可选：探测主机覆盖。linux 通道按 Native Ubuntu 自身地址探测（同一台机器启动为 Native Ubuntu 时
+# Windows 的 22222 端口不监听，但 22 可达）；未设置时仍探测 lan.env 的 LAN_HOST。
+if [[ -n "${LAN_PROBE_HOST:-}" ]]; then LAN_HOST="$LAN_PROBE_HOST"; fi
 for v in LAN_HOST LAN_CIDR LAN_WINDOWS_SSH_PORT; do [[ -n "${!v:-}" ]] || { echo "missing $v" >&2; exit 1; }; done
 [[ "$LAN_WINDOWS_SSH_PORT" =~ ^[0-9]+$ ]]
 chmod 600 "$CONFIG"

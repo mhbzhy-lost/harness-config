@@ -63,6 +63,21 @@ for i,p in enumerate((d.get("Peer") or {}).values(),1):
  print(f"peer_{i}={p.get(chr(72)+chr(111)+chr(115)+chr(116)+chr(78)+chr(97)+chr(109)+chr(101),"unnamed")} os={p.get("OS","unknown")} online={str(bool(p.get("Online"))).lower()}")
 '
     ;;
+  ip)
+    [[ $# -eq 2 ]] || { echo 'Usage: connect.sh ts ip <logical-name>' >&2; exit 2; }
+    status_json | python3 -c '
+import json,sys
+needle=sys.argv[1].lower(); d=json.load(sys.stdin)
+if str(d.get("BackendState","")).lower() != "running": raise SystemExit(2)
+for p in (d.get("Peer") or {}).values():
+ if not p.get("Online"): continue
+ h=str(p.get("HostName") or ""); dns=str(p.get("DNSName") or "")
+ if needle in (h.lower(), dns.lower().rstrip(".")):
+  ips=p.get("TailscaleIPs") or []
+  if ips: print(ips[0]); raise SystemExit(0)
+raise SystemExit(2)
+' "$2"
+    ;;
   ping)
     [[ $# -eq 2 ]] || { echo 'Usage: connect.sh ping <logical-name>' >&2; exit 2; }
     ping_target "$2"
