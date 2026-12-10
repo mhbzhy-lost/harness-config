@@ -12,7 +12,7 @@ disable-slash-command: true
 
 worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只显式注入白名单资源，与本机交互式 Pi 配置解耦：
 
-- **扩展**：仅 `-e` 注入内置 `builtin:mcp` / `builtin:codemode`（`readOnly: true` 时自动替换为 `codemode-only-ext.ts`，启用 `codemode.mode = "only"` 并放宽 `inlineBudget`） / `builtin:tool-search`、`pi/settings.json` 锁版的 `pi-dcp` 包、仓内受管扩展（`agent-plugins`、`bash-cwd`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`、`security-gates`、`tool-timing`）与 `worker-ext.ts`；`builtin:llama.cpp`、`ask-user-question`、`bash-async`、`compact-tools`、`session-owner`、`tui-lite`、`pi-core-ask`、`pi-subagents` 等交互式/TUI/子代理扩展一律不加载（`--exclude-tools` 作为纵深防御继续屏蔽 `ask_question` / `bash_async` 等）。
+- **扩展**：仅 `-e` 注入内置 `builtin:mcp` 与显式锁定双态的 `codemode`（默认读写注入 `codemode-on-ext.ts` 锁定 `mode: "on"`、`inlineBudget: 3000`；`readOnly: true` 注入 `codemode-only-ext.ts` 锁定 `mode: "only"`、`inlineBudget: 6000`），且显式传入 `--tools +codemode` 强制激活、`--exclude-tools` 纳入 `tool_search`、不再加载 `builtin:tool-search`；其余注入 `pi/settings.json` 锁版的 `pi-dcp` 包、仓内受管扩展（`agent-plugins`、`bash-cwd`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`、`security-gates`、`tool-timing`）与 `worker-ext.ts`；`builtin:llama.cpp`、`builtin:tool-search`、`ask-user-question`、`bash-async`、`compact-tools`、`session-owner`、`tui-lite`、`pi-core-ask`、`pi-subagents` 等交互式/TUI/子代理扩展一律不加载（`--exclude-tools` 作为纵深防御继续屏蔽 `ask_question` / `bash_async` / `tool_search` 等）。
 - **上下文文件**：跳过 Pi 原生 `AGENTS.md` / `CLAUDE.md` 发现，由 `discoverProjectContextFiles` 仅收集目标项目自身的上下文文件（git 根 → `cwd` 每层，`AGENTS.md` 优先于 `CLAUDE.md`；非 git 目录仅 `cwd` 自身），再以 `--append-system-prompt <path>` 按序注入；`~/.pi/agent/AGENTS.md`（即 `pi/GLOBAL.md`）**绝不加载**，worker 适用的通用偏好（`fd`/`rg`/`apply_patch`、`codemode` 批处理优先、中文回复、不改无关代码）已内置于 `PROTOCOL_APPEND_PROMPT`。
 
 ## 何时使用 vs 何时不要使用

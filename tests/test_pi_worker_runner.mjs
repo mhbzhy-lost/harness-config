@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   PROTOCOL_APPEND_PROMPT,
   appendSteerEntry,
@@ -19,6 +20,7 @@ import {
   MAX_TITLE_CHARS,
   PiWorkerRunner,
   READONLY_EXCLUDE_TOOLS,
+  CODEMODE_ON_EXTENSION_PATH,
   CODEMODE_ONLY_EXTENSION_PATH,
   READONLY_APPEND_PROMPT,
   WORKER_BUILTIN_EXTENSIONS,
@@ -1316,23 +1318,45 @@ test("test_build_args_uses_strict_extension_whitelist_and_no_context_files", asy
       env: cleanEnv({ FAKE_PI_SCENARIO: "two-round" }),
     });
     await runner.start({ cwd: workDir, prompt: "检查边界", waitSeconds: 5 });
+    await runner.start({ cwd: workDir, prompt: "只读边界", readOnly: true, waitSeconds: 5 });
 
-    const [record] = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const records = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const [record, roRecord] = records;
     const argv = record.argv;
+    const roArgv = roRecord.argv;
 
-    // 1. 严格白名单与上下文隔离开关（关闭 prompt templates，保留 skills 自动加载）
-    assert.ok(argv.includes("--no-extensions"));
-    assert.ok(argv.includes("--no-prompt-templates"));
-    assert.ok(argv.includes("--no-context-files"));
-    assert.ok(!argv.includes("--no-skills"));
-    assert.ok(argv.includes("--exclude-tools"));
-    for (const tool of DEFAULT_EXCLUDE_TOOLS) {
-      assert.ok(argv[argv.indexOf("--exclude-tools") + 1].split(",").includes(tool));
+    // 1. 严格白名单与上下文隔离开关（关闭 prompt templates，保留 skills 自动加载，显式激活 +codemode）
+    assert.deepEqual([...WORKER_BUILTIN_EXTENSIONS], ["builtin:mcp", "builtin:codemode"]);
+    assert.ok(!WORKER_BUILTIN_EXTENSIONS.includes("builtin:tool-search"));
+    assert.ok(DEFAULT_EXCLUDE_TOOLS.includes("tool_search"));
+
+    for (const currentArgv of [argv, roArgv]) {
+      assert.ok(currentArgv.includes("--no-extensions"));
+      assert.ok(currentArgv.includes("--no-prompt-templates"));
+      assert.ok(currentArgv.includes("--no-context-files"));
+      assert.ok(!currentArgv.includes("--no-skills"));
+      assert.ok(currentArgv.includes("--exclude-tools"));
+      for (const tool of DEFAULT_EXCLUDE_TOOLS) {
+        assert.ok(currentArgv[currentArgv.indexOf("--exclude-tools") + 1].split(",").includes(tool));
+      }
+      const toolsIdx = currentArgv.indexOf("--tools");
+      assert.notEqual(toolsIdx, -1, "argv must include --tools");
+      assert.equal(currentArgv[toolsIdx + 1], "+codemode");
     }
 
-    // 2. -e 白名单：内置 → pi-dcp（与 pi/settings.json 锁版一致）→ 仓内受管扩展 → worker-ext.ts
+    // 2. -e 白名单：内置/锁定 codemode → pi-dcp（与 pi/settings.json 锁版一致）→ 仓内受管扩展 → worker-ext.ts
     const exts = collectOptionValues(argv, "-e");
-    assert.deepEqual(exts.slice(0, WORKER_BUILTIN_EXTENSIONS.length), [...WORKER_BUILTIN_EXTENSIONS]);
+    assert.deepEqual(exts.slice(0, 2), ["builtin:mcp", CODEMODE_ON_EXTENSION_PATH]);
+    assert.ok(!exts.includes("builtin:codemode"));
+    assert.ok(!exts.includes(CODEMODE_ONLY_EXTENSION_PATH));
+    assert.ok(!exts.includes("builtin:tool-search"));
+
+    const roExts = collectOptionValues(roArgv, "-e");
+    assert.deepEqual(roExts.slice(0, 2), ["builtin:mcp", CODEMODE_ONLY_EXTENSION_PATH]);
+    assert.ok(!roExts.includes("builtin:codemode"));
+    assert.ok(!roExts.includes(CODEMODE_ON_EXTENSION_PATH));
+    assert.ok(!roExts.includes("builtin:tool-search"));
+
     const settings = JSON.parse(readFileSync(resolve(import.meta.dirname, "../pi/settings.json"), "utf8"));
     const dcpSpec = settings.packages.find((p) => typeof p === "string" && p.includes("pi-dcp"));
     assert.ok(dcpSpec, "pi/settings.json 应锁定 pi-dcp 包");
@@ -1372,11 +1396,12 @@ test("test_resolve_worker_extension_args_with_injected_repo_root_skips_missing",
     assert.deepEqual(args, [
       "--no-extensions",
       "-e", "builtin:mcp",
-      "-e", "builtin:codemode",
-      "-e", "builtin:tool-search",
+      "-e", CODEMODE_ON_EXTENSION_PATH,
       "-e", join(dir, "pi", "extensions", "bash-cwd", "bash-cwd.ts"),
       "-e", WORKER_EXTENSION_PATH,
     ]);
+    assert.ok(!args.includes("builtin:codemode"));
+    assert.ok(!args.includes("builtin:tool-search"));
 
     // 写入不含 pi-dcp 的 settings.json 后依旧不注入 pi-dcp
     mkdirSync(join(dir, "pi"), { recursive: true });
@@ -1389,23 +1414,101 @@ test("test_resolve_worker_extension_args_with_injected_repo_root_skips_missing",
       "--no-extensions",
       "-e", "builtin:mcp",
       "-e", CODEMODE_ONLY_EXTENSION_PATH,
-      "-e", "builtin:tool-search",
       "-e", join(dir, "pi", "extensions", "bash-cwd", "bash-cwd.ts"),
       "-e", WORKER_EXTENSION_PATH,
     ]);
     assert.ok(!roArgs.includes("builtin:codemode"));
+    assert.ok(!roArgs.includes(CODEMODE_ON_EXTENSION_PATH));
+    assert.ok(!roArgs.includes("builtin:tool-search"));
 
-    // 显式 readOnly: false 与默认一致，保持 builtin:codemode
+    // 显式 readOnly: false 与默认一致，锁定 codemode-on-ext.ts
     const rwArgs = resolveWorkerExtensionArgs(dir, [], { readOnly: false });
-    assert.ok(rwArgs.includes("builtin:codemode"));
+    assert.ok(rwArgs.includes(CODEMODE_ON_EXTENSION_PATH));
+    assert.ok(!rwArgs.includes("builtin:codemode"));
     assert.ok(!rwArgs.includes(CODEMODE_ONLY_EXTENSION_PATH));
+    assert.ok(!rwArgs.includes("builtin:tool-search"));
 
-    // READONLY_APPEND_PROMPT 应说明 codemode only 与 tools.read / tools.bash
+    // READONLY_APPEND_PROMPT 应说明 codemode only 与 tools.read / tools.bash，且不含 tool_search
     assert.ok(READONLY_APPEND_PROMPT.includes("codemode only"));
     assert.ok(READONLY_APPEND_PROMPT.includes("tools.read"));
     assert.ok(READONLY_APPEND_PROMPT.includes("tools.bash"));
+    assert.ok(!READONLY_APPEND_PROMPT.includes("tool_search"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function resolveGlobalPiPackageDir() {
+  const candidates = [];
+  if (process.env.PI_PACKAGE_DIR) {
+    candidates.push(process.env.PI_PACKAGE_DIR);
+  }
+  candidates.push("/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent");
+  try {
+    const npmRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+    if (npmRoot) {
+      candidates.push(join(npmRoot, "@earendil-works", "pi-coding-agent"));
+    }
+  } catch {
+    // ignore missing npm
+  }
+  return candidates.find((dir) => existsSync(join(dir, "dist", "index.js")));
+}
+
+test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) => {
+  const piPkgDir = resolveGlobalPiPackageDir();
+  if (!piPkgDir) {
+    t.skip("未找到全局 @earendil-works/pi-coding-agent 安装目录");
+    return;
+  }
+
+  const { discoverAndLoadExtensions } = await import(pathToFileURL(join(piPkgDir, "dist", "index.js")).href);
+  const isolatedDir = realpathSync(mkdtempSync(join(tmpdir(), "pi-worker-codemode-lock-")));
+  try {
+    const readTool = {
+      name: "read",
+      description: "Read file contents.",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    };
+    const mcpTool = {
+      name: "mcp__demo__ping",
+      description: "Ping demo server.",
+      parameters: { type: "object", properties: {} },
+    };
+    const loadout = {
+      declared: [readTool, mcpTool],
+      callable: [readTool, mcpTool],
+      getExposure: (name) => (name === "read" ? "direct" : "codemode"),
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    };
+
+    // 1. codemode-on-ext.ts：即使 settings 返回相反的 mode="only"，prepareLoadout 仍锁定 on（不隐藏 direct 工具）
+    const loadedOn = await discoverAndLoadExtensions([CODEMODE_ON_EXTENSION_PATH], isolatedDir, isolatedDir);
+    assert.deepEqual(loadedOn.errors, []);
+    assert.equal(loadedOn.extensions.length, 1);
+    loadedOn.runtime.getSettings = () => ({ codemode: { mode: "only", inlineBudget: 9999 } });
+    const onDef = loadedOn.extensions[0].tools.get("codemode")?.definition;
+    assert.ok(onDef && typeof onDef.prepareLoadout === "function");
+    const onResult = onDef.prepareLoadout(loadout);
+    assert.deepEqual(onResult.hiddenDeclarations, []);
+    assert.ok(onResult.descriptions.read?.includes("Codemode:"));
+    assert.ok(onResult.descriptions.codemode?.includes("mcp__demo__ping"));
+
+    // 2. codemode-only-ext.ts：即使 settings 返回相反的 mode="on"，prepareLoadout 仍锁定 only（隐藏 direct 工具）
+    const loadedOnly = await discoverAndLoadExtensions([CODEMODE_ONLY_EXTENSION_PATH], isolatedDir, isolatedDir);
+    assert.deepEqual(loadedOnly.errors, []);
+    assert.equal(loadedOnly.extensions.length, 1);
+    loadedOnly.runtime.getSettings = () => ({ codemode: { mode: "on", inlineBudget: 100 } });
+    const onlyDef = loadedOnly.extensions[0].tools.get("codemode")?.definition;
+    assert.ok(onlyDef && typeof onlyDef.prepareLoadout === "function");
+    const onlyResult = onlyDef.prepareLoadout(loadout);
+    assert.deepEqual(onlyResult.hiddenDeclarations, ["read"]);
+    assert.equal(onlyResult.descriptions.read, undefined);
+    assert.ok(onlyResult.descriptions.codemode?.includes("read"));
+    assert.ok(onlyResult.descriptions.codemode?.includes("mcp__demo__ping"));
+  } finally {
+    rmSync(isolatedDir, { recursive: true, force: true });
   }
 });
 
