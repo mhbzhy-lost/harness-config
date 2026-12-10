@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import type { Diagnostic } from "./diagnostics.ts";
+import { attachDiagnosticReporter, registerPluginMcpServers } from "./exposure-policy.ts";
 import { discoverPlugins } from "./manifest.ts";
 
 export default async function agentPlugins(pi: ExtensionAPI): Promise<void> {
@@ -30,26 +30,12 @@ export default async function agentPlugins(pi: ExtensionAPI): Promise<void> {
 		});
 	}
 
-	for (const server of plugins.flatMap((plugin) => plugin.servers)) {
-		try {
-			pi.registerMcpServer(server.name, server.config);
-		} catch (error) {
-			diagnostics.push({ severity: "error", message: `注册 MCP server ${server.name} 失败: ${(error as Error).message}` });
-		}
-	}
+	registerPluginMcpServers(pi, plugins, diagnostics, { env: process.env });
 
 	const skillPaths = plugins.flatMap((plugin) => plugin.skills);
 	if (skillPaths.length > 0) {
 		pi.on("resources_discover", () => ({ skillPaths }));
 	}
 
-	const errors: Diagnostic[] = diagnostics.filter((diagnostic) => diagnostic.severity === "error");
-	if (errors.length === 0) return;
-	pi.on("session_start", (_event, ctx) => {
-		const detail = errors.slice(0, 3).map((item) => item.message).join("；");
-		const summary = `Agent Plugins: ${errors.length} 个问题。${detail}`;
-		// §11.3 SHOULD report：UI 走通知，headless/RPC 走 stderr，避免静默失败。
-		if (ctx.hasUI) ctx.ui.notify(summary, "warning");
-		else process.stderr.write(`${summary}\n`);
-	});
+	attachDiagnosticReporter(pi, diagnostics);
 }
