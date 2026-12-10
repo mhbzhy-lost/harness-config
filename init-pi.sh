@@ -279,7 +279,11 @@ def merge_packages(base_list, template_list):
                 break
             existing_src = existing_item.get("source") if isinstance(existing_item, dict) else existing_item
             if pkg_id and package_identity(existing_src) == pkg_id:
-                if isinstance(existing_item, dict) and isinstance(src, str):
+                if isinstance(existing_item, dict) and isinstance(item, dict):
+                    updated_item = dict(existing_item)
+                    updated_item.update(copy.deepcopy(item))
+                    out[i] = updated_item
+                elif isinstance(existing_item, dict) and isinstance(src, str):
                     updated_item = dict(existing_item)
                     updated_item["source"] = src
                     out[i] = updated_item

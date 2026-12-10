@@ -42,12 +42,13 @@ class PiSyncTest(unittest.TestCase):
         self.assertEqual(data.get("defaultTools"), ["+codemode"])
         pkgs = data.get("packages")
         self.assertIsInstance(pkgs, list)
-        self.assertIn("npm:@arhen/pi-core-ask@1.1.0", pkgs)
+        self.assertIn({"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []}, pkgs)
         self.assertIn("git:github.com/mhbzhy-lost/pi-dcp@v1.0.1", pkgs)
         for pkg in pkgs:
-            self.assertIsInstance(pkg, str)
+            src = pkg.get("source") if isinstance(pkg, dict) else pkg
+            self.assertIsInstance(src, str)
             self.assertTrue(
-                pkg.startswith(("npm:", "git:")),
+                src.startswith(("npm:", "git:")),
                 msg=f"模板 packages 只应包含跨机 npm:/git: 声明: {pkg}",
             )
         self.assertNotIn("pi-subagents", settings_path.read_text(encoding="utf-8"), msg="pi-subagents 只能经 launcher 注入交互式会话，不得写入全局模板（pi-worker 会加载）")
@@ -176,6 +177,39 @@ class PiSyncTest(unittest.TestCase):
             self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["defaultTools"], ["+custom_tool", "+codemode"])
             self.assertEqual(len(list(agent_dir.glob("settings.json.bak.*"))), 1)
 
+    def test_init_pi_upgrades_core_ask_package_filter_for_string_and_dict_entries(self) -> None:
+        """已有本机配置中 @arhen/pi-core-ask 无论为裸字符串还是 dict，重跑 init-pi.sh 均须补齐 extensions: [] 过滤以避免重复注册冲突。"""
+        for existing_entry, expected_entry in (
+            (
+                "npm:@arhen/pi-core-ask@1.1.0",
+                {"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []},
+            ),
+            (
+                {"source": "npm:@arhen/pi-core-ask@1.0.0", "skills": []},
+                {"source": "npm:@arhen/pi-core-ask@1.1.0", "skills": [], "extensions": []},
+            ),
+        ):
+            with self.subTest(existing=existing_entry), tempfile.TemporaryDirectory() as tmp:
+                agent_dir = Path(tmp) / "pi-agent"
+                agent_dir.mkdir(parents=True)
+                plugins_dir = Path(tmp) / "plugins"
+                shell_rc = Path(tmp) / ".zshrc"
+                shell_rc.write_text("# existing zshrc\n", encoding="utf-8")
+                settings_path = agent_dir / "settings.json"
+                settings_path.write_text(json.dumps({"packages": [existing_entry]}), encoding="utf-8")
+                env = os.environ.copy()
+                env["PI_AGENT_DIR"] = str(agent_dir)
+                env["PI_PLUGINS_DIR"] = str(plugins_dir)
+                env["PI_SHELL_RC"] = str(shell_rc)
+                env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
+                env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+                env["PI_SKIP_INSTALL"] = "1"
+
+                res = subprocess.run(["bash", str(ROOT / "init-pi.sh")], cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                merged = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertIn(expected_entry, merged["packages"])
+
     def test_init_pi_sync_preserves_existing_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             agent_dir = Path(tmp) / "pi-agent"
@@ -232,7 +266,7 @@ class PiSyncTest(unittest.TestCase):
                 [
                     "../../.r2c/integrations/pi-adapter",
                     "git:github.com/mhbzhy-lost/pi-dcp@v1.0.1",
-                    "npm:@arhen/pi-core-ask@1.1.0",
+                    {"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []},
                 ],
             )
             self.assertEqual(merged["defaultProvider"], "openai")

@@ -29,17 +29,26 @@ function pickNonEmpty(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function expandTilde(input: string): string {
+  if (input === "~") return homedir();
+  if (input.startsWith("~/") || input.startsWith("~\\")) {
+    return join(homedir(), input.slice(2));
+  }
+  return input;
+}
+
 /**
  * 解析已安装 `@arhen/pi-core-ask` 包目录：
  * 优先级为显式 `agentDir` > `env.PI_CODING_AGENT_DIR` > `getDefaultAgentDir()` > `~/.pi/agent`。
  */
 export function resolveCoreAskPackageDir(options: ResolveCoreAskPackageDirOptions = {}): string {
   const env = options.env ?? process.env;
-  const baseDir =
+  const baseDir = expandTilde(
     pickNonEmpty(options.agentDir) ??
-    pickNonEmpty(env.PI_CODING_AGENT_DIR) ??
-    pickNonEmpty(options.getDefaultAgentDir?.()) ??
-    join(homedir(), ".pi", "agent");
+      pickNonEmpty(env.PI_CODING_AGENT_DIR) ??
+      pickNonEmpty(options.getDefaultAgentDir?.()) ??
+      join(homedir(), ".pi", "agent"),
+  );
   return join(baseDir, "npm", "node_modules", "@arhen", "pi-core-ask");
 }
 

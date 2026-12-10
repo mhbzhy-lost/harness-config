@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -53,6 +53,12 @@ test("resolveCoreAskPackageDir: 按显式 agentDir > PI_CODING_AGENT_DIR > getDe
 
   const fromFallback = resolveCoreAskPackageDir({ env: { PI_CODING_AGENT_DIR: "   " } });
   assert.equal(fromFallback, join(homedir(), ".pi", "agent", "npm", "node_modules", "@arhen", "pi-core-ask"));
+
+  const fromTildeEnv = resolveCoreAskPackageDir({ env: { PI_CODING_AGENT_DIR: "~/.pi/custom-agent" } });
+  assert.equal(fromTildeEnv, join(homedir(), ".pi", "custom-agent", "npm", "node_modules", "@arhen", "pi-core-ask"));
+
+  const fromBareTilde = resolveCoreAskPackageDir({ agentDir: "~", env: {} });
+  assert.equal(fromBareTilde, join(homedir(), "npm", "node_modules", "@arhen", "pi-core-ask"));
 });
 
 test("registerAskUserQuestionModelOnly: 强制设为 model-only 并透传完整定义，缺失或异常时安全返回 false", async () => {
@@ -265,5 +271,68 @@ test("createAskUserQuestionExtension: 集成加载本机真实 @arhen/pi-core-as
     } else {
       process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     }
+  }
+});
+
+test("DefaultResourceLoader: 结合 pi/settings.json 的 packages 过滤加载 ask-user-question.ts 零冲突且为 model-only", async (t) => {
+  const piEntry = resolveGlobalPiCodingAgentEntry();
+  const realAgentDir = join(homedir(), ".pi", "agent");
+  const realNpmDir = join(realAgentDir, "npm");
+  const realPkgDir = join(realNpmDir, "node_modules", "@arhen", "pi-core-ask");
+  if (!piEntry || !existsSync(realPkgDir)) {
+    t.skip("本机未同时安装全局 @earendil-works/pi-coding-agent 与 @arhen/pi-core-ask");
+    return;
+  }
+
+  const { DefaultResourceLoader } = await import(pathToFileURL(piEntry).href);
+  const template = JSON.parse(readFileSync(join(process.cwd(), "pi", "settings.json"), "utf8"));
+  const askPkgEntry = template.packages.find((pkg) => {
+    const src = typeof pkg === "string" ? pkg : pkg?.source;
+    return typeof src === "string" && src.includes("@arhen/pi-core-ask");
+  });
+  assert.ok(askPkgEntry, "pi/settings.json 应包含 @arhen/pi-core-ask 包声明");
+
+  const tmp = mkdtempSync(join(tmpdir(), "ask-resource-loader-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const fakeAgentDir = join(tmp, "agent");
+    const fakeCwd = join(tmp, "work");
+    mkdirSync(fakeAgentDir, { recursive: true });
+    mkdirSync(fakeCwd, { recursive: true });
+    symlinkSync(realNpmDir, join(fakeAgentDir, "npm"));
+    writeFileSync(
+      join(fakeAgentDir, "settings.json"),
+      JSON.stringify({
+        packages: [askPkgEntry],
+        extensions: [join(process.cwd(), "pi", "extensions", "ask-user-question", "ask-user-question.ts")],
+      }),
+      "utf8",
+    );
+    process.env.PI_CODING_AGENT_DIR = fakeAgentDir;
+
+    const loader = new DefaultResourceLoader({
+      cwd: fakeCwd,
+      agentDir: fakeAgentDir,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await loader.reload();
+    const extResult = loader.getExtensions();
+    assert.deepEqual(extResult.errors, [], `不应触发同名工具冲突错误: ${JSON.stringify(extResult.errors)}`);
+    const askTools = extResult.extensions
+      .map((ext) => ext.tools.get(ASK_USER_QUESTION_TOOL_NAME)?.definition)
+      .filter(Boolean);
+    assert.equal(askTools.length, 1, "ask_user_question 只能注册一次");
+    assert.equal(askTools[0].exposure, "model-only");
+    assert.equal(askTools[0].executionMode, "sequential");
+  } finally {
+    if (prevAgentDir === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
