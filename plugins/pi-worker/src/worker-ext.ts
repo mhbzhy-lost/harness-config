@@ -24,6 +24,7 @@ export interface PiToolDefLike {
   name: string;
   label: string;
   description: string;
+  exposure?: "direct" | "codemode" | "deferred" | "model-only";
   parameters: Record<string, unknown>;
   execute: (
     toolCallId: string,
@@ -176,6 +177,7 @@ export function registerPiWorkerExtension(
     label: "worker_ask_parent",
     description:
       "遇到无法自行拍板的需求、架构或权限歧义时调用本工具挂起任务，向父代理提问并等待父代理续跑回复。调用前优先对已闭合探索段执行尾部 compress。",
+    exposure: "model-only",
     parameters: {
       type: "object",
       properties: {
@@ -223,6 +225,7 @@ export function registerPiWorkerExtension(
     name: "worker_report_blocked",
     label: "worker_report_blocked",
     description: "遇到缺少凭据、环境故障或无法绕过的外部阻塞时调用本工具上报并结束当前轮次。",
+    exposure: "model-only",
     parameters: {
       type: "object",
       properties: {
@@ -266,6 +269,7 @@ export function registerPiWorkerExtension(
     name: "worker_finish",
     label: "worker_finish",
     description: "完成委派任务并跑通验收命令后调用本工具提交结构化最终摘要与已验证命令列表。",
+    exposure: "model-only",
     parameters: {
       type: "object",
       properties: {

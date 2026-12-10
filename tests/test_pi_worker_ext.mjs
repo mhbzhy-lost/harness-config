@@ -63,6 +63,9 @@ test("test_worker_ask_parent_writes_outcome_returns_tool_result_then_aborts_on_t
     assert.ok(mockPi.tools.has("worker_ask_parent"));
     assert.ok(mockPi.tools.has("worker_report_blocked"));
     assert.ok(mockPi.tools.has("worker_finish"));
+    assert.equal(mockPi.tools.get("worker_ask_parent")?.exposure, "model-only");
+    assert.equal(mockPi.tools.get("worker_report_blocked")?.exposure, "model-only");
+    assert.equal(mockPi.tools.get("worker_finish")?.exposure, "model-only");
 
     let abortCalls = 0;
     const ctx = { abort: () => { abortCalls += 1; } };

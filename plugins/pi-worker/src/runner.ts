@@ -56,8 +56,8 @@ export const DEFAULT_EXCLUDE_TOOLS = [
   "bash_async_status",
 ] as const;
 export const READONLY_EXCLUDE_TOOLS = ["write", "edit"] as const;
-const READONLY_APPEND_PROMPT =
-  "7. 当前为只读模式（readOnly=true）：write 与 edit 工具已禁用，严禁通过 bash 创建、修改或删除项目源码/配置文件（测试或构建命令产生的正常临时产物除外）。";
+export const READONLY_APPEND_PROMPT =
+  "8. 当前为只读模式（readOnly=true）：write 与 edit 工具已禁用，严禁通过 bash 创建、修改或删除项目源码/配置文件（测试或构建命令产生的正常临时产物除外）；且已启用 codemode only 模式（除顶层控制面工具 worker_* / compress / tool_search 外，读取文件与命令检索均通过 codemode 调用 tools.read / tools.bash 批量执行）。";
 
 /** 子进程允许加载的 Pi 内置扩展白名单（不含 llama.cpp） */
 export const WORKER_BUILTIN_EXTENSIONS = ["builtin:mcp", "builtin:codemode", "builtin:tool-search"] as const;
@@ -74,6 +74,7 @@ export const WORKER_MANAGED_EXTENSIONS = [
 const WORKER_DCP_PACKAGE_NAME = "pi-dcp";
 
 export const WORKER_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "worker-ext.ts");
+export const CODEMODE_ONLY_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "codemode-only-ext.ts");
 
 /** 从 `pi/settings.json` 的 `packages` 中查找 pi-dcp 锁版条目（单一事实源） */
 function findDcpPackageSpec(repoRoot: string): string | undefined {
@@ -96,6 +97,7 @@ function findDcpPackageSpec(repoRoot: string): string | undefined {
 export function resolveWorkerExtensionArgs(
   repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../.."),
   workerModeExtensions: readonly string[] = [],
+  options: { readOnly?: boolean } = {},
 ): string[] {
   const args: string[] = ["--no-extensions"];
   const added = new Set<string>();
@@ -104,7 +106,13 @@ export function resolveWorkerExtensionArgs(
     added.add(spec);
     args.push("-e", spec);
   };
-  for (const builtin of WORKER_BUILTIN_EXTENSIONS) addExt(builtin);
+  for (const builtin of WORKER_BUILTIN_EXTENSIONS) {
+    if (options.readOnly === true && builtin === "builtin:codemode") {
+      addExt(CODEMODE_ONLY_EXTENSION_PATH);
+      continue;
+    }
+    addExt(builtin);
+  }
   const dcpSpec = findDcpPackageSpec(repoRoot);
   if (dcpSpec) addExt(dcpSpec);
   for (const name of WORKER_MANAGED_EXTENSIONS) {
@@ -668,7 +676,7 @@ export class PiWorkerRunner {
       "--print",
       "--session-dir", record.sessionDir,
       "--session-id", record.taskId,
-      ...resolveWorkerExtensionArgs(this.repoRoot, workerModeExtensions),
+      ...resolveWorkerExtensionArgs(this.repoRoot, workerModeExtensions, { readOnly: record.readOnly }),
       "--exclude-tools", record.excludeTools.join(","),
       "--no-prompt-templates",
       "--no-context-files",

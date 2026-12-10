@@ -59,7 +59,7 @@ Pi 本身原生支持多 provider，子代理编排一律直接使用原生 `pi-
 
 ## Pi 工具、异步命令与上下文管理
 
-- **搜索与补丁**：Pi bash 子进程 `PATH` 默认前置 `~/.pi/agent/bin/`（含 `fd` / `rg` / `apply_patch`）：优先用内置 `find`/`grep` 或 `fd`/`rg`；需一次表达多文件结构化增删改时，可用 `apply_patch` 经 stdin 提交完整 `*** Begin Patch ... *** End Patch` 补丁。
+- **搜索与补丁**：Pi bash 子进程 `PATH` 默认前置 `~/.pi/agent/bin/`（含 `fd` / `rg` / `apply_patch`）：优先用 `fd`/`rg`（经 `bash` 或 `codemode`）；需一次表达多文件结构化增删改时，可用 `apply_patch` 经 stdin 提交完整 `*** Begin Patch ... *** End Patch` 补丁。
 - **异步命令与禁止 `sleep`**：**禁止执行 `sleep` 命令**（同步 `bash` 中的 `sleep` 会被 `security-gates` 机械拦截）。测试套件、构建、类型检查或网络请求等长耗时单命令用 `bash_async`，拿到启动回执后继续无冲突工作或结束当前回合等待完成回执；仅当需要隔离大段输出噪声或多路并行调研分析时才交由 `subagent`（`scout`）。
 - **结构化提问（`ask_user_question`）**：需求存在关键分歧、方案取舍、计划实施选型或审查选模型时，将相关问题合并在一次 `ask_user_question` 中提出，避免连续多轮堆叠追问。
 - **批处理与上下文折叠**：多个独立工具调用或大输出过滤优先用 `codemode`（`Promise.allSettled`）一次完成；当一个完整探索或实施阶段已经闭环且原始工具输出不再需要逐字引用时，适时调用 `compress` 折叠历史，保持主会话上下文精炼。

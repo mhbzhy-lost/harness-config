@@ -39,7 +39,7 @@ class PiSyncTest(unittest.TestCase):
         data = json.loads(settings_path.read_text(encoding="utf-8"))
         self.assertEqual(data.get("hideThinkingBlock"), True)
         self.assertEqual(data.get("cacheWarming"), "streaming")
-        self.assertIsInstance(data.get("defaultTools"), list)
+        self.assertEqual(data.get("defaultTools"), ["+codemode", "+tool_search"])
         pkgs = data.get("packages")
         self.assertIsInstance(pkgs, list)
         self.assertIn("npm:@arhen/pi-core-ask@1.1.0", pkgs)

@@ -19,6 +19,8 @@ import {
   MAX_TITLE_CHARS,
   PiWorkerRunner,
   READONLY_EXCLUDE_TOOLS,
+  CODEMODE_ONLY_EXTENSION_PATH,
+  READONLY_APPEND_PROMPT,
   WORKER_BUILTIN_EXTENSIONS,
   WORKER_EXTENSION_PATH,
   WORKER_MANAGED_EXTENSIONS,
@@ -1380,6 +1382,28 @@ test("test_resolve_worker_extension_args_with_injected_repo_root_skips_missing",
     mkdirSync(join(dir, "pi"), { recursive: true });
     writeFileSync(join(dir, "pi", "settings.json"), JSON.stringify({ packages: ["npm:other@1.0.0"] }), "utf8");
     assert.ok(!resolveWorkerExtensionArgs(dir).some((a) => a.includes("pi-dcp")));
+
+    // 只读模式：将 builtin:codemode 替换为 codemode-only-ext.ts，不重复注入
+    const roArgs = resolveWorkerExtensionArgs(dir, [], { readOnly: true });
+    assert.deepEqual(roArgs, [
+      "--no-extensions",
+      "-e", "builtin:mcp",
+      "-e", CODEMODE_ONLY_EXTENSION_PATH,
+      "-e", "builtin:tool-search",
+      "-e", join(dir, "pi", "extensions", "bash-cwd", "bash-cwd.ts"),
+      "-e", WORKER_EXTENSION_PATH,
+    ]);
+    assert.ok(!roArgs.includes("builtin:codemode"));
+
+    // 显式 readOnly: false 与默认一致，保持 builtin:codemode
+    const rwArgs = resolveWorkerExtensionArgs(dir, [], { readOnly: false });
+    assert.ok(rwArgs.includes("builtin:codemode"));
+    assert.ok(!rwArgs.includes(CODEMODE_ONLY_EXTENSION_PATH));
+
+    // READONLY_APPEND_PROMPT 应说明 codemode only 与 tools.read / tools.bash
+    assert.ok(READONLY_APPEND_PROMPT.includes("codemode only"));
+    assert.ok(READONLY_APPEND_PROMPT.includes("tools.read"));
+    assert.ok(READONLY_APPEND_PROMPT.includes("tools.bash"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

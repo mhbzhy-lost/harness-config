@@ -24,6 +24,8 @@ test("test_protocol_prompt_is_static_and_mentions_worker_tools", () => {
   assert.match(PROTOCOL_APPEND_PROMPT, /worker_finish.*跳过 compress/);
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("bash"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("bash_async"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("codemode"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("Promise.allSettled"));
 });
 
 test("test_outcome_file_roundtrip_permissions_and_corrupt_handling", () => {
