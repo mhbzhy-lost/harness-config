@@ -2,8 +2,7 @@
   "hideThinkingBlock": true,
   "cacheWarming": "streaming",
   "defaultTools": [
-    "+codemode",
-    "+tool_search"
+    "+codemode"
   ],
   "packages": [
     "npm:@arhen/pi-core-ask@1.1.0",

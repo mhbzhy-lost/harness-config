@@ -39,7 +39,7 @@ class PiSyncTest(unittest.TestCase):
         data = json.loads(settings_path.read_text(encoding="utf-8"))
         self.assertEqual(data.get("hideThinkingBlock"), True)
         self.assertEqual(data.get("cacheWarming"), "streaming")
-        self.assertEqual(data.get("defaultTools"), ["+codemode", "+tool_search"])
+        self.assertEqual(data.get("defaultTools"), ["+codemode"])
         pkgs = data.get("packages")
         self.assertIsInstance(pkgs, list)
         self.assertIn("npm:@arhen/pi-core-ask@1.1.0", pkgs)
@@ -144,6 +144,37 @@ class PiSyncTest(unittest.TestCase):
             self.assertLess(exts.index(cliproxyapi), exts.index(str(ROOT / "pi/extensions/ask-user-question/ask-user-question.ts")))
             self.assertFalse((ROOT / "pi/extensions/openai-proxy").exists(), msg="openai-proxy 目录应已从仓内移除")
             self.assertFalse((ROOT / "pi/openai-proxy.example.json").exists())
+
+    def test_init_pi_retires_tool_search_from_default_tools(self) -> None:
+        """已退役的 +tool_search 须在重跑 init-pi.sh 时从本机 defaultTools 剔除，同时保留自定义项并保持幂等。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp) / "pi-agent"
+            agent_dir.mkdir(parents=True)
+            plugins_dir = Path(tmp) / "plugins"
+            shell_rc = Path(tmp) / ".zshrc"
+            shell_rc.write_text("# existing zshrc\n", encoding="utf-8")
+            settings_path = agent_dir / "settings.json"
+            settings_path.write_text(json.dumps({
+                "defaultTools": ["+custom_tool", "+tool_search", "+codemode"],
+            }), encoding="utf-8")
+            env = os.environ.copy()
+            env["PI_AGENT_DIR"] = str(agent_dir)
+            env["PI_PLUGINS_DIR"] = str(plugins_dir)
+            env["PI_SHELL_RC"] = str(shell_rc)
+            env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
+            env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
+
+            first = subprocess.run(["bash", str(ROOT / "init-pi.sh")], cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+            self.assertEqual(first.returncode, 0, msg=f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}")
+            merged = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["defaultTools"], ["+custom_tool", "+codemode"])
+            self.assertEqual(len(list(agent_dir.glob("settings.json.bak.*"))), 1)
+
+            second = subprocess.run(["bash", str(ROOT / "init-pi.sh")], cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+            self.assertEqual(second.returncode, 0, msg=f"stdout:\n{second.stdout}\nstderr:\n{second.stderr}")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["defaultTools"], ["+custom_tool", "+codemode"])
+            self.assertEqual(len(list(agent_dir.glob("settings.json.bak.*"))), 1)
 
     def test_init_pi_sync_preserves_existing_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -191,6 +191,9 @@ RETIRED_EXTENSIONS = [
     "openai-proxy",
 ]
 
+# 已退役的默认工具：重跑脚本时从本机 defaultTools 剔除，同时保留用户自定义条目
+RETIRED_DEFAULT_TOOLS = ["+tool_search"]
+
 managed_entries = []
 managed_suffixes = []
 for name in MANAGED_EXTENSIONS:
@@ -298,7 +301,10 @@ def merge(base, override):
     out = dict(base)
     for k, v in override.items():
         if k == "defaultTools" and isinstance(v, list):
-            current = list(out.get(k)) if isinstance(out.get(k), list) else []
+            current = [
+                item for item in (out.get(k) if isinstance(out.get(k), list) else [])
+                if item not in RETIRED_DEFAULT_TOOLS
+            ]
             for item in v:
                 if item not in current:
                     current.append(item)
