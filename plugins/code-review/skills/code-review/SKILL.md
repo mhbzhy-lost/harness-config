@@ -209,8 +209,8 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 硬性约束：严禁修改任何文件、严禁 git 写操作、严禁向用户提问；只通过 code-review 插件的工具工作，需要核对源码时只用只读命令。
 
 ## 工具调用方式（MCP 优先，无 MCP 回退 CLI）
-- 优先用宿主暴露的 code_review_* MCP 工具（工具全名以宿主 tools 列表为准）。在支持延迟加载 MCP 工具的宿主（如 Pi / pi-worker）中先调 tool_search("code_review") 加载工具；确认 tools 列表里确实没有 code_review_* 后再回退 CLI。
-- 若 tools 列表里没有 code_review_*，改用薄 CLI（与 MCP 共享同一台账与锁，参数完全相同）：
+- 优先用宿主暴露的 code_review_* MCP 工具（工具全名以宿主 tools 列表为准）。在 Pi / pi-worker 中 `code-review` 以 `codemode` 暴露，直接通过 `codemode` 脚本调用 `tools.mcp__code_review__code_review__code_review_*`（可先 `await describeNamespace("code-review__code-review")` 确认完整签名）；确认宿主既无顶层 `code_review_*` 也无法经 `codemode` 触达后再回退 CLI。
+- 若无法通过 MCP 或 `codemode` 触达 `code_review_*`，改用薄 CLI（与 MCP 共享同一台账与锁，参数完全相同；AGY 用 `~/.gemini/config/plugins/code-review/src/cli.ts`，Pi/Qwen 用 `~/.agents/plugins/code-review/src/cli.ts`）：
   node ~/.gemini/config/plugins/code-review/src/cli.ts <inventory|slice|blast-radius|ledger> --json '<参数 JSON>'
   例：node ~/.gemini/config/plugins/code-review/src/cli.ts slice --json '{"reviewId": "{{REVIEW_ID}}", "sliceIds": ["slice-1", "slice-2"], "shuffleSeed": {{SHUFFLE_SEED}}}'
   成功时 stdout 即结果（切片 / 影响面 / 报告为 Markdown），失败时 stderr 给出原因且退出 1；--help 查看别名。不得因无 MCP 而改由主 Agent 中继。
@@ -241,7 +241,7 @@ Server 名 `code-review`。下文统一写短名 `code_review_*`；宿主暴露�
 你是代码审查的独立只读 Verifier，voterId={{VOTER_ID}}（与所有 Detector 不同）。硬性约束：严禁修改任何文件；只通过 code-review 插件的工具工作；需要核对源码时只用只读命令；不向用户提问。
 
 ## 工具调用方式（MCP 优先，无 MCP 回退 CLI）
-- 优先用宿主暴露的 code_review_* MCP 工具；在支持延迟加载 MCP 工具的宿主（如 Pi / pi-worker）中先调 tool_search("code_review") 加载工具；确认无 code_review_* 后再回退薄 CLI（与 MCP 共享同一台账与锁）：
+- 优先用宿主暴露的 code_review_* MCP 工具；在 Pi / pi-worker 中 `code-review` 以 `codemode` 暴露，直接通过 `codemode` 脚本调用 `tools.mcp__code_review__code_review__code_review_ledger`（可先 `await describeNamespace("code-review__code-review")` 确认签名）。确认既无顶层 `code_review_*` 也无法经 `codemode` 触达后再回退薄 CLI（与 MCP 共享同一台账与锁；AGY 用 `~/.gemini/config/plugins/code-review/src/cli.ts`，Pi/Qwen 用 `~/.agents/plugins/code-review/src/cli.ts`）：
   node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "get_findings", "reviewId": "{{REVIEW_ID}}", "status": "unverified"}'  # 第一步：紧凑索引（hasMore 时按 offset / limit 翻页）
   node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "get_findings", "reviewId": "{{REVIEW_ID}}", "findingIds": ["F-...", "F-..."], "includeDetails": true}'  # 第二步：按需每批 4..6 条取完整详情
   node ~/.gemini/config/plugins/code-review/src/cli.ts ledger --json '{"action": "record_votes", "reviewId": "{{REVIEW_ID}}", "voterId": "{{VOTER_ID}}", "votes": [{"findingId": "F-...", "lens": "REACHABILITY", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "IMPACT", "verdict": "TRUE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 3}, "rationale": "..."}, {"findingId": "F-...", "lens": "DEFENSES", "verdict": "FALSE_POSITIVE", "decisiveLocation": {"file": "src/a.ts", "line": 7}, "rationale": "..."}]}'
