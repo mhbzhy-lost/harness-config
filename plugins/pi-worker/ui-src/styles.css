@@ -567,6 +567,66 @@ html, body, #root {
   gap: 8px;
 }
 
+/* ───────── 嵌套工具调用：父卡子调用徽章 / 构成汇总 / 树形子调用列表 ───────── */
+
+/* 父卡标题行徽章：子调用运行中 M/N（否则 ×N），存在失败子调用时附加「· K 错」 */
+.tool-children-badge {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+  background: var(--color-background-tertiary, rgba(127, 127, 127, 0.18));
+  color: var(--color-text-secondary, #57606a);
+}
+
+.tool-children-badge.is-running {
+  background: var(--color-background-info, rgba(9, 105, 218, 0.14));
+  color: var(--color-text-info, #0969da);
+}
+
+.tool-children-badge.is-error {
+  background: var(--color-background-danger, rgba(207, 34, 46, 0.15));
+  color: var(--color-text-danger, #cf222e);
+}
+
+/* 父卡折叠态的子工具构成汇总（如「子调用 bash ×16, read ×2」），展开后由子调用列表取代 */
+.tool-children-summary {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tool-children-composition {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 顶层孤儿嵌套卡（父卡不在事件窗口）标题前的轻量层级标示 */
+.tool-orphan-mark {
+  color: var(--color-text-secondary, #57606a);
+  font-weight: 600;
+}
+
+/* 展开父卡：子调用列表以左侧树形竖线 + 缩进区分层级 */
+.tool-children {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+  padding-left: 10px;
+  border-left: 2px solid var(--color-border-primary, rgba(127, 127, 127, 0.35));
+}
+
+/* 嵌套子卡：弱化背景与更紧凑的内边距，与顶层卡区分 */
+.ev.ev-nested {
+  padding: 4px 8px;
+  background: var(--color-background-secondary, rgba(127, 127, 127, 0.04));
+  border-left-width: 2px;
+}
+
 .copy-btn {
   padding: 2px 7px;
   border-radius: 4px;

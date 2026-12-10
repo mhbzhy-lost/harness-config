@@ -14,6 +14,30 @@ export interface TimelineEventLike {
   timestamp: string;
 }
 
+/**
+ * 工具调用卡：同一 round 内按 toolCallId 合并 tool_start + tool_end。
+ * 嵌套子调用（toolCallId 形如 `<parentToolCallId>/<n>`，典型为 codemode 内部并发扇出的
+ * tools.bash / tools.read）归组到父卡的 children 中，不再出现在顶层列表。
+ */
+export interface ToolTimelineItem {
+  type: "tool";
+  key: string;
+  round: number;
+  toolCallId?: string;
+  /** 嵌套子调用：由形如 `<parentToolCallId>/<n>` 的 toolCallId 解析出的父调用 id */
+  parentToolCallId?: string;
+  /** 归组到本卡下的嵌套子调用（按开始顺序）；支持多层嵌套 */
+  children?: ToolTimelineItem[];
+  toolName: string;
+  input?: string;
+  inputPreview?: string;
+  output?: string;
+  status: "running" | "done" | "error" | "interrupted";
+  durationMs?: number;
+  startedAt: string;
+  endedAt?: string;
+}
+
 export type TimelineItem =
   | {
       type: "round";
@@ -43,20 +67,7 @@ export type TimelineItem =
       isStreaming: boolean;
       timestamp: string;
     }
-  | {
-      type: "tool";
-      key: string;
-      round: number;
-      toolCallId?: string;
-      toolName: string;
-      input?: string;
-      inputPreview?: string;
-      output?: string;
-      status: "running" | "done" | "error" | "interrupted";
-      durationMs?: number;
-      startedAt: string;
-      endedAt?: string;
-    }
+  | ToolTimelineItem
   | {
       type: "event";
       key: string;
@@ -72,7 +83,18 @@ const EXPANDABLE_DETAIL_MIN_CHARS = 100;
 const DEFAULT_PREVIEW_MAX_CHARS = 96;
 
 /**
- * 进度流事件图标。
+ * 解析嵌套子调用的父 toolCallId：
+ * 仅当 toolCallId 含有 `/` 且首尾均非空（`slash > 0 && slash < toolCallId.length - 1`）时，
+ * 取最后一个 `/` 之前的前缀作为 parentToolCallId；否则返回 undefined。
+ */
+export function parseParentToolCallId(toolCallId?: string): string | undefined {
+  if (!toolCallId) return undefined;
+  const slash = toolCallId.lastIndexOf("/");
+  if (slash <= 0 || slash >= toolCallId.length - 1) return undefined;
+  return toolCallId.slice(0, slash);
+}
+
+/** 进度流事件图标。
  * 注意：禁止使用 "▶" 等折叠箭头作为静态图标，避免与原生 <details> 展开三角混淆。
  */
 export function iconForEvent(ev: Pick<TimelineEventLike, "kind" | "isError">): string {
@@ -120,11 +142,44 @@ export function summarizeDetailPreview(detail: string, maxChars = DEFAULT_PREVIE
   return `${singleLine.slice(0, maxChars)}…`;
 }
 
+/** 父卡嵌套子调用的统计摘要（用于标题行徽章与子工具构成汇总） */
+export interface ToolChildrenStats {
+  total: number;
+  running: number;
+  error: number;
+  interrupted: number;
+  /** 子工具构成汇总，如 `bash ×16, read ×2`（按首次出现顺序） */
+  composition: string;
+}
+
+export function summarizeToolChildren(
+  children: ReadonlyArray<Pick<ToolTimelineItem, "toolName" | "status">>,
+): ToolChildrenStats {
+  const byName = new Map<string, number>();
+  const stats: ToolChildrenStats = { total: children.length, running: 0, error: 0, interrupted: 0, composition: "" };
+  for (const child of children) {
+    byName.set(child.toolName, (byName.get(child.toolName) ?? 0) + 1);
+    if (child.status === "running") stats.running += 1;
+    else if (child.status === "error") stats.error += 1;
+    else if (child.status === "interrupted") stats.interrupted += 1;
+  }
+  stats.composition = [...byName].map(([name, count]) => `${name} ×${count}`).join(", ");
+  return stats;
+}
+
+/** 父卡标题行徽章文案：有子调用在跑时 `运行中 M/N`，否则 `×N`；存在失败子调用时附加 `· K 错` */
+export function formatToolChildrenBadge(stats: ToolChildrenStats): string {
+  const head = stats.running > 0 ? `运行中 ${stats.running}/${stats.total}` : `×${stats.total}`;
+  return stats.error > 0 ? `${head} · ${stats.error} 错` : head;
+}
+
 /**
  * 将原始增量 FormattedStreamEvent 数组归约为稳定的时间线卡片列表：
  * - 同一 (round, blockId) 的 thinking 增量无损拼接为单个可折叠思考块；
  * - 同一 (round, blockId) 的 text_delta 增量实时拼接，并在收到对应 assistant 定稿时收口；
  * - 同一 round 内按 toolCallId（或回退 toolName）将 tool_start + tool_end 合并为单张工具调用卡；
+ * - toolCallId 形如 `<parentToolCallId>/<n>` 的嵌套子调用归组到同轮父工具卡的 children 下，
+ *   父卡不在窗口时优雅降级为带 parentToolCallId 的顶层卡；
  * - 跨轮（round 切换）自动插入 Round 分隔并保证所有 key 全局唯一。
  *
  * 实现为「createTimelineState + appendTimelineEvents + finalizeTimelineRunningState」的全量便捷入口，
@@ -150,7 +205,14 @@ export interface TimelineState {
   lastRound: number | null;
   thinkingByBlock: Map<string, ThinkingItem>;
   assistantByBlock: Map<string, AssistantItem>;
+  /** 尚未收到 tool_end 的工具卡（含嵌套子卡），key 为 `${round}:${toolCallId}` */
   openToolsById: Map<string, ToolItem>;
+  /**
+   * 同轮出现过的全部带 toolCallId 的工具卡（顶层 / 父卡及其嵌套子卡），key 为 `${round}:${toolCallId}`：
+   * 子调用即使在父卡已收口（tool_end 之后）时也能精确找到归属；fallback 时随 openToolsById 一并清空，
+   * 避免新候选模型复用相同 toolCallId 的子调用被误挂到上一个候选的父卡下。
+   */
+  toolsById: Map<string, ToolItem>;
   activeThinking: ThinkingItem | null;
   activeAssistant: AssistantItem | null;
 }
@@ -163,14 +225,126 @@ export function createTimelineState(): TimelineState {
     thinkingByBlock: new Map(),
     assistantByBlock: new Map(),
     openToolsById: new Map(),
+    toolsById: new Map(),
     activeThinking: null,
     activeAssistant: null,
   };
 }
 
+const toolMapKey = (round: number, toolCallId: string): string => `${round}:${toolCallId}`;
+
+/** 工具卡自身或其嵌套子卡中是否仍有 running 项 */
+function hasRunningTool(item: ToolItem): boolean {
+  if (item.status === "running") return true;
+  if (item.children) {
+    for (const child of item.children) {
+      if (hasRunningTool(child)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 递归收口工具卡及其嵌套子卡（copy-on-write），并把所有被替换的 (旧, 新) 引用对按
+ * 「子卡在前、父卡在后」的顺序追加到 replaced（供调用方同步索引）：
+ * - status === "running" → "interrupted"；传入 endedAt 时同时写入结束时间；
+ * - 传入 endedAt 时，已被显示层投影提前收口（interrupted 且缺 endedAt）的项同样补齐 endedAt，
+ *   保证「finalize(false) 投影后继续追加」与全量归约在 fallback 边界输出一致。
+ * 未变化的子卡保持原引用。
+ */
+function settleRunningToolTree(
+  item: ToolItem,
+  endedAt: string | undefined,
+  replaced: Array<[ToolItem, ToolItem]>,
+): ToolItem {
+  let nextItem = item;
+  if (item.children && item.children.length > 0) {
+    let childrenChanged = false;
+    const children = item.children.map((child) => {
+      const nextChild = settleRunningToolTree(child, endedAt, replaced);
+      if (nextChild !== child) childrenChanged = true;
+      return nextChild;
+    });
+    if (childrenChanged) nextItem = { ...item, children };
+  }
+  if (item.status === "running") {
+    nextItem = { ...nextItem, status: "interrupted", ...(endedAt !== undefined ? { endedAt } : {}) };
+  } else if (endedAt !== undefined && item.status === "interrupted" && item.endedAt === undefined) {
+    nextItem = { ...nextItem, endedAt };
+  }
+  if (nextItem !== item) replaced.push([item, nextItem]);
+  return nextItem;
+}
+
+/**
+ * 在时间线列表（顶层或某父卡的 children）中定位 target 并替换为 replacement：
+ * 命中嵌套子卡时沿祖先链 copy-on-write，并把沿途被替换的祖先 (旧, 新) 对追加到 replaced；
+ * 同父下其他未变子卡与无关历史项保持原引用。返回是否命中。
+ */
+function replaceToolInList(
+  list: TimelineItem[],
+  target: ToolItem,
+  replacement: ToolItem,
+  replaced: Array<[ToolItem, ToolItem]>,
+): boolean {
+  for (let i = 0; i < list.length; i += 1) {
+    const cur = list[i];
+    if (cur === target) {
+      list[i] = replacement;
+      return true;
+    }
+    if (cur.type === "tool" && cur.children && cur.children.length > 0) {
+      const children = cur.children.slice();
+      if (replaceToolInList(children, target, replacement, replaced)) {
+        const nextCur: ToolItem = { ...cur, children };
+        list[i] = nextCur;
+        replaced.push([cur, nextCur]);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** 自后向前在工具卡树中查找仍可被迟到 tool_end 合并的项（子卡先于其父卡） */
+function findOpenToolInTree(item: ToolItem, toolName: string): ToolItem | undefined {
+  if (item.children) {
+    for (let k = item.children.length - 1; k >= 0; k -= 1) {
+      const hit = findOpenToolInTree(item.children[k], toolName);
+      if (hit) return hit;
+    }
+  }
+  return (item.status === "running" || item.status === "interrupted") && item.toolName === toolName
+    ? item
+    : undefined;
+}
+
+/**
+ * 回退扫描：tool_end 未命中 openToolsById 时，自后向前查找同轮、同名、仍处于 running / interrupted
+ * 的最近工具卡（嵌套子卡同样参与匹配，且先于其父卡）；遇 fallback 事件即停止。
+ */
+function findRecentOpenTool(
+  items: readonly TimelineItem[],
+  round: number,
+  toolName: string,
+): ToolItem | undefined {
+  for (let j = items.length - 1; j >= 0; j -= 1) {
+    const cand = items[j];
+    if (cand.type === "event" && cand.kind === "fallback") {
+      break;
+    }
+    if (cand.type === "tool" && cand.round === round) {
+      const hit = findOpenToolInTree(cand, toolName);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
 /**
  * 增量追加新事件（copy-on-write）：
  * - 仅对新产生或被追加更新的 TimelineItem 生成新对象引用，未受影响的历史 item 保持原引用（===）；
+ * - 嵌套子调用的归组 / 收口只替换该子卡与其祖先父卡，同父下其他未变子卡保持原引用；
  * - 无任何新事件时直接返回原 state（items 引用不变）；
  * - 输入 state 不被修改（索引 Map 浅克隆，items 数组懒克隆）。
  * 注意：streamReset 或窗口裁剪头部事件时，调用方应改用 createTimelineState() 全量重建。
@@ -189,6 +363,7 @@ export function appendTimelineEvents(
     thinkingByBlock: new Map(state.thinkingByBlock),
     assistantByBlock: new Map(state.assistantByBlock),
     openToolsById: new Map(state.openToolsById),
+    toolsById: new Map(state.toolsById),
     activeThinking: state.activeThinking,
     activeAssistant: state.activeAssistant,
   };
@@ -204,11 +379,8 @@ export function appendTimelineEvents(
   const pushItem = (item: TimelineItem): void => {
     writableItems().push(item);
   };
-  /** 用新引用替换旧 item，并同步所有索引 Map 与 active 指针（不修改输入 state） */
-  const replaceItem = (oldItem: TimelineItem, newItem: TimelineItem): void => {
-    const arr = writableItems();
-    const at = arr.indexOf(oldItem);
-    if (at >= 0) arr[at] = newItem;
+  /** 把所有索引 Map 与 active 指针中指向 oldItem 的条目改为 newItem（不修改输入 state） */
+  const syncItemIndexes = (oldItem: TimelineItem, newItem: TimelineItem): void => {
     for (const [k, v] of next.thinkingByBlock) {
       if (v === oldItem) next.thinkingByBlock.set(k, newItem as ThinkingItem);
     }
@@ -218,8 +390,27 @@ export function appendTimelineEvents(
     for (const [k, v] of next.openToolsById) {
       if (v === oldItem) next.openToolsById.set(k, newItem as ToolItem);
     }
+    for (const [k, v] of next.toolsById) {
+      if (v === oldItem) next.toolsById.set(k, newItem as ToolItem);
+    }
     if (next.activeThinking === oldItem) next.activeThinking = newItem as ThinkingItem;
     if (next.activeAssistant === oldItem) next.activeAssistant = newItem as AssistantItem;
+  };
+  /** 顶层替换：用新引用替换旧 item 并同步索引 */
+  const replaceItem = (oldItem: TimelineItem, newItem: TimelineItem): void => {
+    const arr = writableItems();
+    const at = arr.indexOf(oldItem);
+    if (at >= 0) arr[at] = newItem;
+    syncItemIndexes(oldItem, newItem);
+  };
+  /**
+   * 工具卡替换（可位于顶层或任意层级父卡的 children 中）：仅目标卡与沿途祖先卡产生新引用，
+   * 并把 openToolsById / toolsById 等索引同步到新引用。
+   */
+  const replaceToolItem = (oldItem: ToolItem, newItem: ToolItem): void => {
+    const replaced: Array<[ToolItem, ToolItem]> = [[oldItem, newItem]];
+    replaceToolInList(writableItems(), oldItem, newItem, replaced);
+    for (const [oldRef, newRef] of replaced) syncItemIndexes(oldRef, newRef);
   };
 
   const closeOpenThinking = (): void => {
@@ -371,11 +562,13 @@ export function appendTimelineEvents(
       const key = toolCallId
         ? `tool-${round}-${toolCallId}-${idx}`
         : `tool-${round}-${ev.seq}-${idx}`;
+      const parentToolCallId = parseParentToolCallId(toolCallId);
       const item: ToolItem = {
         type: "tool",
         key,
         round,
         ...(toolCallId ? { toolCallId } : {}),
+        ...(parentToolCallId ? { parentToolCallId } : {}),
         toolName,
         ...(ev.detail !== undefined ? { input: ev.detail } : {}),
         ...(ev.preview !== undefined ? { inputPreview: ev.preview } : {}),
@@ -383,9 +576,19 @@ export function appendTimelineEvents(
         startedAt: ev.timestamp,
       };
       if (toolCallId) {
-        next.openToolsById.set(`${round}:${toolCallId}`, item);
+        const mapKey = toolMapKey(round, toolCallId);
+        next.openToolsById.set(mapKey, item);
+        // 子卡同样登记到 toolsById：多层嵌套（`a/1/2`）的孙调用以此找到其父卡
+        next.toolsById.set(mapKey, item);
       }
-      pushItem(item);
+      const parent = parentToolCallId ? next.toolsById.get(toolMapKey(round, parentToolCallId)) : undefined;
+      if (parent) {
+        // 归组到同轮父卡：只替换父卡引用，子卡不进入顶层 items
+        replaceToolItem(parent, { ...parent, children: [...(parent.children ?? []), item] });
+      } else {
+        // 找不到父卡（事件窗口截断丢弃了早期父卡 / fallback 后已清空索引）：降级为顶层卡，保留 parentToolCallId 供 UI 标示
+        pushItem(item);
+      }
       continue;
     }
 
@@ -396,51 +599,44 @@ export function appendTimelineEvents(
       const toolCallId = ev.toolCallId;
       let target: ToolItem | undefined;
       if (toolCallId) {
-        const lookupKey = `${round}:${toolCallId}`;
+        const lookupKey = toolMapKey(round, toolCallId);
         target = next.openToolsById.get(lookupKey);
         if (target) next.openToolsById.delete(lookupKey);
       }
       if (!target) {
-        const arr = next.items;
-        for (let j = arr.length - 1; j >= 0; j -= 1) {
-          const cand = arr[j];
-          if (cand.type === "event" && cand.kind === "fallback") {
-            break;
-          }
-          // interrupted 是增量路径中 finalize(false) 提前收口的原 running 工具，
-          // 后续迟到的 tool_end 仍应合并（与全量归约末尾才收口的行为等价）
-          if (
-            cand.type === "tool" && cand.round === round
-            && (cand.status === "running" || cand.status === "interrupted")
-            && cand.toolName === toolName
-          ) {
-            target = cand;
-            break;
-          }
-        }
+        target = findRecentOpenTool(next.items, round, toolName);
       }
       if (target) {
-        const updated: ToolItem = {
+        replaceToolItem(target, {
           ...target,
           status: ev.isError === true ? "error" : "done",
           ...(ev.detail !== undefined ? { output: ev.detail } : {}),
           ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
           endedAt: ev.timestamp,
-        };
-        replaceItem(target, updated);
+        });
       } else {
-        pushItem({
+        // 孤儿 tool_end（无对应 tool_start）：父卡仍在索引中则附加到其 children，否则按原逻辑推入顶层
+        const parentToolCallId = parseParentToolCallId(toolCallId);
+        const parent = parentToolCallId ? next.toolsById.get(toolMapKey(round, parentToolCallId)) : undefined;
+        const orphan: ToolItem = {
           type: "tool",
           key: `tool-end-${round}-${ev.seq}-${idx}`,
           round,
           ...(toolCallId ? { toolCallId } : {}),
+          ...(parentToolCallId ? { parentToolCallId } : {}),
           toolName,
           ...(ev.detail !== undefined ? { output: ev.detail } : {}),
           status: ev.isError === true ? "error" : "done",
           ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
           startedAt: ev.timestamp,
           endedAt: ev.timestamp,
-        });
+        };
+        if (toolCallId) next.toolsById.set(toolMapKey(round, toolCallId), orphan);
+        if (parent) {
+          replaceToolItem(parent, { ...parent, children: [...(parent.children ?? []), orphan] });
+        } else {
+          pushItem(orphan);
+        }
       }
       continue;
     }
@@ -448,18 +644,21 @@ export function appendTimelineEvents(
     closeOpenThinking();
     closeOpenAssistant();
     if (ev.kind === "fallback") {
-      // fallback 标志上一个候选模型子进程已结束：通过写时复制收口尚未结束的 running 工具卡为 interrupted，不修改输入 state
-      for (let j = 0; j < next.items.length; j += 1) {
-        const cur = next.items[j];
-        if (cur.type === "tool" && cur.status === "running") {
-          writableItems()[j] = {
-            ...cur,
-            status: "interrupted",
-            endedAt: ev.timestamp,
-          };
+      // fallback 标志上一个候选模型子进程已结束：通过写时复制收口尚未结束的 running 工具卡（含嵌套子卡）为
+      // interrupted，不修改输入 state；并清空工具索引，避免新候选模型复用相同 toolCallId 时跨模型误挂
+      const arr = next.items;
+      for (let j = 0; j < arr.length; j += 1) {
+        const cur = arr[j];
+        if (cur.type !== "tool") continue;
+        const replaced: Array<[ToolItem, ToolItem]> = [];
+        const settled = settleRunningToolTree(cur, ev.timestamp, replaced);
+        if (settled !== cur) {
+          writableItems()[j] = settled;
+          for (const [oldRef, newRef] of replaced) syncItemIndexes(oldRef, newRef);
         }
       }
       next.openToolsById.clear();
+      next.toolsById.clear();
     }
     pushItem({
       type: "event",
@@ -478,8 +677,9 @@ export function appendTimelineEvents(
 }
 
 /**
- * 任务非 running 时收口流式态（显示层投影）：仅浅拷贝并更新原本 isStreaming: true 或 status === "running" 的项，
- * 其余历史项引用保持不变；无可收口项或 isTaskRunning 为 true 时直接返回原 state。
+ * 任务非 running 时收口流式态（显示层投影）：仅浅拷贝并更新原本 isStreaming: true 或 status === "running"
+ * 的项（嵌套子卡同样递归收口，其父卡仅因 children 变化而产生新引用），其余历史项引用保持不变；
+ * 无可收口项或 isTaskRunning 为 true 时直接返回原 state。
  *
  * 注意：调用方（如 app.tsx）应保留未投影的 raw state 作为后续 appendTimelineEvents 的输入，
  * 投影结果仅用于展示；这样 running 态任意翻转后展示结果仍与全量 reduceTimelineItems 一致。
@@ -492,29 +692,34 @@ export function finalizeTimelineRunningState(
   const hasLive = state.items.some((item) =>
     item.type === "thinking" || item.type === "assistant"
       ? item.isStreaming
-      : item.type === "tool" && item.status === "running");
+      : item.type === "tool" && hasRunningTool(item));
   if (!hasLive) return state;
 
+  // 旧引用 → 新引用（含嵌套子卡），用于把所有索引同步到投影后的引用
+  const replaced = new Map<TimelineItem, TimelineItem>();
   const next: TimelineState = {
     ...state,
     thinkingByBlock: new Map(state.thinkingByBlock),
     assistantByBlock: new Map(state.assistantByBlock),
     openToolsById: new Map(state.openToolsById),
+    toolsById: new Map(state.toolsById),
     items: state.items.map((item) => {
       if (item.type === "thinking" || item.type === "assistant") {
-        return item.isStreaming ? { ...item, isStreaming: false } : item;
+        if (!item.isStreaming) return item;
+        const settled = { ...item, isStreaming: false };
+        replaced.set(item, settled);
+        return settled;
       }
-      if (item.type === "tool" && item.status === "running") {
-        return { ...item, status: "interrupted" as const };
+      if (item.type === "tool") {
+        const pairs: Array<[ToolItem, ToolItem]> = [];
+        const settled = settleRunningToolTree(item, undefined, pairs);
+        for (const [oldItem, newItem] of pairs) replaced.set(oldItem, newItem);
+        return settled;
       }
       return item;
     }),
   };
 
-  const replaced = new Map<TimelineItem, TimelineItem>();
-  state.items.forEach((oldItem, i) => {
-    if (next.items[i] !== oldItem) replaced.set(oldItem, next.items[i]);
-  });
   for (const [k, v] of next.thinkingByBlock) {
     const nv = replaced.get(v);
     if (nv) next.thinkingByBlock.set(k, nv as ThinkingItem);
@@ -526,6 +731,10 @@ export function finalizeTimelineRunningState(
   for (const [k, v] of next.openToolsById) {
     const nv = replaced.get(v);
     if (nv) next.openToolsById.set(k, nv as ToolItem);
+  }
+  for (const [k, v] of next.toolsById) {
+    const nv = replaced.get(v);
+    if (nv) next.toolsById.set(k, nv as ToolItem);
   }
   if (next.activeThinking) {
     const nv = replaced.get(next.activeThinking);

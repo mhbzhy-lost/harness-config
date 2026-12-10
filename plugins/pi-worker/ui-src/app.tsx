@@ -32,9 +32,11 @@ import {
   appendTimelineEvents,
   createTimelineState,
   finalizeTimelineRunningState,
+  formatToolChildrenBadge,
   iconForEvent,
   isExpandableDetail,
   summarizeDetailPreview,
+  summarizeToolChildren,
 } from "./timeline.ts";
 import type { TimelineEventLike, TimelineItem, TimelineState } from "./timeline.ts";
 import { taskGroupsEqual, taskRecordsEqual, taskSummariesEqual } from "./snapshot-equal.ts";
@@ -230,31 +232,107 @@ const ThinkingBlock = React.memo(function ThinkingBlock({ item, expand }: { item
   );
 });
 
-const ToolCard = React.memo(function ToolCard({ item, expand }: { item: Extract<TimelineItem, { type: "tool" }>; expand: ExpandControl }) {
+/** 收集工具卡自身及其所有嵌套子卡中当前已展开的 key（深度优先、顺序稳定，作为缓存签名） */
+function collectExpandedToolKeys(
+  item: Extract<TimelineItem, { type: "tool" }>,
+  expanded: ExpandedKeySet,
+  out: string[],
+): void {
+  if (expanded.has(item.key)) out.push(item.key);
+  if (item.children) {
+    for (const child of item.children) collectExpandedToolKeys(child, expanded, out);
+  }
+}
+
+const toolExpandEntryCache = new WeakMap<
+  ExpandControl["onToggle"],
+  Map<string, { signature: string; control: ExpandControl }>
+>();
+
+/**
+ * 带嵌套子调用的工具卡需要一份覆盖「自身 + 所有当前已展开子项」的 ExpandControl：
+ * 嵌套子 <details> 同样以 expanded 集合受控 open，若沿用单 key 的 itemExpandControl，
+ * 子卡永远读不到自己的展开态。控制对象按 item.key 缓存、以自身/子项展开签名判定复用：
+ * 某张卡展开/折叠只让该卡（及其父卡链、子卡）拿到新引用，其他无关卡片仍复用旧对象，
+ * 不破坏 React.memo 的局部刷新。
+ */
+function toolExpandControl(expand: ExpandControl, item: Extract<TimelineItem, { type: "tool" }>): ExpandControl {
+  const keys: string[] = [];
+  collectExpandedToolKeys(item, expand.expanded, keys);
+  const signature = keys.join("\n");
+  let byKey = toolExpandEntryCache.get(expand.onToggle);
+  if (!byKey) {
+    byKey = new Map();
+    toolExpandEntryCache.set(expand.onToggle, byKey);
+  }
+  const cached = byKey.get(item.key);
+  if (cached && cached.signature === signature) return cached.control;
+  const control: ExpandControl = {
+    expanded: new Set(keys),
+    onToggle: expand.onToggle,
+  };
+  byKey.set(item.key, { signature, control });
+  return control;
+}
+
+const ToolCard = React.memo(function ToolCard({
+  item,
+  expand,
+  isNested = false,
+}: {
+  item: Extract<TimelineItem, { type: "tool" }>;
+  expand: ExpandControl;
+  /** 嵌套子卡：渲染在父卡的子调用列表中，以缩进与弱化样式区分层级 */
+  isNested?: boolean;
+}) {
   const isError = item.status === "error";
   const isRunning = item.status === "running";
   const dur = fmtDuration(item.durationMs);
   const icon = isRunning ? "⚙" : isError ? "✖" : item.status === "interrupted" ? "◌" : "✓";
+  const children = item.children ?? [];
+  // 父卡子调用统计：标题行徽章（运行中 M/N 或 ×N，失败附加错误数）+ 子工具构成汇总
+  const childStats = children.length > 0 ? summarizeToolChildren(children) : null;
   const preview = item.inputPreview
     ?? (item.input ? summarizeDetailPreview(item.input, 100) : undefined)
     ?? (item.output ? summarizeDetailPreview(item.output, 100) : undefined);
 
-  const cardClass = isError
-    ? "ev ev-error ev-expandable"
+  const stateClass = isError
+    ? "ev ev-error"
     : isRunning
-      ? "ev ev-tool_start ev-expandable"
-      : "ev ev-tool_end ev-expandable";
+      ? "ev ev-tool_start"
+      : "ev ev-tool_end";
+  const nestedClass = isNested ? " ev-nested tool-child" : "";
+  // 父卡即使只有嵌套子调用、没有参数/输出正文，也可展开查看子调用列表
+  const hasBody = Boolean(item.input || item.output) || children.length > 0;
+  const cardClass = `${stateClass}${nestedClass}${hasBody ? " ev-expandable" : ""}`;
+  const badgeClass = `tool-children-badge${
+    childStats && childStats.error > 0 ? " is-error" : childStats && childStats.running > 0 ? " is-running" : ""
+  }`;
 
-  const hasBody = Boolean(item.input || item.output);
+  const titleNode = (
+    <span className="ev-title">
+      {hasBody && <span className="ev-caret" aria-hidden="true" />}
+      {isRunning && <span className="dot-pulse" />}
+      <span>
+        {/* 顶层孤儿嵌套卡：父卡不在事件窗口，以 ↳ 轻量标示其嵌套身份 */}
+        {!isNested && item.parentToolCallId && (
+          <span className="tool-orphan-mark" title={`父调用 ${item.parentToolCallId} 不在当前事件窗口`}>↳ </span>
+        )}
+        {icon} {item.toolName}{dur ? ` (${dur})` : ""}
+      </span>
+      {childStats && (
+        <span className={badgeClass} title={childStats.composition}>
+          {formatToolChildrenBadge(childStats)}
+        </span>
+      )}
+    </span>
+  );
 
   if (!hasBody) {
     return (
-      <div className={cardClass.replace(" ev-expandable", "")}>
+      <div className={cardClass}>
         <div className="ev-head">
-          <span className="ev-title">
-            {isRunning && <span className="dot-pulse" />}
-            <span>{icon} {item.toolName}{dur ? ` (${dur})` : ""}</span>
-          </span>
+          {titleNode}
           <span className="muted">{fmtTime(item.endedAt ?? item.startedAt)}</span>
         </div>
       </div>
@@ -269,16 +347,30 @@ const ToolCard = React.memo(function ToolCard({ item, expand }: { item: Extract<
     >
       <summary className="ev-summary">
         <div className="ev-head">
-          <span className="ev-title">
-            <span className="ev-caret" aria-hidden="true" />
-            {isRunning && <span className="dot-pulse" />}
-            <span>{icon} {item.toolName}{dur ? ` (${dur})` : ""}</span>
-          </span>
+          {titleNode}
           <span className="muted">{fmtTime(item.endedAt ?? item.startedAt)}</span>
         </div>
-        {preview && <div className="ev-preview mono">{preview}</div>}
+        {childStats ? (
+          <div className="ev-preview tool-children-summary">子调用 {childStats.composition}</div>
+        ) : preview ? (
+          <div className="ev-preview mono">{preview}</div>
+        ) : null}
       </summary>
       <div className="tool-sections">
+        {childStats && (
+          <div className="tool-section tool-children-section">
+            <div className="block-toolbar">
+              <span className="muted">子调用（{children.length}）</span>
+              <span className="muted tool-children-composition">{childStats.composition}</span>
+            </div>
+            {/* 父子层级：每条子调用复用嵌套态 ToolCard，可独立展开查看参数与输出 */}
+            <div className="tool-children">
+              {children.map((child) => (
+                <ToolCard key={child.key} item={child} expand={toolExpandControl(expand, child)} isNested />
+              ))}
+            </div>
+          </div>
+        )}
         {item.input && (
           <div className="tool-section">
             <div className="block-toolbar">
@@ -468,7 +560,8 @@ export function TimelineCard({
               return <ThinkingBlock key={item.key} item={item} expand={itemExpandControl(expand, item.key)} />;
             }
             if (item.type === "tool") {
-              return <ToolCard key={item.key} item={item} expand={itemExpandControl(expand, item.key)} />;
+              // 带 children 的工具卡需传入覆盖自身与所有已展开子项 key 的稳定 ExpandControl
+              return <ToolCard key={item.key} item={item} expand={toolExpandControl(expand, item)} />;
             }
             if (item.type === "assistant") {
               return <AssistantCard key={item.key} item={item} onOpenLink={onOpenLink} />;

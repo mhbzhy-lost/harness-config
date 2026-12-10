@@ -3,7 +3,8 @@
  *
  * 可折叠块统一渲染为原生 `<details class="ev ... ev-expandable">`，覆盖：
  * - thinking 思考块
- * - tool 工具卡（running / done / error / interrupted，仅含参数或输出正文的卡片）
+ * - tool 工具卡（running / done / error / interrupted，含参数或输出正文、或带嵌套子调用的卡片；
+ *   嵌套子调用本身也是可独立展开的 tool 工具卡，渲染在父卡的 children 列表中）
  * - event 通用事件（steer / status / compact / retry_failed / session 等，仅多行或超长 detail）
  * assistant 消息、摘要、工作区变更、已验证命令、错误卡片均为静态展示，不属于可折叠块。
  */
@@ -23,6 +24,32 @@ export interface ExpandableRoot {
 
 export type ExpandedKeySet = ReadonlySet<string>;
 
+/**
+ * 时间线条目的最小抽象：兼容带嵌套 children 的工具卡（子调用 key 与顶层 key 同在展开集合中受控），
+ * 也向后兼容仅含 key 的条目。
+ */
+export interface KeyedItemLike {
+  key: string;
+  children?: ReadonlyArray<KeyedItemLike>;
+}
+
+/** 递归收集条目自身及其所有嵌套 children 的 key */
+function collectLiveKeys(items: ReadonlyArray<KeyedItemLike>, live: Set<string>): void {
+  for (const item of items) {
+    live.add(item.key);
+    if (item.children) collectLiveKeys(item.children, live);
+  }
+}
+
+/** 递归判断条目自身或其嵌套 children 中是否存在已展开的 key */
+function hasExpandedKey(items: ReadonlyArray<KeyedItemLike>, expanded: ExpandedKeySet): boolean {
+  for (const item of items) {
+    if (expanded.has(item.key)) return true;
+    if (item.children && hasExpandedKey(item.children, expanded)) return true;
+  }
+  return false;
+}
+
 /** 用户点击展开/折叠单个块：返回新的不可变集合 */
 export function setExpandedKey(expanded: ExpandedKeySet, key: string, open: boolean): ExpandedKeySet {
   const already = expanded.has(key);
@@ -38,13 +65,17 @@ export function clearExpandedKeys(): ExpandedKeySet {
   return new Set();
 }
 
-/** 时间线增量重算后，剔除已不在视图中的 key，避免按钮启用态被残留 key 误点亮 */
+/**
+ * 时间线增量重算后，剔除已不在视图中的 key，避免按钮启用态被残留 key 误点亮；
+ * 嵌套在父卡 children 中的子调用 key 同样视为仍在视图中，不会被误清除。
+ */
 export function pruneExpandedKeys(
   expanded: ExpandedKeySet,
-  items: ReadonlyArray<{ key: string }>,
+  items: ReadonlyArray<KeyedItemLike>,
 ): ExpandedKeySet {
   if (expanded.size === 0) return expanded;
-  const live = new Set(items.map((item) => item.key));
+  const live = new Set<string>();
+  collectLiveKeys(items, live);
   let stale = false;
   for (const key of expanded) {
     if (!live.has(key)) {
@@ -56,13 +87,10 @@ export function pruneExpandedKeys(
   return new Set([...expanded].filter((key) => live.has(key)));
 }
 
-/** 当前视图内是否存在已展开块（决定「全部折叠」按钮启用态） */
-export function hasExpandedItem(expanded: ExpandedKeySet, items: ReadonlyArray<{ key: string }>): boolean {
+/** 当前视图内是否存在已展开块（决定「全部折叠」按钮启用态）；仅展开嵌套子卡时同样返回 true */
+export function hasExpandedItem(expanded: ExpandedKeySet, items: ReadonlyArray<KeyedItemLike>): boolean {
   if (expanded.size === 0) return false;
-  for (const item of items) {
-    if (expanded.has(item.key)) return true;
-  }
-  return false;
+  return hasExpandedKey(items, expanded);
 }
 
 /** 同步关闭容器内所有已展开的 <details>，返回关闭数量；容器缺失时返回 0 */

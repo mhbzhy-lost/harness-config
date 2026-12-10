@@ -34,10 +34,13 @@ import {
   appendTimelineEvents,
   createTimelineState,
   finalizeTimelineRunningState,
+  formatToolChildrenBadge,
   iconForEvent,
   isExpandableDetail,
+  parseParentToolCallId,
   reduceTimelineItems,
   summarizeDetailPreview,
+  summarizeToolChildren,
 } from "../plugins/pi-worker/ui-src/timeline.ts";
 import { taskRecordsEqual } from "../plugins/pi-worker/ui-src/snapshot-equal.ts";
 import {
@@ -902,4 +905,337 @@ test("test_fallback_event_icon_snapshot_equal_timeline_interrupt_and_bundle", ()
   const html = readFileSync(MONITOR_HTML, "utf8");
   assert.ok(html.includes("fallback ×"), "monitor.html missing fallback tag text");
   assert.ok(html.includes("ev-fallback"), "monitor.html missing ev-fallback style");
+});
+
+// ───────────────────────── 嵌套工具调用父子层级归组 ─────────────────────────
+
+const NESTED_T = "2026-12-10T10:00:00.000Z";
+/** 同轮 codemode 扇出两个并发子调用（bash / read），随后父卡收口 */
+const NESTED_CODEMODE_EVENTS = [
+  { seq: 1, round: 1, kind: "tool_start", toolName: "codemode", toolCallId: "call_1", title: "codemode", detail: "await Promise.all([tools.bash('ls'), tools.read('a.ts')])", preview: "codemode", timestamp: NESTED_T },
+  { seq: 2, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/1", title: "bash", detail: "ls", preview: "ls", timestamp: NESTED_T },
+  { seq: 3, round: 1, kind: "tool_start", toolName: "read", toolCallId: "call_1/2", title: "read", detail: "a.ts", preview: "a.ts", timestamp: NESTED_T },
+  { seq: 4, round: 1, kind: "tool_end", toolName: "bash", toolCallId: "call_1/1", title: "bash", detail: "a.ts\nb.ts", durationMs: 5, timestamp: NESTED_T },
+  { seq: 5, round: 1, kind: "tool_end", toolName: "read", toolCallId: "call_1/2", title: "read", detail: "ENOENT", isError: true, durationMs: 7, timestamp: NESTED_T },
+  { seq: 6, round: 1, kind: "tool_end", toolName: "codemode", toolCallId: "call_1", title: "codemode", detail: "done", durationMs: 20, timestamp: NESTED_T },
+];
+
+test("test_parse_parent_tool_call_id_only_accepts_non_empty_prefix_and_suffix", () => {
+  // 非嵌套 id 与首尾为空的退化形式均不视为嵌套
+  for (const id of [undefined, "", "call_1", "/", "/1", "call_1/", "//"]) {
+    assert.equal(parseParentToolCallId(id), undefined, `toolCallId ${JSON.stringify(id)} 不应解析出父 id`);
+  }
+  assert.equal(parseParentToolCallId("call_1/1"), "call_1");
+  // 多层嵌套取最后一个 / 之前的前缀
+  assert.equal(parseParentToolCallId("call_1/1/2"), "call_1/1");
+  assert.equal(parseParentToolCallId("call_1/2"), "call_1");
+});
+
+test("test_nested_tool_calls_group_under_parent_card_with_copy_on_write", () => {
+  const items = reduceTimelineItems(NESTED_CODEMODE_EVENTS, true);
+  // 子调用归组到父卡 children，不重复出现在顶层
+  assert.deepEqual(items.map((it) => it.type), ["tool"]);
+  const parent = items[0];
+  assert.equal(parent.toolCallId, "call_1");
+  assert.equal(parent.parentToolCallId, undefined);
+  assert.equal(parent.status, "done");
+  assert.equal(parent.output, "done");
+  assert.equal(parent.children?.length, 2);
+  const [bashChild, readChild] = parent.children;
+  assert.equal(bashChild.toolCallId, "call_1/1");
+  assert.equal(bashChild.parentToolCallId, "call_1");
+  assert.equal(bashChild.round, 1);
+  assert.equal(bashChild.status, "done");
+  assert.equal(bashChild.input, "ls");
+  assert.equal(bashChild.output, "a.ts\nb.ts");
+  assert.equal(bashChild.durationMs, 5);
+  assert.equal(readChild.toolCallId, "call_1/2");
+  assert.equal(readChild.status, "error");
+  assert.equal(readChild.output, "ENOENT");
+  // 父卡 + 子卡 key 全局唯一
+  const keys = [parent.key, ...parent.children.map((c) => c.key)];
+  assert.equal(new Set(keys).size, keys.length);
+
+  // 引用稳定：子调用结束只替换该子卡与父卡，同父下未变子卡保持原引用；输入 state 不被修改
+  let state = appendTimelineEvents(createTimelineState(), NESTED_CODEMODE_EVENTS.slice(0, 3), true);
+  const parentBefore = state.items[0];
+  const [bashBefore, readBefore] = parentBefore.children;
+  state = appendTimelineEvents(state, NESTED_CODEMODE_EVENTS.slice(3, 4), true);
+  const parentAfter = state.items[0];
+  assert.equal(state.items.length, 1, "子调用不重复进入顶层");
+  assert.notEqual(parentAfter, parentBefore);
+  assert.notEqual(parentAfter.children[0], bashBefore);
+  assert.equal(parentAfter.children[0].status, "done");
+  assert.equal(parentAfter.children[1], readBefore, "同父下未变子卡保持原引用");
+  assert.equal(parentBefore.children[0], bashBefore, "增量归约不得原地修改输入 state");
+  assert.equal(bashBefore.status, "running");
+  // 父卡收口：仅父卡换引用，已收口的 bash 子卡引用不变
+  state = appendTimelineEvents(state, NESTED_CODEMODE_EVENTS.slice(4), true);
+  const parentDone = state.items[0];
+  assert.equal(parentDone.status, "done");
+  assert.equal(parentDone.children[0], parentAfter.children[0]);
+  assert.equal(parentDone.children[1].status, "error");
+
+  // 子调用统计：构成汇总 + 徽章文案
+  assert.deepEqual(summarizeToolChildren(parentDone.children), {
+    total: 2,
+    running: 0,
+    error: 1,
+    interrupted: 0,
+    composition: "bash ×1, read ×1",
+  });
+  assert.equal(formatToolChildrenBadge(summarizeToolChildren(parentDone.children)), "×2 · 1 错");
+  const runningStats = summarizeToolChildren([
+    { toolName: "bash", status: "running" },
+    { toolName: "bash", status: "done" },
+    { toolName: "read", status: "running" },
+    { toolName: "read", status: "interrupted" },
+  ]);
+  assert.equal(runningStats.composition, "bash ×2, read ×2");
+  assert.equal(runningStats.running, 2);
+  assert.equal(runningStats.interrupted, 1);
+  assert.equal(formatToolChildrenBadge(runningStats), "运行中 2/4");
+  assert.equal(formatToolChildrenBadge(summarizeToolChildren([{ toolName: "bash", status: "done" }])), "×1");
+  assert.equal(formatToolChildrenBadge(summarizeToolChildren([])), "×0");
+});
+
+test("test_nested_tool_calls_degrade_orphans_and_attach_late_or_multi_level_calls", () => {
+  const events = [
+    // 父卡 call_9 不在事件窗口：子调用优雅降级为顶层卡，并保留 parentToolCallId 供 UI 标示 ↳
+    { seq: 1, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_9/1", title: "bash", detail: "ls", preview: "ls", timestamp: NESTED_T },
+    { seq: 2, round: 1, kind: "tool_end", toolName: "bash", toolCallId: "call_9/1", title: "bash", detail: "ok", timestamp: NESTED_T },
+    // 父卡缺失的孤儿嵌套 tool_end：按原逻辑推入顶层
+    { seq: 3, round: 1, kind: "tool_end", toolName: "read", toolCallId: "call_zz/3", title: "read", detail: "late", timestamp: NESTED_T },
+    // 父卡先收口，随后到达孤儿嵌套 tool_end（无 tool_start）：父卡仍在索引中 → 附加到其 children
+    { seq: 4, round: 1, kind: "tool_start", toolName: "codemode", toolCallId: "call_1", title: "codemode", preview: "codemode", timestamp: NESTED_T },
+    { seq: 5, round: 1, kind: "tool_end", toolName: "codemode", toolCallId: "call_1", title: "codemode", detail: "done", timestamp: NESTED_T },
+    { seq: 6, round: 1, kind: "tool_end", toolName: "bash", toolCallId: "call_1/7", title: "bash", detail: "orphan", durationMs: 1, timestamp: NESTED_T },
+    // 多层嵌套：call_1/7 的孙调用归组到嵌套子卡下
+    { seq: 7, round: 1, kind: "tool_start", toolName: "read", toolCallId: "call_1/7/1", title: "read", preview: "x.ts", timestamp: NESTED_T },
+    { seq: 8, round: 1, kind: "tool_end", toolName: "read", toolCallId: "call_1/7/1", title: "read", detail: "ok", timestamp: NESTED_T },
+    // 父卡已收口后迟到的子调用仍精确归组
+    { seq: 9, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/8", title: "bash", preview: "late-child", timestamp: NESTED_T },
+    // 不同 round 的同 id 父卡不得被跨轮误挂：round 2 无 call_1 → 降级顶层
+    { seq: 1, round: 2, kind: "tool_start", toolName: "bash", toolCallId: "call_1/8", title: "bash", preview: "other-round", timestamp: NESTED_T },
+  ];
+  const items = reduceTimelineItems(events, true);
+  assert.deepEqual(items.map((it) => it.type), ["tool", "tool", "tool", "round", "tool"]);
+  const [orphanChild, orphanEnd, parent, , otherRound] = items;
+  assert.equal(orphanChild.toolCallId, "call_9/1");
+  assert.equal(orphanChild.parentToolCallId, "call_9");
+  assert.equal(orphanChild.status, "done");
+  assert.equal(orphanChild.input, "ls");
+  assert.equal(orphanChild.output, "ok");
+  assert.equal(orphanChild.children, undefined);
+  assert.equal(orphanEnd.toolCallId, "call_zz/3");
+  assert.equal(orphanEnd.parentToolCallId, "call_zz");
+  assert.equal(orphanEnd.status, "done");
+  assert.match(orphanEnd.key, /^tool-end-1-3-/);
+  assert.equal(parent.toolCallId, "call_1");
+  assert.equal(parent.status, "done");
+  assert.deepEqual(
+    parent.children.map((c) => [c.toolCallId, c.status, c.parentToolCallId, (c.children ?? []).map((g) => [g.toolCallId, g.status, g.parentToolCallId, g.output])]),
+    [["call_1/7", "done", "call_1", [["call_1/7/1", "done", "call_1/7", "ok"]]], ["call_1/8", "running", "call_1", []]],
+  );
+  assert.equal(otherRound.round, 2);
+  assert.equal(otherRound.toolCallId, "call_1/8");
+  assert.equal(otherRound.parentToolCallId, "call_1");
+  assert.equal(otherRound.status, "running");
+  assert.equal(otherRound.children, undefined);
+
+  // 同样的事件流逐事件追加与全量归约一致（索引跨批次保持）
+  let state = createTimelineState();
+  for (const ev of events) state = appendTimelineEvents(state, [ev], true);
+  assert.deepStrictEqual(state.items, items);
+});
+
+test("test_nested_tool_children_interrupted_on_fallback_and_finalize", () => {
+  const fallbackTs = "2026-12-10T10:00:02.000Z";
+  const events = [
+    { seq: 1, round: 1, kind: "tool_start", toolName: "codemode", toolCallId: "call_1", title: "codemode", preview: "codemode", timestamp: NESTED_T },
+    { seq: 2, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/1", title: "bash", preview: "sleep", timestamp: NESTED_T },
+    { seq: 3, round: 1, kind: "tool_end", toolName: "bash", toolCallId: "call_1/1", title: "bash", detail: "ok", timestamp: NESTED_T },
+    { seq: 4, round: 1, kind: "tool_start", toolName: "read", toolCallId: "call_1/2", title: "read", preview: "a.ts", timestamp: NESTED_T },
+    { seq: 5, round: 1, kind: "fallback", title: "模型顺延 (1/2): p1/m1 → p2/m2", detail: "[quota_or_rate_limit] HTTP 429", timestamp: fallbackTs },
+    // fallback 后索引已清空：新候选模型复用同 id 的子调用不得误挂到上一个候选的父卡
+    { seq: 6, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/2", title: "bash", preview: "new-candidate", timestamp: "2026-12-10T10:00:03.000Z" },
+  ];
+  let state = appendTimelineEvents(createTimelineState(), events, true);
+  assert.equal(state.items.length, 3, "降级的孤儿子卡位于顶层");
+  const [parent, fallbackEvent, newCandidateChild] = state.items;
+  assert.equal(parent.status, "interrupted");
+  assert.equal(parent.endedAt, fallbackTs);
+  assert.equal(parent.children.length, 2);
+  assert.equal(parent.children[0].status, "done", "fallback 前已结束的子卡不受影响");
+  assert.equal(parent.children[0].endedAt, NESTED_T);
+  assert.equal(parent.children[1].status, "interrupted");
+  assert.equal(parent.children[1].endedAt, fallbackTs);
+  assert.equal(fallbackEvent.kind, "fallback");
+  assert.equal(newCandidateChild.parentToolCallId, "call_1");
+  assert.equal(newCandidateChild.status, "running");
+  assert.deepStrictEqual(state.items, reduceTimelineItems(events, true));
+  assert.deepStrictEqual(
+    finalizeTimelineRunningState(appendTimelineEvents(createTimelineState(), events, true), false).items,
+    reduceTimelineItems(events, false),
+  );
+
+  // finalize(false)：父卡已 done 但嵌套子卡仍 running → 仅子卡（及其父卡容器）收口，父卡自身状态不变
+  const parentDoneEvents = [
+    { seq: 1, round: 1, kind: "tool_start", toolName: "codemode", toolCallId: "call_2", title: "codemode", preview: "codemode", timestamp: NESTED_T },
+    { seq: 2, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_2/1", title: "bash", preview: "sleep", timestamp: NESTED_T },
+    { seq: 3, round: 1, kind: "tool_end", toolName: "codemode", toolCallId: "call_2", title: "codemode", detail: "done", timestamp: NESTED_T },
+  ];
+  const [runningParent] = reduceTimelineItems(parentDoneEvents, true);
+  assert.equal(runningParent.children[0].status, "running");
+  const [settledParent] = reduceTimelineItems(parentDoneEvents, false);
+  assert.equal(settledParent.status, "done");
+  assert.equal(settledParent.children[0].status, "interrupted");
+  assert.equal(settledParent.children[0].endedAt, undefined);
+});
+
+test("test_prune_and_has_expanded_recognize_nested_children_keys", () => {
+  const items = reduceTimelineItems(NESTED_CODEMODE_EVENTS, true);
+  const [parent, child] = [items[0], items[0].children[1]];
+  // 仅展开嵌套子卡：按钮点亮，且后续轮询刷新不会把子卡 key 误清除
+  let expanded = setExpandedKey(clearExpandedKeys(), child.key, true);
+  assert.equal(hasExpandedItem(expanded, items), true);
+  assert.equal(pruneExpandedKeys(expanded, items), expanded, "无残留时返回原集合引用");
+  // 父卡 + 子卡同时展开同样成立
+  expanded = setExpandedKey(expanded, parent.key, true);
+  assert.equal(hasExpandedItem(expanded, items), true);
+  assert.equal(pruneExpandedKeys(expanded, items), expanded);
+  // 残留的顶层 / 嵌套 key 一并剔除
+  const stale = new Set(["gone:key", parent.key]);
+  const pruned = pruneExpandedKeys(stale, items);
+  assert.deepEqual([...pruned], [parent.key]);
+  assert.equal(pruneExpandedKeys(new Set(["gone:key"]), items).size, 0);
+  assert.equal(hasExpandedItem(new Set(["gone:key"]), items), false);
+  // 向后兼容仅含 key 的条目（无 children）
+  assert.equal(hasExpandedItem(new Set(["a"]), [{ key: "a" }]), true);
+  assert.equal(pruneExpandedKeys(new Set(["a", "b"]), [{ key: "a" }]).size, 1);
+});
+
+test("test_timeline_card_renders_parent_child_hierarchy_with_badges_and_nested_details", async (t) => {
+  let mod;
+  try {
+    mod = await loadBundledTimelineCard();
+  } catch (err) {
+    if (String(err?.message ?? err).includes("Cannot find module")) {
+      t.skip("ui-src/node_modules 未安装，跳过真实 React 渲染校验（npm install 后可运行）");
+      return;
+    }
+    throw err;
+  }
+  if (!mod) {
+    t.skip("ui-src/node_modules 未安装，跳过真实 React 渲染校验（npm install 后可运行）");
+    return;
+  }
+  const { renderToStaticMarkup, TimelineCard } = mod;
+  const items = reduceTimelineItems(NESTED_CODEMODE_EVENTS, true);
+  const parent = items[0];
+  const [bashChild, readChild] = parent.children;
+  const onToggle = () => () => {};
+  const render = (list, expanded) => renderToStaticMarkup(TimelineCard({
+    items: list,
+    expand: { expanded, onToggle },
+    hasExpanded: hasExpandedItem(expanded, list),
+    onCollapseAll: () => {},
+    onOpenLink: () => {},
+    timelineRef: { current: null },
+  }));
+
+  // 1. 父卡折叠：标题行带子调用徽章「×2 · 1 错」与构成汇总；顶层父卡 class 保持不变
+  let expanded = clearExpandedKeys();
+  let html = render(items, expanded);
+  assert.equal(countOpenDetails(html), 0);
+  assert.match(html, /<details class="ev ev-tool_end ev-expandable">/);
+  assert.ok(
+    html.includes('<span class="tool-children-badge is-error" title="bash ×1, read ×1">×2 · 1 错</span>'),
+    "父卡标题行须展示子调用徽章与错误数",
+  );
+  assert.ok(html.includes('<div class="ev-preview tool-children-summary">'), "缺少子工具构成汇总行");
+  assert.ok(html.includes("子调用 bash ×1, read ×1"), "缺少子工具构成汇总文案");
+  // 子调用列表：带左侧树形竖线容器 + 「子调用（N）」标题，每条子调用复用嵌套态 ToolCard
+  assert.equal((html.match(/class="tool-children"/g) ?? []).length, 1);
+  assert.ok(html.includes('<span class="muted">子调用（2）</span>'));
+  assert.equal((html.match(/class="ev ev-tool_end ev-nested tool-child ev-expandable"/g) ?? []).length, 1);
+  assert.equal((html.match(/class="ev ev-error ev-nested tool-child ev-expandable"/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /tool-orphan-mark/, "归组在父卡下的子卡不加 ↳ 标识");
+
+  // 2. 仅展开一个嵌套子卡：子 <details> 受控 open、父卡保持折叠、按钮启用
+  expanded = setExpandedKey(expanded, bashChild.key, true);
+  html = render(items, expanded);
+  assert.equal(countOpenDetails(html), 1);
+  assert.match(html, /<details class="ev ev-tool_end ev-nested tool-child ev-expandable" open=""/);
+  assert.equal((html.match(/<details class="ev ev-error ev-nested tool-child ev-expandable">/g) ?? []).length, 1);
+  assert.equal(hasExpandedItem(expanded, items), true);
+
+  // 3. 展开父卡：父卡与其下子卡均 open，子调用列表位于父卡正文最前
+  expanded = setExpandedKey(expanded, parent.key, true);
+  html = render(items, expanded);
+  assert.equal(countOpenDetails(html), 2);
+  assert.match(html, /<details class="ev ev-tool_end ev-expandable" open=""/);
+  assert.ok(html.indexOf('class="tool-children"') < html.indexOf('class="ev-detail ev-code"'));
+
+  // 4. 全部折叠后重渲染：全部 details 恢复折叠、按钮禁用
+  expanded = clearExpandedKeys();
+  html = render(items, expanded);
+  assert.equal(countOpenDetails(html), 0);
+  assert.equal(hasExpandedItem(expanded, items), false);
+
+  // 5. 父卡仅有 children、无参数/输出正文时同样可展开；运行中父卡徽章为「运行中 M/N」
+  const onlyChildren = reduceTimelineItems([
+    { seq: 1, round: 1, kind: "tool_start", toolName: "codemode", toolCallId: "call_1", title: "codemode", preview: "codemode", timestamp: NESTED_T },
+    { seq: 2, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/1", title: "bash", preview: "ls", timestamp: NESTED_T },
+    { seq: 3, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_1/2", title: "bash", preview: "pwd", timestamp: NESTED_T },
+  ], true);
+  html = render(onlyChildren, expanded);
+  assert.match(html, /<details class="ev ev-tool_start ev-expandable">/);
+  assert.ok(html.includes('<span class="tool-children-badge is-running" title="bash ×2">运行中 2/2</span>'));
+  assert.equal(hasExpandedItem(setExpandedKey(expanded, onlyChildren[0].children[0].key, true), onlyChildren), true);
+
+  // 6. 顶层孤儿嵌套卡（父卡不在窗口）：标题前带 ↳ 标识与父调用提示
+  const [orphan] = reduceTimelineItems([
+    { seq: 1, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_9/1", title: "bash", detail: "ls", preview: "ls", timestamp: NESTED_T },
+  ], true);
+  html = render([orphan], expanded);
+  assert.ok(html.includes('<span class="tool-orphan-mark" title="父调用 call_9 不在当前事件窗口">↳ </span>'));
+  assert.doesNotMatch(html, /class="tool-children"/, "孤儿卡自身无子调用列表");
+  assert.doesNotMatch(html, /tool-children-badge/);
+});
+
+test("test_app_tsx_and_monitor_html_contain_parent_child_hierarchy_markers", () => {
+  const appSource = readFileSync(join(UI_SRC, "app.tsx"), "utf8");
+  const html = readFileSync(MONITOR_HTML, "utf8");
+  for (const marker of [
+    "tool-children",
+    "tool-children-badge",
+    "tool-children-summary",
+    "tool-children-composition",
+    "ev-nested tool-child",
+    "tool-orphan-mark",
+    "子调用（",
+    "↳ ",
+  ]) {
+    assert.ok(appSource.includes(marker), `app.tsx missing nested tool hierarchy marker: ${marker}`);
+    assert.ok(html.includes(marker), `monitor.html missing nested tool hierarchy marker: ${marker}`);
+  }
+  for (const marker of ["is-running", "is-error"]) {
+    assert.ok(html.includes(marker), `monitor.html missing badge state marker: ${marker}`);
+  }
+  // 带 children 的工具卡传入覆盖自身与所有已展开子项 key 的稳定 ExpandControl（签名缓存），
+  // 嵌套子卡同样经 toolExpandControl 取控制，而非沿用单 key 的 itemExpandControl
+  assert.match(
+    appSource,
+    /function toolExpandControl\(expand: ExpandControl, item: Extract<TimelineItem, \{ type: "tool" \}>\): ExpandControl \{/,
+  );
+  assert.match(appSource, /expand=\{toolExpandControl\(expand, item\)\}/);
+  assert.match(appSource, /expand=\{toolExpandControl\(expand, child\)\} isNested \/>/);
+  assert.ok(appSource.includes("if (cached && cached.signature === signature) return cached.control;"));
+  // 父卡即使只有 children 没有参数/输出也视为可展开
+  assert.ok(appSource.includes("const hasBody = Boolean(item.input || item.output) || children.length > 0;"));
+  assert.ok(appSource.includes("{!isNested && item.parentToolCallId && ("));
+  // 构建产物包含对应样式（主题变量 + 亮/暗色回退）
+  assert.match(html, /\.tool-children \{[^}]*border-left: 2px solid var\(--color-border-primary/);
+  assert.match(html, /\.ev\.ev-nested \{/);
 });

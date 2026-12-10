@@ -234,6 +234,194 @@ test("test_incremental_tool_end_and_assistant_finalize_update_only_target_items"
   });
 });
 
+// ---------- 2b. 嵌套工具调用（codemode 扇出）增量归约 ----------
+
+/**
+ * 构造嵌套 codemode 扇出的事件流：多个并发子调用、多层嵌套、迟到 / 孤儿结束、
+ * fallback 收口、跨轮同 toolCallId 的新候选模型重新归组、父卡缺失的孤儿子调用。
+ */
+function buildNestedCodemodeEvents() {
+  const ts = (n) => `2026-01-01T00:00:${String(n).padStart(2, "0")}.000Z`;
+  const events = [];
+  let seq = 0;
+  const push = (ev) => events.push({ seq: ++seq, timestamp: ts(seq), title: "", ...ev });
+
+  push({ kind: "thinking", round: 1, blockId: 0, detail: "批量检查", thinkingChars: 4 });
+  push({ kind: "tool_start", round: 1, toolName: "codemode", toolCallId: "call_1", detail: "await Promise.all([...])", preview: "codemode" });
+  push({ kind: "tool_start", round: 1, toolName: "bash", toolCallId: "call_1/1", detail: "npm test", preview: "npm test" });
+  push({ kind: "tool_start", round: 1, toolName: "read", toolCallId: "call_1/2", detail: "a.ts", preview: "a.ts" });
+  push({ kind: "tool_start", round: 1, toolName: "bash", toolCallId: "call_1/3", detail: "npm run build", preview: "npm run build" });
+  push({ kind: "tool_end", round: 1, toolName: "bash", toolCallId: "call_1/1", detail: "ok", durationMs: 3 });
+  push({ kind: "tool_end", round: 1, toolName: "bash", toolCallId: "call_1/3", detail: "boom", isError: true, durationMs: 4 });
+  push({ kind: "tool_start", round: 1, toolName: "read", toolCallId: "call_1/2/1", detail: "b.ts", preview: "b.ts" });
+  push({ kind: "fallback", round: 1, title: "模型顺延 (1/2): p1/m1 → p2/m2", detail: "[quota_or_rate_limit] HTTP 429" });
+  push({ kind: "tool_end", round: 1, toolName: "codemode", toolCallId: "call_1", detail: "late" });
+  push({ kind: "tool_start", round: 2, toolName: "codemode", toolCallId: "call_1", preview: "codemode" });
+  push({ kind: "tool_end", round: 2, toolName: "bash", toolCallId: "call_1/9", detail: "orphan" });
+  push({ kind: "tool_start", round: 2, toolName: "write", toolCallId: "call_1/1", preview: "c.ts" });
+  push({ kind: "tool_start", round: 2, toolName: "bash", toolCallId: "call_7/1", preview: "父卡缺失" });
+  push({ kind: "text_delta", round: 2, blockId: 1, detail: "输出" });
+  push({ kind: "tool_end", round: 2, toolName: "bash", toolCallId: "call_7/1", detail: "done" });
+  push({ kind: "tool_end", round: 2, toolName: "write", toolCallId: "call_1/1", detail: "w", isError: true });
+  return events;
+}
+
+test("test_nested_codemode_timeline_incremental_matches_full_at_every_split_point", () => {
+  const events = buildNestedCodemodeEvents();
+  for (const running of [true, false]) {
+    for (let split = 0; split <= events.length; split += 1) {
+      let state = appendTimelineEvents(createTimelineState(), events.slice(0, split), running);
+      state = appendTimelineEvents(state, events.slice(split), running);
+      state = finalizeTimelineRunningState(state, running);
+      assert.deepStrictEqual(
+        state.items,
+        reduceTimelineItems(events, running),
+        `split=${split} running=${running} 嵌套工具调用的增量与全量输出必须一致`,
+      );
+      assert.equal(state.eventCount, events.length);
+    }
+  }
+  // 逐段追加 + 每段 finalize 投影后继续作为输入（含 finalize(false) 后跨过 fallback 边界）：与全量归约逐段等价
+  for (const running of [true, false]) {
+    for (const size of [1, 2, 3, 5]) {
+      let state = createTimelineState();
+      for (let i = 0; i < events.length; i += size) {
+        const chunk = events.slice(i, i + size);
+        state = appendTimelineEvents(state, chunk, true);
+        state = finalizeTimelineRunningState(state, running);
+        assert.deepStrictEqual(
+          state.items,
+          reduceTimelineItems(events.slice(0, i + chunk.length), running),
+          `size=${size} at=${i} running=${running} 投影后继续追加必须与全量归约等价`,
+        );
+      }
+    }
+  }
+
+  // 全量归约的最终结构：子调用只出现在父卡 children 中，不重复出现在顶层
+  const settled = reduceTimelineItems(events, false);
+  assert.deepEqual(
+    settled.map((it) => (it.type === "tool" ? `tool:${it.toolCallId}` : `${it.type}:${it.round}`)),
+    ["thinking:1", "tool:call_1", "event:1", "tool:call_1", "round:2", "tool:call_1", "tool:call_7/1", "assistant:2"],
+  );
+  const [r1Parent, lateParentEnd] = settled.filter((it) => it.type === "tool" && it.round === 1);
+  assert.equal(r1Parent.status, "interrupted");
+  assert.equal(r1Parent.children?.length, 3);
+  assert.deepEqual(
+    r1Parent.children.map((c) => [c.toolCallId, c.status, c.parentToolCallId, (c.children ?? []).map((g) => [g.toolCallId, g.status, g.parentToolCallId])]),
+    [["call_1/1", "done", "call_1", []], ["call_1/2", "interrupted", "call_1", [["call_1/2/1", "interrupted", "call_1/2"]]], ["call_1/3", "error", "call_1", []]],
+  );
+  // fallback 清空索引后迟到的父 tool_end 无法合并，按原逻辑成为顶层孤儿卡
+  assert.equal(lateParentEnd.toolCallId, "call_1");
+  assert.equal(lateParentEnd.status, "done");
+  assert.equal(lateParentEnd.children, undefined);
+  const r2Parent = settled.find((it) => it.type === "tool" && it.round === 2 && it.toolCallId === "call_1");
+  assert.equal(r2Parent.status, "interrupted");
+  assert.deepEqual(
+    r2Parent.children.map((c) => [c.toolCallId, c.status]),
+    [["call_1/9", "done"], ["call_1/1", "error"]],
+  );
+  const orphanChild = settled.find((it) => it.type === "tool" && it.toolCallId === "call_7/1");
+  assert.equal(orphanChild.parentToolCallId, "call_7");
+  assert.equal(orphanChild.children, undefined);
+  // 父卡 + 子卡 + 孙调用的 key 全局唯一
+  const allKeys = [];
+  const walkKeys = (list) => {
+    for (const it of list) {
+      allKeys.push(it.key);
+      if (it.children) walkKeys(it.children);
+    }
+  };
+  walkKeys(settled);
+  assert.equal(allKeys.length, 14);
+  assert.equal(new Set(allKeys).size, allKeys.length);
+});
+
+test("test_nested_tool_call_updates_only_replace_target_child_and_ancestor_cards", () => {
+  const events = buildNestedCodemodeEvents();
+  // thinking + 父卡 + call_1/1 + call_1/2（均 running）
+  const state1 = appendTimelineEvents(createTimelineState(), events.slice(0, 4), true);
+  const [thinking1, parent1] = state1.items;
+  const [child11, child12] = parent1.children;
+
+  // 结束 call_1/1：仅父卡与 call_1/1 换新引用，thinking 与同父下 call_1/2 保持原引用
+  const state2 = appendTimelineEvents(state1, [events[5]], true);
+  assert.equal(state2.items.length, 2);
+  assert.equal(state2.items[0], thinking1, "无关历史项保持原引用");
+  const parent2 = state2.items[1];
+  assert.notEqual(parent2, parent1);
+  assert.notEqual(parent2.children[0], child11);
+  assert.equal(parent2.children[0].status, "done");
+  assert.equal(parent2.children[1], child12, "同父下未变子卡保持原引用");
+  assert.equal(state2.items[1].children.length, 2, "子调用不重复进入顶层");
+  // 输入 state 不被修改（不可变契约）
+  assert.equal(parent1.children[0], child11);
+  assert.equal(child11.status, "running");
+
+  // 新增子调用 call_1/3：仅父卡换引用，已有两个子卡引用均不变
+  const state3 = appendTimelineEvents(state2, [events[4]], true);
+  const parent3 = state3.items[1];
+  assert.notEqual(parent3, parent2);
+  assert.equal(parent3.children[0], parent2.children[0]);
+  assert.equal(parent3.children[1], parent2.children[1]);
+  assert.equal(parent3.children.length, 3);
+  assert.equal(state3.items[0], thinking1);
+
+  // 结束 call_1/3（error）后，孙调用 call_1/2/1 归组到嵌套子卡 call_1/2 下：仅 call_1/2 与父卡换引用
+  const state4 = appendTimelineEvents(state3, [events[6]], true);
+  const state5 = appendTimelineEvents(state4, [events[7]], true);
+  const parent5 = state5.items[1];
+  assert.equal(parent5.children[0], parent3.children[0]);
+  assert.equal(parent5.children[2], state4.items[1].children[2]);
+  assert.notEqual(parent5.children[1], parent3.children[1]);
+  assert.deepEqual(
+    parent5.children[1].children.map((g) => [g.toolCallId, g.status, g.parentToolCallId]),
+    [["call_1/2/1", "running", "call_1/2"]],
+  );
+  assert.equal(state5.items[0], thinking1);
+
+  // fallback：父卡、call_1/2 与孙调用收口为 interrupted；已 done / error 的子卡与 thinking 保持原引用
+  const fallbackState = appendTimelineEvents(state5, [events[8]], true);
+  assert.deepEqual(fallbackState.items.map((it) => it.type), ["thinking", "tool", "event"]);
+  const fallbackParent = fallbackState.items[1];
+  assert.equal(fallbackState.items[0], thinking1);
+  assert.equal(state5.items[1], parent5, "输入 state 不被修改");
+  assert.notEqual(fallbackParent, parent5);
+  assert.equal(fallbackParent.status, "interrupted");
+  assert.equal(fallbackParent.endedAt, events[8].timestamp);
+  assert.equal(fallbackParent.children[0], parent5.children[0], "已 done 子卡保持原引用");
+  assert.equal(fallbackParent.children[2], parent5.children[2], "已 error 子卡保持原引用");
+  assert.equal(fallbackParent.children[1].status, "interrupted");
+  assert.equal(fallbackParent.children[1].children[0].status, "interrupted");
+  assert.equal(parent5.children[1].status, "running");
+  // 无 running 项后 finalize(false) 不再产生新引用
+  assert.equal(finalizeTimelineRunningState(fallbackState, false), fallbackState);
+
+  // finalize(false)：父卡仍 running 但已无其他流式项时仅父卡树内 running 项收口；空追加返回原 state
+  assert.equal(appendTimelineEvents(state2, [], true), state2);
+  const settled2 = finalizeTimelineRunningState(state2, false);
+  assert.equal(settled2.items[0], thinking1, "非流式 thinking 保持原引用");
+  assert.equal(settled2.items[1].children[0], state2.items[1].children[0], "已 done 子卡保持原引用");
+  assert.equal(settled2.items[1].children[1].status, "interrupted");
+  assert.notEqual(settled2.items[1], state2.items[1]);
+
+  // 投影后的 state 继续追加：索引已同步到新引用，迟到的子 tool_end 仍合并到嵌套子卡而非生成孤儿卡
+  const lateReadEnd = { seq: 90, round: 1, kind: "tool_end", toolName: "read", toolCallId: "call_1/2", detail: "late-read", durationMs: 9, timestamp: "2026-01-01T00:09:00.000Z" };
+  const resumed = finalizeTimelineRunningState(appendTimelineEvents(settled2, [lateReadEnd], true), false);
+  assert.equal(resumed.items.filter((it) => it.type === "tool").length, 1);
+  const [resumedParent] = resumed.items.filter((it) => it.type === "tool");
+  assert.equal(resumedParent.status, "interrupted");
+  assert.equal(resumedParent.children[0], settled2.items[1].children[0], "未变子卡跨投影续写仍保持原引用");
+  assert.deepEqual(
+    resumedParent.children.map((c) => [c.toolCallId, c.status, c.output]),
+    [["call_1/1", "done", "ok"], ["call_1/2", "done", "late-read"]],
+  );
+  assert.deepStrictEqual(
+    resumed.items,
+    reduceTimelineItems([events[0], events[1], events[2], events[3], events[5], lateReadEnd], false),
+  );
+});
+
 // ---------- 3. 快照字段级比较 ----------
 
 function makeSummary(overrides = {}) {
