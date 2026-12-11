@@ -1455,6 +1455,29 @@ function resolveGlobalPiPackageDir() {
   return candidates.find((dir) => existsSync(join(dir, "dist", "index.js")));
 }
 
+/**
+ * 渲染扩展当前会给模型的 codemode 提示段。Pi 1.9.0+ 由扩展注册的 `before_agent_start` 处理器按
+ * runtime.getActiveTools()/getAllTools()（含 exposure）写入 `systemPromptOptions.sections.codemode`，
+ * 预算 0 时仍列出脚本可调用的工具名，并豁免 only 模式隐藏的 direct 工具声明；Pi 1.8.x 则作为 codemode
+ * 工具描述由 `prepareLoadout` 一并返回，预算 0 下不列任何工具（脚本经 ALL_TOOLS/searchTools 发现）。
+ * 两版都经 runtime.* 委托，故可在测试中覆盖。
+ */
+function renderCodemodeSection(loaded, def, loadout) {
+  const result = def.prepareLoadout(loadout);
+  const handlers = loaded.extensions[0].handlers.get("before_agent_start") ?? [];
+  if (handlers.length > 0) {
+    const event = { systemPromptOptions: { sections: {} } };
+    for (const handler of handlers) handler(event);
+    return { result, section: event.systemPromptOptions.sections.codemode ?? "", hasPromptSection: true };
+  }
+  return { result, section: result.descriptions?.codemode ?? "", hasPromptSection: false };
+}
+
+function assertDeclarationNotInlined(section, tool, where) {
+  assert.ok(!section.includes(tool.description), `${where}：inlineBudget 0 不应内联 ${tool.name} 的声明描述`);
+  assert.ok(!section.includes(`### \`${tool.name}\``), `${where}：inlineBudget 0 不应内联 ${tool.name} 的声明`);
+}
+
 test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) => {
   const piPkgDir = resolveGlobalPiPackageDir();
   if (!piPkgDir) {
@@ -1469,12 +1492,20 @@ test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) =
       name: "read",
       description: "Read file contents.",
       parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      // 非文本 outputSchema：Pi 1.9.0+ 的 on 模式只为脚本调用有返回值形状的 direct 工具追加说明
+      outputSchema: { type: "object", properties: { text: { type: "string" } } },
     };
     const mcpTool = {
       name: "mcp__demo__ping",
       description: "Ping demo server.",
       parameters: { type: "object", properties: {} },
     };
+    // Pi 1.9.0+ 的 before_agent_start 处理器按 getAllTools() 的 exposure 决定列哪些工具、按 active 集识别 only 模式隐藏的 direct 工具
+    const toolInfos = [
+      { ...readTool, exposure: "direct", namespace: undefined, promptGuidelines: [] },
+      { ...mcpTool, exposure: "codemode", namespace: undefined, promptGuidelines: [] },
+    ];
+    const activeTools = ["codemode", readTool.name, mcpTool.name];
     const loadout = {
       declared: [readTool, mcpTool],
       callable: [readTool, mcpTool],
@@ -1483,30 +1514,45 @@ test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) =
       getPromptGuidelines: () => [],
     };
 
-    // 1. codemode-on-ext.ts：即使 settings 返回相反的 mode="only"，prepareLoadout 仍锁定 on（不隐藏 direct 工具）
-    const loadedOn = await discoverAndLoadExtensions([CODEMODE_ON_EXTENSION_PATH], isolatedDir, isolatedDir);
-    assert.deepEqual(loadedOn.errors, []);
-    assert.equal(loadedOn.extensions.length, 1);
-    loadedOn.runtime.getSettings = () => ({ codemode: { mode: "only", inlineBudget: 9999 } });
-    const onDef = loadedOn.extensions[0].tools.get("codemode")?.definition;
-    assert.ok(onDef && typeof onDef.prepareLoadout === "function");
-    const onResult = onDef.prepareLoadout(loadout);
-    assert.deepEqual(onResult.hiddenDeclarations, []);
-    assert.ok(onResult.descriptions.read?.includes("Codemode:"));
-    assert.ok(onResult.descriptions.codemode?.includes("mcp__demo__ping"));
+    // settings 漂移为相反 mode 与非零预算：扩展必须靠显式参数（mode 锁定 + inlineBudget: 0）覆盖
+    const load = async (extensionPath, settings) => {
+      const loaded = await discoverAndLoadExtensions([extensionPath], isolatedDir, isolatedDir);
+      assert.deepEqual(loaded.errors, []);
+      assert.equal(loaded.extensions.length, 1);
+      loaded.runtime.getSettings = () => settings;
+      loaded.runtime.getActiveTools = () => activeTools;
+      loaded.runtime.getAllTools = () => toolInfos;
+      const def = loaded.extensions[0].tools.get("codemode")?.definition;
+      assert.ok(def && typeof def.prepareLoadout === "function");
+      return { loaded, def };
+    };
 
-    // 2. codemode-only-ext.ts：即使 settings 返回相反的 mode="on"，prepareLoadout 仍锁定 only（隐藏 direct 工具）
-    const loadedOnly = await discoverAndLoadExtensions([CODEMODE_ONLY_EXTENSION_PATH], isolatedDir, isolatedDir);
-    assert.deepEqual(loadedOnly.errors, []);
-    assert.equal(loadedOnly.extensions.length, 1);
-    loadedOnly.runtime.getSettings = () => ({ codemode: { mode: "on", inlineBudget: 100 } });
-    const onlyDef = loadedOnly.extensions[0].tools.get("codemode")?.definition;
-    assert.ok(onlyDef && typeof onlyDef.prepareLoadout === "function");
-    const onlyResult = onlyDef.prepareLoadout(loadout);
-    assert.deepEqual(onlyResult.hiddenDeclarations, ["read"]);
-    assert.equal(onlyResult.descriptions.read, undefined);
-    assert.ok(onlyResult.descriptions.codemode?.includes("read"));
-    assert.ok(onlyResult.descriptions.codemode?.includes("mcp__demo__ping"));
+    // 1. codemode-on-ext.ts：即使 settings 返回相反的 mode="only" 与 inlineBudget=9999，仍锁定 on + 预算 0（不隐藏 direct 工具）
+    const on = await load(CODEMODE_ON_EXTENSION_PATH, { codemode: { mode: "only", inlineBudget: 9999 } });
+    const onRendered = renderCodemodeSection(on.loaded, on.def, loadout);
+    assert.deepEqual(onRendered.result.hiddenDeclarations ?? [], []);
+    assert.ok(onRendered.result.descriptions?.read?.includes("Codemode:"));
+    assert.ok(onRendered.section.length > 0, "on 模式应生成 codemode 提示段");
+    assertDeclarationNotInlined(onRendered.section, mcpTool, "on 模式");
+
+    // 2. codemode-only-ext.ts：即使 settings 返回相反的 mode="on" 与 inlineBudget=100，仍锁定 only + 预算 0（隐藏 direct 工具）
+    const only = await load(CODEMODE_ONLY_EXTENSION_PATH, { codemode: { mode: "on", inlineBudget: 100 } });
+    const onlyRendered = renderCodemodeSection(only.loaded, only.def, loadout);
+    assert.deepEqual(onlyRendered.result.hiddenDeclarations, [readTool.name]);
+    assert.ok(onlyRendered.section.length > 0, "only 模式应生成 codemode 提示段");
+    assertDeclarationNotInlined(onlyRendered.section, mcpTool, "only 模式");
+
+    if (onRendered.hasPromptSection && onlyRendered.hasPromptSection) {
+      // Pi 1.9.0+：预算 0 仍列出脚本可调用的工具名；only 模式隐藏的 direct 工具声明为内联豁免集，预算 0 也完整列出
+      assert.ok(onRendered.section.includes(mcpTool.name), "on 模式应列出脚本可调用的 codemode 工具名");
+      assert.ok(onlyRendered.section.includes(readTool.name), "only 模式应列出被隐藏的 direct 工具名");
+      assert.ok(onlyRendered.section.includes(mcpTool.name), "only 模式应列出脚本可调用的 codemode 工具名");
+      assert.ok(onlyRendered.section.includes(readTool.description), "only 模式应完整内联被隐藏的 read 声明");
+      assert.ok(onlyRendered.section.includes("### `read`"), "only 模式应完整内联被隐藏的 read 声明");
+    } else {
+      // Pi 1.8.x：预算 0 下不列任何工具名、无内联豁免；升级到 1.9.0+ 后由上述分支覆盖
+      t.diagnostic("Pi < 1.9.0：codemode 提示段预算 0 不列工具名且 only 模式无内联豁免");
+    }
   } finally {
     rmSync(isolatedDir, { recursive: true, force: true });
   }

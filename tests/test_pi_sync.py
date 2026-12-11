@@ -788,7 +788,7 @@ class PiSyncTest(unittest.TestCase):
         data = json.loads(lock_path.read_text(encoding="utf-8"))
         self.assertEqual(set(data), {"package", "version"}, msg="锁定文件只应包含 package 与 version 两键")
         self.assertEqual(data["package"], "@earendil-works/pi-coding-agent")
-        self.assertEqual(data["version"], "1.8.0")
+        self.assertEqual(data["version"], "1.9.1")
         self.assertRegex(data["version"], r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$")
         self.assertFalse(data["version"].startswith(("^", "~", ">", "<", "=", "*")))
         self.assertNotIn(data["version"], ("latest", "next", "dev"))
@@ -797,11 +797,11 @@ class PiSyncTest(unittest.TestCase):
         """已是锁定版本时，不传 --skip-install 也不调用 npm（幂等、零联网）。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp).resolve()
-            env, fake_pkg, npm_log = self._lock_fixture(tmp_path, "1.8.0")
+            env, fake_pkg, npm_log = self._lock_fixture(tmp_path, "1.9.1")
             env["FAKE_NPM_FAIL"] = "1"  # 任何意外的 npm 调用都会失败，双保险
             res = self._run_init_pi(env)
             self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
-            self.assertIn("已锁定为 @earendil-works/pi-coding-agent@1.8.0", res.stdout)
+            self.assertIn("已锁定为 @earendil-works/pi-coding-agent@1.9.1", res.stdout)
             self.assertEqual(self._npm_calls(npm_log), [], msg="已锁定时不得调用 npm")
 
     def test_init_pi_version_mismatch_or_missing_dry_run_and_skip(self) -> None:
@@ -810,7 +810,7 @@ class PiSyncTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp).resolve()
                 env, fake_pkg, npm_log = self._lock_fixture(tmp_path, installed)
-                expected_cmd = "npm install -g @earendil-works/pi-coding-agent@1.8.0 --no-audit --no-fund"
+                expected_cmd = "npm install -g @earendil-works/pi-coding-agent@1.9.1 --no-audit --no-fund"
 
                 dry = self._run_init_pi(env, "--dry-run")
                 self.assertEqual(dry.returncode, 0, msg=dry.stderr)
@@ -851,15 +851,15 @@ class PiSyncTest(unittest.TestCase):
                         env["PI_NPM_REGISTRY"] = registry
                     res = self._run_init_pi(env)
                     self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
-                    expected = ["install", "-g", "@earendil-works/pi-coding-agent@1.8.0", "--no-audit", "--no-fund"]
+                    expected = ["install", "-g", "@earendil-works/pi-coding-agent@1.9.1", "--no-audit", "--no-fund"]
                     if registry:
                         expected += ["--registry", registry]
                     self.assertEqual(self._npm_calls(npm_log), [expected], msg="npm 参数必须精确匹配锁版安装命令")
                     self.assertEqual(
                         json.loads((fake_pkg / "package.json").read_text(encoding="utf-8"))["version"],
-                        "1.8.0",
+                        "1.9.1",
                     )
-                    self.assertIn("已对齐到 @earendil-works/pi-coding-agent@1.8.0", res.stdout)
+                    self.assertIn("已对齐到 @earendil-works/pi-coding-agent@1.9.1", res.stdout)
                     for asset in ("docs", "examples", "schemas", "README.md"):
                         link = tmp_path / "pi-docs" / asset
                         self.assertTrue(link.is_symlink(), msg=f"安装后缺少 pi-docs 软链: {link}")

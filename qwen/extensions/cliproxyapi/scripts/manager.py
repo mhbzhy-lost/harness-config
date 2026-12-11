@@ -16,6 +16,7 @@ Qwen Code（SessionStart hook）与 Pi（pi/extensions/cliproxyapi）共用同�
 
 init-config 仅在 config.yaml 不存在时生成跨机安全基线（Antigravity 别名、身份清洗与冷却/重试保护）；
 sync-config 对已有旧 config.yaml 做**非破坏性增量补齐**（只补缺失的 routing: / oauth.model-alias.antigravity: / oauth.providers.antigravity: 段，
+以及既有 providers.antigravity.sensitive-patterns-replace: 缺失的 Pi 1.9.1+ <model> 段剥离规则；
 绝不覆盖用户手改的 server/port/server-id/proxy-url/auth-dir/已有别名/注释），由 init-qwen.sh / init-pi.sh 调用。
 """
 import fcntl
@@ -195,7 +196,8 @@ def has_credentials():
 # 跨机安全基线（纯字符串拼接，本机无 PyYAML）：
 # - routing.retry 关闭重试、cooldown 持久化冷却状态；
 # - oauth.providers.antigravity 的 tos-pause-window 与敏感词/正则替换，用于 Antigravity 防风控身份清洗
-#   （Pi 系统提示自述、CLIProxyAPI/codex-proxy 网关名、Qwen Code 署名与 <docs> 段）。
+#   （Pi 系统提示自述、CLIProxyAPI/codex-proxy 网关名、Qwen Code 署名、<docs> 段，以及 Pi 1.9.1 新增、
+#   自述模型 id 与 provider 的 <model> 段）。升级 Pi 版本时须核对新版系统提示词分段并同步补充剥离规则。
 ROUTING_BASELINE = (
     "routing:\n"
     "  retry:\n"
@@ -217,6 +219,9 @@ MODEL_ALIAS_ANTIGRAVITY_BLOCK = (
     '        alias: "gemini-4-hydrogen"\n'
     "        fork: true\n"
 )
+# Pi 1.9.1 新增的 <model> 系统提示段剥离规则：既拼入 ANTIGRAVITY_PROVIDER_BLOCK（init-config 新建配置），
+# 也由 sync_config 按既有 sensitive-patterns-replace: 的缩进增量补入旧 config.yaml（见 _plan_antigravity_model_rule）
+ANTIGRAVITY_MODEL_PATTERN = r"(?s)<model>.*?</model>\n?"
 ANTIGRAVITY_PROVIDER_BLOCK = (
     "    antigravity:\n"
     '      tos-pause-window: "6h"\n'
@@ -232,6 +237,8 @@ ANTIGRAVITY_PROVIDER_BLOCK = (
     "        - pattern: 'You are Qwen Code,[^\\n.]*\\.'\n"
     '          replacement: "You are a helpful coding assistant."\n'
     "        - pattern: '(?s)<docs>.*?</docs>\\n?'\n"
+    '          replacement: ""\n'
+    f"        - pattern: '{ANTIGRAVITY_MODEL_PATTERN}'\n"
     '          replacement: ""\n'
 )
 
@@ -303,6 +310,62 @@ def _sub_block_end(lines, start, end):
     return pos
 
 
+def _indent_width(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _block_end(lines, start, end, indent):
+    """缩进块结束行：从 start 起，遇到第一条非空且缩进 <= indent 空格的行即止（start 为块首行之后）。"""
+    pos = start
+    while pos < end:
+        line = lines[pos]
+        if line.strip() and _indent_width(line) <= indent:
+            break
+        pos += 1
+    return pos
+
+
+_SENSITIVE_PATTERNS = re.compile(r"^( +)sensitive-patterns-replace\s*:")
+
+
+def _plan_antigravity_model_rule(lines, oauth_start, oauth_end):
+    """oauth.providers.antigravity 已有 sensitive-patterns-replace: 但缺 <model> 剥离规则时，增量插入该规则。
+
+    - 只认 `  providers:` 子块内的 `antigravity:`；其下没有 sensitive-patterns-replace:（纯用户自定义块）则不动；
+    - antigravity: 块内任何位置已出现 <model>（已同步过或用户自带规则）则不重复插入；
+    - 规则按既有 sensitive-patterns-replace: 下首条列表项的缩进生成，插在该子块末尾（跳过尾随空行），
+      绝不改写任何既有行与注释；列表项与键同缩进（indentless sequence）时无法靠缩进可靠定位子块末尾，保持不动。
+    返回 (插入位置, 行列表, 摘要标签) 或 None。
+    """
+    oauth_lines = lines[oauth_start:oauth_end]
+    sub_idx = next((i for i, l in enumerate(oauth_lines) if re.match(r"^  providers:\s*(#.*)?$", l)), None)
+    if sub_idx is None:
+        return None
+    child_start = oauth_start + sub_idx + 1
+    child_end = _sub_block_end(lines, child_start, oauth_end)
+    ag_idx = next((i for i in range(child_start, child_end) if _ANTIGRAVITY.match(lines[i])), None)
+    if ag_idx is None:
+        return None
+    ag_end = _block_end(lines, ag_idx + 1, child_end, _indent_width(lines[ag_idx]))
+    if any("<model>" in l for l in lines[ag_idx:ag_end]):
+        return None
+    spr_idx = next((i for i in range(ag_idx + 1, ag_end) if _SENSITIVE_PATTERNS.match(lines[i])), None)
+    if spr_idx is None:
+        return None
+    key_indent = _indent_width(lines[spr_idx])
+    first_item = next((lines[i] for i in range(spr_idx + 1, ag_end)
+                       if lines[i].strip() and not lines[i].strip().startswith("#")), None)
+    if first_item is not None and _indent_width(first_item) <= key_indent:
+        return None
+    item_indent = _indent_width(first_item) if first_item is not None else key_indent + 2
+    spr_end = _block_end(lines, spr_idx + 1, ag_end, key_indent)
+    block = [
+        " " * item_indent + f"- pattern: '{ANTIGRAVITY_MODEL_PATTERN}'",
+        " " * (item_indent + 2) + 'replacement: ""',
+    ]
+    return (_trim_trailing_empty(lines, spr_idx + 1, spr_end), block, "providers.antigravity.sensitive-patterns-replace:<model>")
+
+
 def _plan_oauth_child(lines, oauth_start, oauth_end, sub_key, child_block, tail_additions, plan_inserts):
     """独立判断 oauth.<sub_key>.antigravity 是否缺失，缺失则补齐（不改写任何既有行）。
 
@@ -319,15 +382,16 @@ def _plan_oauth_child(lines, oauth_start, oauth_end, sub_key, child_block, tail_
     child_end = _sub_block_end(lines, child_start, oauth_end)
     if any(_ANTIGRAVITY.match(l) for l in lines[child_start:child_end]):
         return
-    plan_inserts.append((_trim_trailing_empty(lines, child_start, child_end), child_block))
+    plan_inserts.append((_trim_trailing_empty(lines, child_start, child_end), child_block, None))
 
 
 def _plan_sync(lines):
-    """计算增量补齐计划，返回 [(插入位置, 待插入行列表)]；空列表表示无需变更。
+    """计算增量补齐计划，返回 [(插入位置, 待插入行列表, 摘要标签)]；空列表表示无需变更。
 
     以行为单位做轻量结构识别（仅依赖“顶层键顶格、oauth 子键 2 空格缩进”这两条缩进约定），
     不解析也不改写任何既有行，因此用户的手改内容与注释全部原样保留。
-    routing / oauth.model-alias.antigravity / oauth.providers.antigravity 三项独立判断，各自缺失才补。
+    routing / oauth.model-alias.antigravity / oauth.providers.antigravity 三项独立判断，各自缺失才补；
+    已有 oauth.providers.antigravity 且带 sensitive-patterns-replace: 但缺 <model> 剥离规则时，仅在该子块末尾追加规则。
     只认对应子块内的 antigravity:（其它位置的同名键不算）。
     """
     plan = []
@@ -347,7 +411,7 @@ def _plan_sync(lines):
         if insert_at is None:
             eof_blocks.append(block)
         else:
-            plan.append((insert_at, block))
+            plan.append((insert_at, block, None))
 
     # 2./3. oauth.model-alias.antigravity 与 oauth.providers.antigravity 独立补齐
     oauth_range = next(((s, e) for k, s, e in ranges if k == "oauth"), None)
@@ -364,16 +428,20 @@ def _plan_sync(lines):
                           MODEL_ALIAS_ANTIGRAVITY_BLOCK.rstrip("\n").split("\n")[1:], tail_additions, plan_inserts)
         _plan_oauth_child(lines, oauth_start, oauth_end, "providers",
                           ANTIGRAVITY_PROVIDER_BLOCK.rstrip("\n").split("\n"), tail_additions, plan_inserts)
+        # providers.antigravity 已存在时 _plan_oauth_child 不动；此处仅在其 sensitive-patterns-replace: 末尾追加 <model> 规则
+        model_rule = _plan_antigravity_model_rule(lines, oauth_start, oauth_end)
+        if model_rule:
+            plan_inserts.append(model_rule)
         plan.extend(plan_inserts)
         if tail_additions:
             block = [line for chunk in tail_additions for line in chunk]
-            plan.append((_trim_trailing_empty(lines, oauth_start + 1, oauth_end), block))
+            plan.append((_trim_trailing_empty(lines, oauth_start + 1, oauth_end), block, None))
 
     if eof_blocks:
         block = [line for chunk in eof_blocks for line in chunk]
         if lines and lines[-1].strip():
             block = [""] + block  # 原文件末行无换行时先补一个行结束
-        plan.append((len(lines), block))
+        plan.append((len(lines), block, None))
     return plan
 
 
@@ -381,7 +449,8 @@ def sync_config(dry_run=False):
     """对已有 config.yaml 非破坏性增量补齐跨机安全基线；返回是否需要变更。
 
     - config.yaml 不存在：静默 no-op（不建目录、不建文件；首建请用 init-config）。
-    - 只补缺失的顶层 routing: 段与 oauth.model-alias.antigravity: / oauth.providers.antigravity: 段，绝不改写既有行。
+    - 只补缺失的顶层 routing: 段与 oauth.model-alias.antigravity: / oauth.providers.antigravity: 段，
+      以及既有 providers.antigravity.sensitive-patterns-replace: 缺失的 <model> 剥离规则，绝不改写既有行。
     - 无缺失项：严格 no-op（不写文件、不备份），连续执行幂等。
     - 有变更：先备份 config.yaml.bak-<YYYYMMDDHHMMSS>（0600），再原子写回（0600）；dry_run 仅预览。
     """
@@ -392,18 +461,19 @@ def sync_config(dry_run=False):
     if not plan:
         return False
     summary = []
-    for pos, block in plan:
-        # 以插入段内缩进为 0/2 空格的键名概括该段（如 "routing:"、"model-alias:+providers:"）
-        keys = [l.strip() for l in block if re.match(r"^(?:  )?\S.*:\s*$", l)]
-        key = "+".join(dict.fromkeys(keys)) or "段"
-        summary.append(f"{key}（第 {pos + 1} 行前插入 {len(block)} 行）")
+    for pos, block, label in plan:
+        if label is None:
+            # 以插入段内缩进为 0/2 空格的键名概括该段（如 "routing:"、"model-alias:+providers:"）
+            keys = [l.strip() for l in block if re.match(r"^(?:  )?\S.*:\s*$", l)]
+            label = "+".join(dict.fromkeys(keys)) or "段"
+        summary.append(f"{label}（第 {pos + 1} 行前插入 {len(block)} 行）")
     desc = "；".join(summary)
     if dry_run:
         print(f"[dry-run] cliproxyapi: {CONFIG} 将补齐: {desc}")
         return True
     # 自下而上应用插入，保证前面的位置不失效；同一位置的多个插入按计划倒序应用，
     # 使“子块末尾插入”（先计划）最终落在“oauth 块末尾追加”（后计划）之前，保持嵌套正确
-    for _, (pos, block) in sorted(enumerate(plan), key=lambda t: (t[1][0], t[0]), reverse=True):
+    for _, (pos, block, _) in sorted(enumerate(plan), key=lambda t: (t[1][0], t[0]), reverse=True):
         lines[pos:pos] = block
     content = "\n".join(lines)
     if not content.endswith("\n"):

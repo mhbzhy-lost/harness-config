@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -41,6 +42,16 @@ ANTIGRAVITY_PROVIDER_BLOCK = (
     '          replacement: "You are a helpful coding assistant."\n'
     "        - pattern: '(?s)<docs>.*?</docs>\\n?'\n"
     '          replacement: ""\n'
+    "        - pattern: '(?s)<model>.*?</model>\\n?'\n"
+    '          replacement: ""\n'
+)
+
+
+# Pi 1.9.1 系统提示新增的 <model> 段（system-prompt.js 的 renderModel），Antigravity 通道须整段剥离
+PI_1_9_1_MODEL_SECTION = (
+    "<model>\n"
+    "You are powered by the model gemini-4-neon (id: gemini-4-neon, provider: cliproxyapi).\n"
+    "</model>\n"
 )
 
 
@@ -509,6 +520,102 @@ class SyncConfigTest(unittest.TestCase):
         self.assertIn("routing:\n  retry:\n    request-retry: 0\n", text)
         self.assertIn("    k: 1\n\noauth:\n" + MODEL_ALIAS_ANTIGRAVITY_BLOCK + "  providers:\n    antigravity:\n", text)
         self.assertEqual(self.sync().stdout.strip(), "")
+
+    def test_sync_config_appends_model_rule_to_existing_antigravity_patterns(self) -> None:
+        """已有 providers.antigravity 带 sensitive-patterns-replace: 但缺 <model> 规则：仅在子块末尾追加两行，原行与注释全部保留。"""
+        original = (
+            "routing:\n"
+            "  retry:\n"
+            "    request-retry: 0\n"
+            "oauth:\n"
+            '  auth-dir: "/x/auth"\n'
+            "  providers:\n"
+            "    antigravity:\n"
+            '      tos-pause-window: "1h"\n'
+            "      # 自定义敏感词\n"
+            "      sensitive-words-replace:\n"
+            '        "foo": "bar"\n'
+            "      sensitive-patterns-replace:\n"
+            "        - pattern: 'You are Qwen Code,[^\\n.]*\\.'\n"
+            '          replacement: "You are a helpful coding assistant."\n'
+            "        - pattern: '(?s)<docs>.*?</docs>\\n?'\n"
+            '          replacement: ""\n'
+            "        - pattern: 'my-own-rule'\n"
+            '          replacement: "x"\n'
+            "          # 规则后尾注释\n"
+            "    another-provider:\n"
+            "      key: 1\n"
+            "  model-alias:\n"
+            "    antigravity:\n"
+            '      - name: "a"\n'
+        )
+        self.config.write_text(original, encoding="utf-8")
+
+        # dry-run 仅预览，精确指出子块与插入位置
+        dry = self.sync("--dry-run")
+        self.assertIn("[dry-run]", dry.stdout)
+        self.assertIn("providers.antigravity.sensitive-patterns-replace:<model>（第 20 行前插入 2 行）", dry.stdout)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original, "dry-run 不得改动文件")
+        self.assertEqual(self.backups(), [])
+
+        res = self.sync()
+        self.assertIn("已增量补齐: providers.antigravity.sensitive-patterns-replace:<model>（第 20 行前插入 2 行）", res.stdout)
+        text = self.config.read_text(encoding="utf-8")
+        inserted = [
+            "        - pattern: '(?s)<model>.*?</model>\\n?'",
+            '          replacement: ""',
+        ]
+        lines = text.splitlines()
+        idx = lines.index(inserted[0])
+        self.assertEqual(idx, 19, "应插在用户尾注释之后、同级 another-provider: 之前")
+        self.assertEqual(lines[idx:idx + 2], inserted)
+        self.assertEqual("\n".join(lines[:idx] + lines[idx + 2:]) + "\n", original, "除追加的两行外不得改写任何既有行或顺序")
+        self.assertEqual(text.count("<model>"), 1, "不得重复插入")
+        # 备份为原文（0600）
+        backups = self.backups()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((self.state / backups[0]).read_text(encoding="utf-8"), original)
+        self.assertEqual((self.state / backups[0]).stat().st_mode & 0o777, 0o600)
+
+        # 二次执行：严格幂等，无变更、无新备份
+        snapshot = self.config.read_bytes()
+        second = self.sync()
+        self.assertEqual(second.stdout.strip(), "")
+        self.assertEqual(self.config.read_bytes(), snapshot)
+        self.assertEqual(self.backups(), backups)
+
+    def test_sync_config_leaves_custom_antigravity_patterns_alone(self) -> None:
+        """antigravity: 无 sensitive-patterns-replace:（纯用户自定义块）或已自带 <model> 规则：均不插入、不备份。"""
+        cases = {
+            "无 sensitive-patterns-replace": '      tos-pause-window: "1h"\n      sensitive-words-replace:\n        "foo": "bar"\n',
+            "用户自带 <model> 规则": "      sensitive-patterns-replace:\n        - pattern: '(?s)<model>[^<]*</model>'\n          replacement: ''\n",
+            "<model> 仅见于注释也保守跳过": "      sensitive-patterns-replace:\n        # <model> 由我手工维护\n        - pattern: '(?s)<docs>.*?</docs>'\n          replacement: ''\n",
+        }
+        for name, antigravity_block in cases.items():
+            original = (
+                "routing:\n  retry:\n    request-retry: 0\n"
+                "oauth:\n  auth-dir: \"/x/auth\"\n  providers:\n    antigravity:\n" + antigravity_block
+                + "  model-alias:\n    antigravity:\n      - name: \"a\"\n"
+            )
+            self.config.write_text(original, encoding="utf-8")
+            res = self.sync()
+            self.assertEqual(res.stdout.strip(), "", msg=name)
+            self.assertEqual(self.sync("--dry-run").stdout.strip(), "", msg=name)
+            self.assertEqual(self.config.read_text(encoding="utf-8"), original, msg=name)
+            self.assertEqual(self.backups(), [], msg=name)
+
+    def test_model_rule_strips_pi_1_9_1_model_section(self) -> None:
+        """init-config 写入的 <model> 剥离正则须能完整移除 Pi 1.9.1 渲染的 <model> 系统提示段（含多处出现）。"""
+        res = run_manager(self.env, "init-config")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        text = self.config.read_text(encoding="utf-8")
+        match = re.search(r"^\s*- pattern: '(?P<pattern>\(\?s\)<model>.*?)'\s*$", text, re.MULTILINE)
+        self.assertIsNotNone(match, "init-config 基线应包含 <model> 剥离规则")
+        # YAML 单引号内的字面值（\n 为反斜杠 + n），即 Go RE2 实际收到的正则
+        pattern = match.group("pattern")
+        self.assertEqual(pattern, r"(?s)<model>.*?</model>\n?")
+        prompt = "You are a coding assistant running inside pi.\n" + PI_1_9_1_MODEL_SECTION + "<other>\nkeep\n</other>\n" + PI_1_9_1_MODEL_SECTION
+        self.assertEqual(re.sub(pattern, "", prompt), "You are a coding assistant running inside pi.\n<other>\nkeep\n</other>\n")
 
     def test_sync_config_fills_model_alias_antigravity_independently(self) -> None:
         alias_tail = MODEL_ALIAS_ANTIGRAVITY_BLOCK.split("\n", 2)[2].rstrip("\n") + "\n"
