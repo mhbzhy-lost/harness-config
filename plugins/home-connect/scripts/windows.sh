@@ -29,22 +29,22 @@ network_check() {
     WINDOWS_SELECTED_PATH=tailscale
     return 0
   fi
-  if "$LAN" require >/dev/null 2>&1; then
+  if "$LAN" require </dev/null >/dev/null 2>&1; then
     export WINDOWS_HOST_OVERRIDE="$WINDOWS_LAN_HOST"
     WINDOWS_SELECTED_PATH=lan
-  elif tailscale_windows_available && "$WIN" --check >/dev/null 2>&1; then
+  elif tailscale_windows_available </dev/null && "$WIN" --check </dev/null >/dev/null 2>&1; then
     WINDOWS_SELECTED_PATH=tailscale
   elif [[ -f "$ROOT/config/relay.env" ]] && grep -Eq '^WINDOWS_RELAY_PORT=[0-9]+' "$ROOT/config/relay.env"; then
     export WINDOWS_VIA_RELAY=1
     WINDOWS_SELECTED_PATH=relay
-  elif tailscale_windows_available; then
+  elif tailscale_windows_available </dev/null; then
     WINDOWS_SELECTED_PATH=tailscale
   else
     echo "lan=unproven：Windows 管理入口需要家庭局域网、Tailscale 在线或 WINDOWS_RELAY_PORT 中继" >&2
     exit 1
   fi
 }
-windows_check() { network_check; "$WIN" --check >/dev/null; }
+windows_check() { network_check; "$WIN" --check </dev/null >/dev/null; }
 
 case "${1:-windows}" in
   win-sh)
@@ -55,9 +55,9 @@ case "${1:-windows}" in
     # 用法二：connect.sh win-sh '<PowerShell 代码>'（bash 单引号包裹；PS 代码里不能有裸单引号，
     #   有则改用法一——PS 单引号串/here-string @'…'@ 与 bash 单引号嵌套要 '\'' 转义，事故高发）
     shift
-    network_check
     # BSD mktemp 的模板必须以 X 结尾（带 .ps1 后缀会被当字面名，并发第二次必撞），
-    # 所以临时文件不带后缀，内容与清理逻辑不受影响
+    # 所以临时文件不带后缀，内容与清理逻辑不受影响。
+    # 先消费 stdin 再跑 network_check：防止探测子进程（如 ssh --check）吞掉脚本 stdin，且空脚本可立即失败。
     tmp_ps="$(mktemp /tmp/win-sh-XXXXXXXXXXXX)" || exit 1
     trap 'rm -f "$tmp_ps"' EXIT
     if [[ -z "${1:-}" || "${1:-}" == "-" ]]; then
@@ -72,6 +72,7 @@ case "${1:-windows}" in
       printf '%s\n' "$1" > "$tmp_ps"
     fi
     [[ -s "$tmp_ps" ]] || { echo "win-sh 脚本为空" >&2; exit 2; }
+    network_check
     # 复用 win-exec 的完整通道（编码/落盘/执行全走同一份逻辑）；不用 exec——要保住 EXIT trap 清理
     if [[ "${WINDOWS_SELECTED_PATH:-}" == "tailscale" ]]; then
       WINDOWS_FORCE_TS=1 "$0" win-exec "$tmp_ps"

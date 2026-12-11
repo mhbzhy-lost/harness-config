@@ -106,7 +106,7 @@ fi
 case "${1:-connect}" in
   --check|status)
     rc=0
-    "$SSH_BIN" -F "$tmp" -o BatchMode=yes windows-openssh-target 'cmd.exe /d /c echo WINDOWS_OPENSSH_OK' >/dev/null 2>"$errtmp" || rc=$?
+    "$SSH_BIN" -n -F "$tmp" -o BatchMode=yes windows-openssh-target 'cmd.exe /d /c echo WINDOWS_OPENSSH_OK' </dev/null >/dev/null 2>"$errtmp" || rc=$?
     pq_filter <"$errtmp" >&2
     [[ $rc -eq 0 ]] || exit $rc
     echo 'windows_openssh=ok'
