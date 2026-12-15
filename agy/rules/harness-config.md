@@ -58,5 +58,5 @@ trigger: always_on
 
 ## Swarm 模式
 
-- 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `hydrogen`（含添加 worker 或切换模型）；在 Swarm 模式下使用其他模型（如 `carbon`、`claude`）必须先获得用户显式授权。
+- 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `hydrogen`（含添加 worker 或切换模型）。
 - 在 Swarm 模式下使用 `carbon` 或 Claude 系列模型（含添加 worker 或切换模型）时，仅限用于**只读审查代码或计划**，禁止将其用于编码实现、命令执行、调研探索或其他任何非审查任务；唯一豁免是审查流程内允许调用 `node ~/.gemini/config/plugins/code-review/src/cli.ts`（读取切片、查影响面、写审查台账，参数与 MCP 工具一致）以及只读查看源码，仍禁止编码实现、构建测试或其他任何命令执行。

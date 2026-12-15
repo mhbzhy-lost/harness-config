@@ -5,7 +5,7 @@
 #   3. 确保 ~/.gemini/config/skills.json 的 entries 含 <仓库根>/skills（保留已有条目）
 #   4. agy/rules/*.md 逐文件软链接进 ~/.gemini/config/rules/（全局规则）
 #   5. agy/agents/*.md 逐文件软链接进 ~/.gemini/config/agents/（自定义 subagent）
-#   6. 注入受管 hooks（pi-worker 会话注入 / swarm 模型守卫 / git commit 规范守卫）到 ~/.gemini/config/hooks.json（按名幂等管理，并清理已退役受管 hook）
+#   6. 注入受管 hooks（pi-worker 会话注入 / git commit 规范守卫）到 ~/.gemini/config/hooks.json（按名幂等管理，并清理已退役受管 hook）
 #   7. agy/shell.zsh 注册 source 进 ~/.zshrc（标记块，幂等；提供 agyui / agyide 代理启动器）
 set -euo pipefail
 
@@ -16,7 +16,6 @@ SKILLS_SRC="$SCRIPT_DIR/skills"
 RULES_SRC="$SCRIPT_DIR/agy/rules"
 AGENTS_SRC="$SCRIPT_DIR/agy/agents"
 PI_WORKER_HOOK_SCRIPT="$SCRIPT_DIR/agy/hooks/pi-worker-session-injector.py"
-SWARM_HOOK_SCRIPT="$SCRIPT_DIR/agy/hooks/swarm-model-guard.py"
 GIT_COMMIT_HOOK_SCRIPT="$SCRIPT_DIR/agy/hooks/git-commit-guard.py"
 SHELL_SNIPPET="$SCRIPT_DIR/agy/shell.zsh"
 
@@ -64,7 +63,6 @@ done
 command -v python3 >/dev/null 2>&1 || die "需要 python3"
 [[ -f "$SETTINGS_TEMPLATE" ]] || die "找不到 AGY 设置模板: $SETTINGS_TEMPLATE"
 [[ -f "$PI_WORKER_HOOK_SCRIPT" ]] || die "找不到 AGY hook 脚本: $PI_WORKER_HOOK_SCRIPT"
-[[ -f "$SWARM_HOOK_SCRIPT" ]] || die "找不到 AGY hook 脚本: $SWARM_HOOK_SCRIPT"
 [[ -f "$GIT_COMMIT_HOOK_SCRIPT" ]] || die "找不到 AGY hook 脚本: $GIT_COMMIT_HOOK_SCRIPT"
 [[ -f "$SHELL_SNIPPET" ]] || die "找不到 AGY shell 片段: $SHELL_SNIPPET"
 
@@ -266,19 +264,17 @@ else
 fi
 
 # --- 6. 注入受管 AGY hooks 到 ~/.gemini/config/hooks.json ---
-AGY_SYNC_DRY_RUN="$DRY_RUN" python3 - "$HOOKS_JSON" "$PI_WORKER_HOOK_SCRIPT" "$SWARM_HOOK_SCRIPT" "$GIT_COMMIT_HOOK_SCRIPT" <<'PY'
+AGY_SYNC_DRY_RUN="$DRY_RUN" python3 - "$HOOKS_JSON" "$PI_WORKER_HOOK_SCRIPT" "$GIT_COMMIT_HOOK_SCRIPT" <<'PY'
 import copy, json, os, shlex, sys, tempfile
 from datetime import datetime
 
-(
-    target_path,
-    pi_worker_hook_script,
-    swarm_hook_script,
-    git_commit_hook_script,
-) = sys.argv[1:5]
+target_path, pi_worker_hook_script, git_commit_hook_script = sys.argv[1:4]
 dry_run = os.environ.get("AGY_SYNC_DRY_RUN") == "1"
 # 已退役的受管 hook：同步时按名幂等清理，不触碰非受管条目
-retired_managed_hooks = ("harness-config-subagent-model-router",)
+retired_managed_hooks = (
+    "harness-config-subagent-model-router",
+    "harness-config-swarm-model-guard",
+)
 pi_worker_fast_cmd = (
     'body=$(cat); '
     'case "$body" in '
@@ -304,20 +300,6 @@ managed_hooks = {
                     {
                         "type": "command",
                         "command": f"sh -c {shlex.quote(pi_worker_fast_cmd)}",
-                        "timeout": 5,
-                    }
-                ],
-            }
-        ]
-    },
-    "harness-config-swarm-model-guard": {
-        "PreToolUse": [
-            {
-                "matcher": "swarm",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"python3 {shlex.quote(swarm_hook_script)}",
                         "timeout": 5,
                     }
                 ],
