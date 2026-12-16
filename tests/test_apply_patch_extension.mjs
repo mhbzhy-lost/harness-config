@@ -1,26 +1,29 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { EventEmitter } from "node:events";
-import {
+import fs, {
+  chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { PassThrough } from "node:stream";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 import {
   extractApplyPatchPaths,
-  formatApplyPatchError,
-  parseApplyPatchOutput,
   parseApplyPatchPlan,
   truncateToolText,
 } from "../pi/extensions/apply-patch/patch.ts";
@@ -28,7 +31,6 @@ import { applyUpdateChunks, normalizeUnicodePunctuation, seekSequence } from "..
 import {
   canonicalizeMutationLockKey,
   executeApplyPatch,
-  resolveApplyPatchBinary,
   withSortedFileMutationQueues,
 } from "../pi/extensions/apply-patch/runner.ts";
 import {
@@ -229,24 +231,7 @@ test("parseApplyPatchPlan: 拒绝 unified diff、前导空白指令头、缺失�
   );
 });
 
-test("formatApplyPatchError & truncateToolText: 保留原始 stderr、补齐非原子提示并截断超长文本", () => {
-  const enErr = formatApplyPatchError("Failed to find expected lines in src/a.ts", 1);
-  assert.ok(enErr.includes("Failed to find expected lines in src/a.ts"));
-  assert.ok(enErr.includes("此前文件操作可能已生效"));
-
-  const alreadyHasNotice = formatApplyPatchError(
-    "apply_patch: Failed; 此前文件操作可能已生效",
-    1,
-  );
-  assert.equal(alreadyHasNotice.split("此前文件操作可能已生效").length - 1, 1);
-
-  const parsedOut = parseApplyPatchOutput("A new.ts\nM src/a.ts\nD old.ts\n");
-  assert.deepEqual(parsedOut, [
-    { status: "A", path: "new.ts" },
-    { status: "M", path: "src/a.ts" },
-    { status: "D", path: "old.ts" },
-  ]);
-
+test("truncateToolText: 按行数与 UTF-8 字节上限截断超长回执", () => {
   const huge = Array.from({ length: 2500 }, (_, i) => `line-${i}-${"x".repeat(40)}`).join("\n");
   const truncated = truncateToolText(huge);
   assert.ok(Buffer.byteLength(truncated, "utf8") <= 50 * 1024 + 256);
@@ -483,7 +468,59 @@ test("applyUpdateChunks: @@ 上下文锚点消歧与纯插入定位、裸空行�
   );
 });
 
-// ---- 2. runner.ts: realpath 锁键、软链防死锁与真实二进制集成 ----
+// ---- 2. runner.ts: realpath 锁键、软链防死锁与纯 TS 两阶段应用 ----
+
+function makeWorkspace() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-apply-patch-")));
+  const write = (rel, content, mode) => {
+    const abs = join(dir, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+    if (mode !== undefined) chmodSync(abs, mode);
+    return abs;
+  };
+  return { dir, write, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** 递归记录目录树（文件内容 / 目录 / 软链目标），用于断言零磁盘写入 */
+function snapshotTree(root, rel = "") {
+  const out = [];
+  for (const entry of readdirSync(join(root, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      out.push(`${childRel}/`);
+      out.push(...snapshotTree(root, childRel));
+    } else if (entry.isSymbolicLink()) {
+      out.push(`${childRel} -> ${readlinkSync(join(root, childRel))}`);
+    } else {
+      out.push(`${childRel} = ${readFileSync(join(root, childRel), "utf8")}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * 经 node:module#syncBuiltinESMExports 为 runner.ts 对 node:fs 的具名导入注入故障 / 探针。
+ * node:test 在同一文件内串行执行用例，finally 中始终恢复。
+ */
+async function withFsFault(method, shouldFail, run) {
+  const original = fs[method];
+  fs[method] = function patchedFsMethod(...args) {
+    if (shouldFail(args)) {
+      const error = new Error(`${method} injected failure`);
+      error.code = "EIO";
+      throw error;
+    }
+    return original.apply(this, args);
+  };
+  syncBuiltinESMExports();
+  try {
+    return await run();
+  } finally {
+    fs[method] = original;
+    syncBuiltinESMExports();
+  }
+}
 
 test("withSortedFileMutationQueues: 字典序去重及软链同目标防自死锁/AB-BA 死锁", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "apply-patch-lock-")));
@@ -548,258 +585,504 @@ test("withSortedFileMutationQueues: 字典序去重及软链同目标防自死�
   }
 });
 
-test("executeApplyPatch: 真实二进制一次完成 Add/Update/Move/Delete 并校验防覆盖与悬空软链", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "apply-patch-bin-")));
-  try {
-    writeFileSync(join(dir, "keep.txt"), "hello\nworld\n", "utf8");
-    writeFileSync(join(dir, "to-move.txt"), "old line\n", "utf8");
-    writeFileSync(join(dir, "to-delete.txt"), "bye\n", "utf8");
-    writeFileSync(join(dir, "existing.txt"), "do not overwrite\n", "utf8");
-    symlinkSync(join(dir, "nonexistent-target.txt"), join(dir, "dangling-link.txt"));
+test("executeApplyPatch: 多文件组合一次完成 Add/Update/Move/Delete（新子目录、裸空行上下文、无 hunk 纯重命名）", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("src/a.ts", "const a = 1;\nconst keep = true;\nconst b = 2;\n");
+  ws.write("src/move.txt", "x\n");
+  ws.write("src/pure.txt", "p\n");
+  ws.write("gone.txt", "bye\n");
+  ws.write("blank.txt", "one\n\ntwo\n");
 
-    assert.ok(existsSync(resolveApplyPatchBinary()));
+  const lockPaths = [];
+  const queue = async (lockPath, fn) => {
+    lockPaths.push(lockPath);
+    return fn();
+  };
 
-    // 1. 正常多文件组合补丁
-    const patch = [
-      "*** Begin Patch",
-      "*** Add File: sub/added.txt",
-      "+new content",
-      "*** Update File: keep.txt",
-      "@@",
-      " hello",
-      "-world",
-      "+pi",
-      "*** Update File: to-move.txt",
-      "*** Move to: moved/renamed.txt",
-      "@@",
-      "-old line",
-      "+new line",
-      "*** Delete File: to-delete.txt",
-      "*** End Patch",
-    ].join("\n");
+  const patch = [
+    "*** Begin Patch",
+    "*** Update File: src/a.ts",
+    "@@",
+    " const a = 1;",
+    "-const keep = true;",
+    "+const keep = false;",
+    "+const added = 3;",
+    "*** Add File: lib/deep/new.ts",
+    "+export const n = 1;",
+    "+",
+    "+export const m = n + 1;",
+    "*** Update File: src/move.txt",
+    "*** Move to: lib/moved.txt",
+    "@@",
+    "-x",
+    "+y",
+    "*** Update File: src/pure.txt",
+    "*** Move to: src/pure-renamed.txt",
+    "*** Delete File: gone.txt",
+    "*** Update File: blank.txt",
+    "@@",
+    " one",
+    "",
+    "-two",
+    "+TWO",
+    "*** End Patch",
+  ].join("\n");
 
-    const res = await executeApplyPatch({ patch }, { cwd: dir });
-    assert.equal(res.details.ok, true);
-    assert.equal(readFileSync(join(dir, "sub/added.txt"), "utf8"), "new content\n");
-    assert.equal(readFileSync(join(dir, "keep.txt"), "utf8"), "hello\npi\n");
-    assert.equal(readFileSync(join(dir, "moved/renamed.txt"), "utf8"), "new line\n");
-    assert.equal(existsSync(join(dir, "to-move.txt")), false);
-    assert.equal(existsSync(join(dir, "to-delete.txt")), false);
-    assert.ok(res.details.changedFiles.includes("sub/added.txt"));
-    assert.ok(res.details.changedFiles.includes("keep.txt"));
-    assert.ok(res.details.changedFiles.includes("moved/renamed.txt"));
-    assert.ok(!res.details.changedFiles.includes("to-move.txt"));
-    assert.ok(res.content[0].text.includes("moved/renamed.txt"));
+  const res = await executeApplyPatch({ patch }, { cwd: ws.dir }, { withFileMutationQueue: queue });
 
-    // 1.5 Update hunk 内裸空行作为空上下文行（与底层二进制语义对齐）
-    writeFileSync(join(dir, "blank-ctx.txt"), "a\n\nc\n", "utf8");
-    const blankRes = await executeApplyPatch(
-      {
-        patch: "*** Begin Patch\n*** Update File: blank-ctx.txt\n@@\n a\n\n+b2\n c\n*** End Patch",
-      },
-      { cwd: dir },
+  assert.equal(readFileSync(join(ws.dir, "src/a.ts"), "utf8"), "const a = 1;\nconst keep = false;\nconst added = 3;\nconst b = 2;\n");
+  assert.equal(readFileSync(join(ws.dir, "lib/deep/new.ts"), "utf8"), "export const n = 1;\n\nexport const m = n + 1;\n");
+  assert.equal(readFileSync(join(ws.dir, "lib/moved.txt"), "utf8"), "y\n");
+  assert.equal(readFileSync(join(ws.dir, "src/pure-renamed.txt"), "utf8"), "p\n");
+  assert.equal(readFileSync(join(ws.dir, "blank.txt"), "utf8"), "one\n\nTWO\n");
+  for (const gone of ["src/move.txt", "src/pure.txt", "gone.txt"]) {
+    assert.ok(!existsSync(join(ws.dir, gone)), `${gone} 应已被删除或移走`);
+  }
+
+  assert.deepEqual(res.details.changes, [
+    { status: "M", path: "src/a.ts" },
+    { status: "A", path: "lib/deep/new.ts" },
+    { status: "R", path: "lib/moved.txt", from: "src/move.txt" },
+    { status: "R", path: "src/pure-renamed.txt", from: "src/pure.txt" },
+    { status: "D", path: "gone.txt" },
+    { status: "M", path: "blank.txt" },
+  ]);
+  assert.deepEqual(res.details.changedFiles, [
+    "src/a.ts",
+    "lib/deep/new.ts",
+    "lib/moved.txt",
+    "src/pure-renamed.txt",
+    "gone.txt",
+    "blank.txt",
+  ]);
+  assert.equal(res.details.rawOutput, [
+    "M src/a.ts",
+    "A lib/deep/new.ts",
+    "R src/move.txt -> lib/moved.txt",
+    "R src/pure.txt -> src/pure-renamed.txt",
+    "D gone.txt",
+    "M blank.txt",
+  ].join("\n"));
+  assert.equal(res.content[0].text, res.details.rawOutput);
+
+  // 锁键覆盖全部源/目标路径（含被移走的源路径），且按字典序逐层嵌套获取
+  const expectedLocks = [
+    "blank.txt",
+    "gone.txt",
+    "lib/deep/new.ts",
+    "lib/moved.txt",
+    "src/a.ts",
+    "src/move.txt",
+    "src/pure-renamed.txt",
+    "src/pure.txt",
+  ].map((rel) => join(ws.dir, rel));
+  assert.deepEqual(lockPaths, expectedLocks);
+  assert.equal(res.details.ok, true);
+});
+
+test("executeApplyPatch: Stage 1 任一校验失败时零磁盘写入（目录、文件、软链均保持原样）", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("a.ts", "one\ntwo\n");
+  ws.write("b.ts", "untouched\n");
+  ws.write("keep/dir-file.txt", "x\n");
+  const snapshot = () => snapshotTree(ws.dir);
+  const run = (lines) => executeApplyPatch({ patch: lines.join("\n") }, { cwd: ws.dir });
+
+  const before = snapshot();
+  // 1) 同补丁内 Add 候选 + 第二个 Update 上下文不匹配 → 第一个 Add 也不得落盘
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: new/ok.ts", "+ok", "*** Update File: a.ts", "@@", "-NOT_THERE", "+x", "*** End Patch"]),
+    /上下文不匹配[\s\S]*a\.ts[\s\S]*-NOT_THERE/,
+  );
+  assert.ok(!existsSync(join(ws.dir, "new")), "失败补丁不得创建新目录");
+  assert.deepEqual(snapshot(), before);
+
+  // 2) Add 命中已存在文件 / 目录 → 零写入，并引导改用 Update File
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: b.ts", "+x", "*** Add File: new2.txt", "+y", "*** End Patch"]),
+    /已存在路径：b\.ts[\s\S]*Update File/,
+  );
+  await assert.rejects(() => run(["*** Begin Patch", "*** Add File: keep", "+x", "*** End Patch"]), /已存在路径：keep/);
+  // 3) Delete / Update 指向目录
+  await assert.rejects(() => run(["*** Begin Patch", "*** Delete File: keep", "*** End Patch"]), /拒绝删除目录[\s\S]*keep/);
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Update File: keep", "@@", "-x", "+y", "*** End Patch"]),
+    /拒绝修改目录[\s\S]*keep/,
+  );
+  // 4) 目标父路径是普通文件
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: a.ts/child.txt", "+x", "*** End Patch"]),
+    /不是目录[\s\S]*a\.ts\/child\.txt/,
+  );
+  assert.deepEqual(snapshot(), before);
+
+  // 5) Update 不存在文件 / 悬空软链 / 非 UTF-8 二进制；Add / Delete 命中悬空软链与缺失文件
+  symlinkSync(join(ws.dir, "nowhere.txt"), join(ws.dir, "dangling.txt"));
+  writeFileSync(join(ws.dir, "bin.dat"), Buffer.from([0xff, 0xfe, 0x00, 0x80]));
+  const before2 = snapshot();
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Update File: missing.ts", "@@", "-a", "+b", "*** End Patch"]),
+    /找不到目标文件[\s\S]*missing\.ts/,
+  );
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Update File: dangling.txt", "@@", "-a", "+b", "*** End Patch"]),
+    /悬空软链[\s\S]*dangling\.txt/,
+  );
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Update File: bin.dat", "@@", "-a", "+b", "*** End Patch"]),
+    /非 UTF-8[\s\S]*bin\.dat/,
+  );
+  await assert.rejects(() => run(["*** Begin Patch", "*** Add File: dangling.txt", "+x", "*** End Patch"]), /已存在路径：dangling\.txt/);
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: bin.dat", "+x", "*** End Patch"]),
+    /已存在路径：bin\.dat/,
+  );
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Delete File: missing.ts", "*** End Patch"]),
+    /找不到待删除文件[\s\S]*missing\.ts/,
+  );
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Delete File: dangling.txt", "*** Delete File: dangling.txt", "*** End Patch"]),
+    /找不到待删除文件[\s\S]*dangling\.txt/,
+  );
+  // 纯 Move to 已存在的目标 → 拒绝静默覆盖
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Update File: a.ts", "*** Move to: b.ts", "*** End Patch"]),
+    /已存在路径：b\.ts/,
+  );
+  assert.deepEqual(snapshot(), before2, "所有拒绝场景均不得改动目录树");
+});
+
+test("executeApplyPatch: 同补丁内链式依赖（Delete→Add 同路径、Move 后原路径再 Add、Move 到本补丁 Delete 腾出的路径）", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("same.txt", "v1\n");
+  ws.write("src/mv.txt", "m\n");
+  ws.write("occupied.txt", "o\n");
+
+  const res = await executeApplyPatch(
+    {
+      patch: [
+        "*** Begin Patch",
+        "*** Delete File: same.txt",
+        "*** Add File: same.txt",
+        "+v2",
+        "*** Update File: same.txt",
+        "@@",
+        "-v2",
+        "+v3",
+        "*** Delete File: occupied.txt",
+        "*** Update File: src/mv.txt",
+        "*** Move to: occupied.txt",
+        "*** Add File: src/mv.txt",
+        "+re-added",
+        "*** Update File: occupied.txt",
+        "@@",
+        "-m",
+        "+m2",
+        "*** End Patch",
+      ].join("\n"),
+    },
+    { cwd: ws.dir },
+  );
+
+  assert.equal(readFileSync(join(ws.dir, "same.txt"), "utf8"), "v3\n");
+  assert.equal(readFileSync(join(ws.dir, "occupied.txt"), "utf8"), "m2\n");
+  assert.equal(readFileSync(join(ws.dir, "src/mv.txt"), "utf8"), "re-added\n");
+  assert.deepEqual(res.details.changes, [
+    { status: "D", path: "same.txt" },
+    { status: "A", path: "same.txt" },
+    { status: "M", path: "same.txt" },
+    { status: "D", path: "occupied.txt" },
+    { status: "R", path: "occupied.txt", from: "src/mv.txt" },
+    { status: "A", path: "src/mv.txt" },
+    { status: "M", path: "occupied.txt" },
+  ]);
+  assert.deepEqual(res.details.changedFiles, ["same.txt", "occupied.txt", "src/mv.txt"]);
+});
+
+test("executeApplyPatch: 端到端保留 CRLF/无尾随换行，并以四级回退容忍尾随空白、缩进与 Unicode 标点差异", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("crlf.txt", "one\r\ntwo\r\n");
+  ws.write("noeol.txt", "alpha\nbeta");
+  ws.write("fuzzy.txt", 'const s = "it\'s";   \nconst dash = "a—b";\n   const spaced = 2;\nconst trail = 1;  \n');
+
+  await executeApplyPatch(
+    {
+      patch: [
+        "*** Begin Patch",
+        "*** Update File: crlf.txt",
+        "@@",
+        "-two",
+        "+TWO",
+        "*** Update File: noeol.txt",
+        "@@",
+        " alpha",
+        "-beta",
+        "+BETA",
+        "*** Update File: fuzzy.txt",
+        "@@",
+        "-const s = “it’s”;",
+        "+const s = 1;",
+        "@@",
+        "-const dash = \"a-b\";",
+        "+const dash = 2;",
+        "@@",
+        "-const spaced = 2;",
+        "+const spaced = 3;",
+        "@@",
+        "-const trail = 1;",
+        "+const trail = 4;",
+        "*** End Patch",
+      ].join("\n"),
+    },
+    { cwd: ws.dir },
+  );
+
+  assert.equal(readFileSync(join(ws.dir, "crlf.txt"), "utf8"), "one\r\nTWO\r\n");
+  assert.equal(readFileSync(join(ws.dir, "noeol.txt"), "utf8"), "alpha\nBETA");
+  // 模糊匹配只负责定位；替换行始终按补丁中 "+" 行原样写入（与 Codex 一致），因此缩进/尾随空白以补丁为准
+  assert.equal(
+    readFileSync(join(ws.dir, "fuzzy.txt"), "utf8"),
+    'const s = 1;\nconst dash = 2;\nconst spaced = 3;\nconst trail = 4;\n',
+  );
+
+  // 无锚点纯插入追加到文件尾（仍不补尾随换行）；带锚点纯插入紧跟锚点行
+  await executeApplyPatch(
+    {
+      patch: [
+        "*** Begin Patch",
+        "*** Update File: noeol.txt",
+        "@@",
+        "+gamma",
+        "*** Update File: crlf.txt",
+        "@@ one",
+        "+ONE-POINT-FIVE",
+        "*** End Patch",
+      ].join("\n"),
+    },
+    { cwd: ws.dir },
+  );
+  assert.equal(readFileSync(join(ws.dir, "noeol.txt"), "utf8"), "alpha\nBETA\ngamma");
+  assert.equal(readFileSync(join(ws.dir, "crlf.txt"), "utf8"), "one\r\nONE-POINT-FIVE\r\nTWO\r\n");
+
+  // 上下文确实不匹配时给出含路径、期望行与纠偏建议的中文错误，且不写入
+  const before = readFileSync(join(ws.dir, "noeol.txt"), "utf8");
+  await assert.rejects(
+    () =>
+      executeApplyPatch(
+        { patch: "*** Begin Patch\n*** Update File: noeol.txt\n@@\n-nope\n+x\n*** End Patch" },
+        { cwd: ws.dir },
+      ),
+    (err) => {
+      assert.match(err.message, /上下文不匹配[\s\S]*noeol\.txt[\s\S]*-nope[\s\S]*请先 read 目标文件核对最新上下文行与缩进/);
+      assert.doesNotMatch(err.message, /可能已生效/);
+      return true;
+    },
+  );
+  assert.equal(readFileSync(join(ws.dir, "noeol.txt"), "utf8"), before);
+});
+
+test("executeApplyPatch: 软链父目录别名、有效软链写入、仅大小写重命名与可执行位保留，拒绝静默覆盖别名目标", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  mkdirSync(join(ws.dir, "real-dir"));
+  symlinkSync(join(ws.dir, "real-dir"), join(ws.dir, "dir-link"));
+  ws.write("real-dir/target.txt", "content\n");
+  ws.write("real-dir/existing.txt", "exists\n");
+  const run = (lines) => executeApplyPatch({ patch: lines.join("\n") }, { cwd: ws.dir });
+
+  // 同补丁经软链父目录别名与真实路径重复 Add 同一文件 → 干净拒绝且零写入
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: dir-link/new.txt", "+a", "*** Add File: real-dir/new.txt", "+b", "*** End Patch"]),
+    /同补丁路径冲突[\s\S]*new\.txt/,
+  );
+  assert.ok(!existsSync(join(ws.dir, "real-dir/new.txt")));
+
+  // Add 命中已存在文件的别名路径 → 拒绝静默覆盖
+  await assert.rejects(
+    () => run(["*** Begin Patch", "*** Add File: dir-link/existing.txt", "+x", "*** End Patch"]),
+    /已存在路径：dir-link\/existing\.txt/,
+  );
+  assert.equal(readFileSync(join(ws.dir, "real-dir/existing.txt"), "utf8"), "exists\n");
+
+  // 经软链父目录 Update 真实文件 → 写入真实目录，回执保留补丁中的路径写法
+  const res = await run(["*** Begin Patch", "*** Update File: dir-link/target.txt", "@@", "-content", "+CONTENT", "*** End Patch"]);
+  assert.equal(readFileSync(join(ws.dir, "real-dir/target.txt"), "utf8"), "CONTENT\n");
+  assert.deepEqual(res.details.changes, [{ status: "M", path: "dir-link/target.txt" }]);
+
+  // 文件级有效软链原地 Update：写入目标文件、保留目标 mode，且不通过软链路径 chmod
+  const realSh = ws.write("real.sh", "#!/bin/sh\necho hi\n", 0o755);
+  symlinkSync(realSh, join(ws.dir, "link.sh"));
+  const chmodTargets = [];
+  await withFsFault(
+    "chmodSync",
+    (args) => {
+      chmodTargets.push(args[0]);
+      return false;
+    },
+    () => run(["*** Begin Patch", "*** Update File: link.sh", "@@", "-echo hi", "+echo hello", "*** End Patch"]),
+  );
+  assert.ok(lstatSync(join(ws.dir, "link.sh")).isSymbolicLink(), "软链本身应保留");
+  assert.equal(readFileSync(realSh, "utf8"), "#!/bin/sh\necho hello\n");
+  assert.equal(statSync(realSh).mode & 0o777, 0o755, "目标文件 mode 保留");
+  assert.ok(!chmodTargets.includes(join(ws.dir, "link.sh")), "不得通过软链路径 chmod");
+
+  // 原地 Update 保留可执行位；moveWrite 继承源文件 mode，且只移走源文件本身（不触碰指向它的软链）
+  ws.write("tool.sh", "run\n", 0o755);
+  await run([
+    "*** Begin Patch",
+    "*** Update File: tool.sh",
+    "@@",
+    "-run",
+    "+RUN",
+    "*** Update File: real.sh",
+    "*** Move to: moved.sh",
+    "@@",
+    "-echo hello",
+    "+echo moved",
+    "*** End Patch",
+  ]);
+  assert.equal(statSync(join(ws.dir, "tool.sh")).mode & 0o777, 0o755);
+  assert.equal(statSync(join(ws.dir, "moved.sh")).mode & 0o777, 0o755, "moveWrite 应继承源文件 mode");
+  assert.equal(readFileSync(join(ws.dir, "moved.sh"), "utf8"), "#!/bin/sh\necho moved\n");
+  assert.ok(!existsSync(realSh));
+  assert.ok(lstatSync(join(ws.dir, "link.sh")).isSymbolicLink(), "指向已移走文件的软链不应被 unlink");
+  assert.ok(!existsSync(join(ws.dir, "link.sh")), "link.sh 现为悬空软链");
+
+  // 仅大小写重命名：大小写不敏感 FS 上 rename 改名后写入且不得误删新文件；
+  // 大小写敏感 FS 上同名不同大小写的硬链是两个真实条目，不得被误判为同一文件而静默覆盖
+  const probe = join(ws.dir, "case-probe");
+  mkdirSync(probe);
+  writeFileSync(join(probe, "case.txt"), "x");
+  const caseInsensitive = existsSync(join(probe, "CASE.TXT"));
+  const casePatch = ["*** Begin Patch", "*** Update File: foo.txt", "*** Move to: Foo.txt", "@@", "-hello", "+Hello", "*** End Patch"];
+  if (caseInsensitive) {
+    ws.write("foo.txt", "hello\n");
+    const renamed = await run(casePatch);
+    assert.deepEqual(
+      readdirSync(ws.dir).filter((name) => name.toLowerCase() === "foo.txt"),
+      ["Foo.txt"],
+      "目录中应只剩改名后的条目",
     );
-    assert.equal(blankRes.details.ok, true);
-    assert.equal(readFileSync(join(dir, "blank-ctx.txt"), "utf8"), "a\n\nb2\nc\n");
-
-    // 2. Add File 禁止静默覆盖已存在文件
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          { patch: "*** Begin Patch\n*** Add File: existing.txt\n+evil\n*** End Patch" },
-          { cwd: dir },
-        ),
-      /已存在.*Update File/,
-    );
-    assert.equal(readFileSync(join(dir, "existing.txt"), "utf8"), "do not overwrite\n");
-
-    // 3. Move to 禁止静默覆盖已存在文件
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          {
-            patch:
-              "*** Begin Patch\n*** Update File: keep.txt\n*** Move to: existing.txt\n@@\n-pi\n+overwrite\n*** End Patch",
-          },
-          { cwd: dir },
-        ),
-      /已存在/,
-    );
-    assert.equal(readFileSync(join(dir, "existing.txt"), "utf8"), "do not overwrite\n");
-
-    // 4. Add File 禁止覆盖悬空软链（lstatSync 捕获）
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          { patch: "*** Begin Patch\n*** Add File: dangling-link.txt\n+via-link\n*** End Patch" },
-          { cwd: dir },
-        ),
-      /已存在/,
-    );
-    assert.ok(lstatSync(join(dir, "dangling-link.txt")).isSymbolicLink());
-    assert.equal(existsSync(join(dir, "nonexistent-target.txt")), false);
-
-    // 5. 上下文不匹配：透传 stderr 并含部分生效提示
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          {
-            patch:
-              "*** Begin Patch\n*** Update File: keep.txt\n@@\n-NON_EXISTENT_LINE\n+x\n*** End Patch",
-          },
-          { cwd: dir },
-        ),
-      /此前文件操作可能已生效/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    assert.equal(readFileSync(join(ws.dir, "Foo.txt"), "utf8"), "Hello\n");
+    assert.deepEqual(renamed.details.changes, [{ status: "R", path: "Foo.txt", from: "foo.txt" }]);
+  } else {
+    ws.write("foo.txt", "hello\n");
+    linkSync(join(ws.dir, "foo.txt"), join(ws.dir, "Foo.txt"));
+    await assert.rejects(() => run(casePatch), /已存在路径：Foo\.txt/);
+    assert.equal(readFileSync(join(ws.dir, "foo.txt"), "utf8"), "hello\n");
+    assert.equal(readFileSync(join(ws.dir, "Foo.txt"), "utf8"), "hello\n");
   }
 });
 
-test("executeApplyPatch: AbortSignal 等待子进程 close 后才释放写锁，且安全处理 stdin EPIPE", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "apply-patch-abort-")));
-  try {
-    // 1. 预先 aborted 立即拒绝不触盘
-    const preAborted = new AbortController();
-    preAborted.abort();
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          { patch: "*** Begin Patch\n*** Add File: never.txt\n+x\n*** End Patch" },
-          { cwd: dir },
-          undefined,
-          preAborted.signal,
-        ),
-      /取消|abort/i,
-    );
-    assert.equal(existsSync(join(dir, "never.txt")), false);
+test("executeApplyPatch: Stage 2 中途 I/O 失败（含首个动作写到一半）返回部分写入告警，Stage 1 失败不附带告警", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("src.txt", "s\n");
+  ws.write("keep.txt", "k\n");
+  const run = (lines) => executeApplyPatch({ patch: lines.join("\n") }, { cwd: ws.dir });
+  const capture = async (fn) => {
+    try {
+      await fn();
+      return null;
+    } catch (error) {
+      return error;
+    }
+  };
 
-    // 2. 运行中 abort：发送 SIGTERM，但写锁必须等到 child close 后才能释放
-    let childClosed = false;
-    let lockReleasedBeforeClose = false;
-    const signalsSent = [];
-    const controller = new AbortController();
+  // unlink 失败：dst 已写入、src 尚未删除 —— 磁盘已被触碰，必须如实报告部分写入
+  const dst = join(ws.dir, "dst.txt");
+  const err1 = await withFsFault(
+    "unlinkSync",
+    (args) => args[0] === join(ws.dir, "src.txt"),
+    () => capture(() => run(["*** Begin Patch", "*** Update File: src.txt", "*** Move to: dst.txt", "*** End Patch"])),
+  );
+  assert.ok(err1 instanceof Error, "应抛错");
+  assert.match(err1.message, /可能已生效[\s\S]*非原子/);
+  assert.match(err1.message, /EIO[\s\S]*unlinkSync injected failure/);
+  assert.equal(readFileSync(dst, "utf8"), "s\n", "dst 已落盘（部分写入如实可见）");
+  assert.ok(existsSync(join(ws.dir, "src.txt")), "unlink 失败时 src 仍在");
 
-    const fakeSpawn = () => {
-      const child = new EventEmitter();
-      child.stdin = new PassThrough();
-      child.stdout = new PassThrough();
-      child.stderr = new PassThrough();
-      child.kill = (sig) => {
-        signalsSent.push(sig);
-        // 延迟 40ms 模拟子进程清理后才退出
-        setTimeout(() => {
-          childClosed = true;
-          child.emit("close", null, sig);
-        }, 40);
-        return true;
-      };
-      return child;
-    };
+  // chmod 失败：首个动作的 write 已完成 —— diskTouched 在首个成功的写调用后立即置位
+  const err2 = await withFsFault(
+    "chmodSync",
+    () => true,
+    () => capture(() => run(["*** Begin Patch", "*** Update File: src.txt", "@@", "-s", "+S", "*** End Patch"])),
+  );
+  assert.ok(err2 instanceof Error, "应抛错");
+  assert.match(err2.message, /可能已生效[\s\S]*非原子/);
+  assert.equal(readFileSync(join(ws.dir, "src.txt"), "utf8"), "S\n");
+  assert.equal(readFileSync(join(ws.dir, "keep.txt"), "utf8"), "k\n", "后续动作不再执行");
 
-    const queueFn = async (_path, fn) => {
-      try {
-        return await fn();
-      } finally {
-        if (!childClosed) {
-          lockReleasedBeforeClose = true;
-        }
-      }
-    };
+  // Stage 1（尚未写盘）失败：不附带部分写入告警
+  const err3 = await capture(() =>
+    run(["*** Begin Patch", "*** Add File: fresh.txt", "+f", "*** Update File: src.txt", "@@", "-NOPE", "+x", "*** End Patch"]),
+  );
+  assert.ok(err3 instanceof Error);
+  assert.doesNotMatch(err3.message, /可能已生效/);
+  assert.ok(!existsSync(join(ws.dir, "fresh.txt")));
+});
 
-    const promise = executeApplyPatch(
-      { patch: "*** Begin Patch\n*** Add File: slow.txt\n+x\n*** End Patch" },
-      { cwd: dir },
-      { binaryPath: resolveApplyPatchBinary(), withFileMutationQueue: queueFn, spawnProcess: fakeSpawn },
-      controller.signal,
-    );
-    setTimeout(() => controller.abort(), 15);
+test("executeApplyPatch: 预先 abort 不触碰磁盘且不申请锁；等待锁期间 abort 在写入前拒绝", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  ws.write("a.txt", "a\n");
+  const patch = "*** Begin Patch\n*** Add File: x.txt\n+x\n*** End Patch";
 
-    await assert.rejects(() => promise, /取消[\s\S]*此前文件操作可能已生效/);
-    assert.deepEqual(signalsSent, ["SIGTERM"]);
-    assert.equal(childClosed, true);
-    assert.equal(lockReleasedBeforeClose, false, "子进程尚未 close 不得提前释放写锁");
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let queueCalls = 0;
+  const queue = async (_lockPath, fn) => {
+    queueCalls += 1;
+    return fn();
+  };
+  await assert.rejects(
+    () => executeApplyPatch({ patch }, { cwd: ws.dir }, { withFileMutationQueue: queue }, preAborted.signal),
+    /已取消/,
+  );
+  assert.equal(queueCalls, 0, "预先 abort 不应申请文件锁");
+  assert.ok(!existsSync(join(ws.dir, "x.txt")));
 
-    // 2.5 Abort 竞态：子进程已完成写入并 exit 0，仅在 close(0) 前收到 abort → 按成功返回并附提示
-    const raceController = new AbortController();
-    const exitZeroRaceSpawn = () => {
-      const child = new EventEmitter();
-      child.stdin = new PassThrough();
-      child.stdout = new PassThrough();
-      child.stderr = new PassThrough();
-      child.kill = () => true;
-      setTimeout(() => {
-        child.stdout.end("A done.txt\n");
-        child.stderr.end();
-        child.emit("close", 0, null);
-      }, 30);
-      return child;
-    };
-    setTimeout(() => raceController.abort(), 10);
-    const raceRes = await executeApplyPatch(
-      { patch: "*** Begin Patch\n*** Add File: done.txt\n+ok\n*** End Patch" },
-      { cwd: dir },
-      { binaryPath: resolveApplyPatchBinary(), spawnProcess: exitZeroRaceSpawn },
-      raceController.signal,
-    );
-    assert.equal(raceRes.details.ok, true);
-    assert.ok(raceRes.content[0].text.includes("A done.txt"));
-    assert.ok(raceRes.content[0].text.includes("已全部生效"));
+  const duringLock = new AbortController();
+  const abortingQueue = async (_lockPath, fn) => {
+    duringLock.abort();
+    return fn();
+  };
+  await assert.rejects(
+    () => executeApplyPatch({ patch }, { cwd: ws.dir }, { withFileMutationQueue: abortingQueue }, duringLock.signal),
+    /已取消/,
+  );
+  assert.ok(!existsSync(join(ws.dir, "x.txt")), "锁内写入前 abort 不得落盘");
+  assert.equal(readFileSync(join(ws.dir, "a.txt"), "utf8"), "a\n");
+});
 
-    // 2.6 非兼容平台 ENOEXEC：给出清晰的 PI_APPLY_PATCH_BIN 提示
-    const enoexecSpawn = () => {
-      const child = new EventEmitter();
-      child.stdin = new PassThrough();
-      child.stdout = new PassThrough();
-      child.stderr = new PassThrough();
-      child.kill = () => true;
-      queueMicrotask(() => {
-        const err = new Error("spawn /bin/apply_patch ENOEXEC");
-        err.code = "ENOEXEC";
-        child.emit("error", err);
-      });
-      return child;
-    };
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          { patch: "*** Begin Patch\n*** Add File: x.txt\n+1\n*** End Patch" },
-          { cwd: dir },
-          { binaryPath: resolveApplyPatchBinary(), spawnProcess: enoexecSpawn },
-        ),
-      /PI_APPLY_PATCH_BIN/,
-    );
+test("canonicalizeMutationLockKey & executeApplyPatch: 不存在路径回退最深已存在祖先、归一化软链父目录；无锁函数时直接执行", async (t) => {
+  const ws = makeWorkspace();
+  t.after(() => ws.cleanup());
+  mkdirSync(join(ws.dir, "real-dir"));
+  symlinkSync(join(ws.dir, "real-dir"), join(ws.dir, "dir-link"));
 
-    // 3. 子进程立即触发 stdin EPIPE + 非 0 退出：不产生未捕获异常，保留英文 stderr + 非原子提示
-    const epipeSpawn = () => {
-      const child = new EventEmitter();
-      child.stdin = new PassThrough();
-      child.stdout = new PassThrough();
-      child.stderr = new PassThrough();
-      child.kill = () => true;
-      queueMicrotask(() => {
-        const err = new Error("write EPIPE");
-        err.code = "EPIPE";
-        child.stdin.emit("error", err);
-        child.stderr.end("Failed to find expected lines in demo.ts\n");
-        child.stdout.end();
-        child.emit("close", 1, null);
-      });
-      return child;
-    };
+  const viaLink = canonicalizeMutationLockKey(join(ws.dir, "dir-link", "new.txt"));
+  const viaReal = canonicalizeMutationLockKey(join(ws.dir, "real-dir", "new.txt"));
+  assert.equal(viaLink.lockPath, join(ws.dir, "real-dir", "new.txt"), "软链父目录别名应归一化到真实目录");
+  assert.equal(viaLink.sortKey, viaReal.sortKey);
+  assert.equal(
+    canonicalizeMutationLockKey(join(ws.dir, "real-dir", "a", "b", "c.txt")).lockPath,
+    join(ws.dir, "real-dir", "a", "b", "c.txt"),
+    "多级不存在路径只回退到最深已存在祖先",
+  );
+  assert.equal(canonicalizeMutationLockKey("X:\\Dir\\File.txt", "win32").sortKey, canonicalizeMutationLockKey("X:\\Dir\\File.txt", "win32").lockPath.toLowerCase());
 
-    await assert.rejects(
-      () =>
-        executeApplyPatch(
-          { patch: "*** Begin Patch\n*** Add File: epipe.txt\n+x\n*** End Patch" },
-          { cwd: dir },
-          { binaryPath: resolveApplyPatchBinary(), spawnProcess: epipeSpawn },
-        ),
-      /Failed to find expected lines in demo\.ts[\s\S]*此前文件操作可能已生效/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const res = await executeApplyPatch(
+    { patch: "*** Begin Patch\n*** Add File: direct.txt\n+ok\n*** End Patch" },
+    { cwd: ws.dir },
+  );
+  assert.equal(res.details.ok, true);
+  assert.equal(readFileSync(join(ws.dir, "direct.txt"), "utf8"), "ok\n");
 });
 
 // ---- 3. extension.ts 注册契约 & 真实 Pi 运行时加载 ----
@@ -872,6 +1155,17 @@ test("real Pi runtime: discoverAndLoadExtensions 在隔离目录加载 apply-pat
     assert.equal(patchRes.details.ok, true);
     assert.equal(readFileSync(target, "utf8"), "line3\n");
     assert.deepEqual(events, ["holder:start", "holder:done", "patch:done"]);
+
+    // 纯 TS 引擎在 Pi 加载器下同样完成新增文件（engine.ts 经类型剥离正常加载，不依赖任何二进制）
+    const addRes = await tool.definition.execute(
+      "tc-2",
+      { patch: "*** Begin Patch\n*** Add File: added.txt\n+hello\n*** End Patch" },
+      undefined,
+      undefined,
+      { cwd: isolatedDir },
+    );
+    assert.equal(readFileSync(join(isolatedDir, "added.txt"), "utf8"), "hello\n");
+    assert.deepEqual(addRes.details.changes, [{ status: "A", path: "added.txt" }]);
   } finally {
     rmSync(isolatedDir, { recursive: true, force: true });
   }

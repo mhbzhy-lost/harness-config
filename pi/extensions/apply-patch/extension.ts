@@ -23,7 +23,7 @@ export const APPLY_PATCH_PROMPT_SNIPPET =
 
 export const APPLY_PATCH_PROMPT_GUIDELINES: readonly string[] = [
   "跨文件修改（≥2 个文件）或组合增删改/重命名时，直接调用 apply_patch 工具一次提交，不要拆成多轮逐文件 edit/write。",
-  "单文件局部修改可继续使用 edit（多处改动合并进 edits[]）；禁止经 bash 调用 apply_patch 二进制，也不要把 apply_patch 套进 codemode 脚本。",
+  "单文件局部修改可继续使用 edit（多处改动合并进 edits[]）；禁止经 bash 调用 apply_patch（本工具为内置纯 TS 实现，无独立二进制），也不要把 apply_patch 套进 codemode 脚本。",
   "apply_patch 须严格使用 *** Begin Patch / *** Update File: / *** Add File: / *** Delete File: / *** Move to: / *** End Patch 语法，不得使用 --- a/ +++ b/ unified diff 头。",
 ];
 

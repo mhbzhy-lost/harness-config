@@ -1,5 +1,10 @@
 import { resolve } from "node:path";
 
+/**
+ * apply_patch 补丁解析层：宽松路径提取（供安全门禁使用）、严格的 Codex 风格补丁 AST 解析
+ * （add → content，update → chunks / moveTo）以及回执格式化。磁盘应用见 runner.ts / engine.ts。
+ */
+
 export type PatchOpKind = "add" | "update" | "delete";
 
 export interface UpdateFileChunk {
@@ -36,8 +41,6 @@ export interface ApplyPatchChange {
 const BEGIN_MARKER = "*** Begin Patch";
 const END_MARKER = "*** End Patch";
 const EOF_MARKER = "*** End of File";
-export const NON_ATOMIC_NOTICE =
-  "注意：`apply_patch` 非原子事务，此前文件操作可能已生效，重试前请先检查目标文件状态";
 
 const LOOSE_HEADER_RE = /^(\s*)\*\*\* (Add File|Update File|Delete File|Move to):(.*)$/;
 const STRICT_HEADER_RE = /^\*\*\* (Add File|Update File|Delete File|Move to):(.*)$/;
@@ -362,74 +365,6 @@ export function formatApplyPatchChanges(changes: readonly ApplyPatchChange[]): {
     change.status === "R" && change.from !== undefined ? `R ${change.from} -> ${change.path}` : `${change.status} ${change.path}`,
   );
   return { changedFiles, summaryLines };
-}
-
-export function parseApplyPatchOutput(stdout: string): ApplyPatchChange[] {
-  const changes: ApplyPatchChange[] = [];
-  for (const line of normalizePatchNewlines(stdout).split("\n")) {
-    const match = /^([AMD])\s+(.+)$/.exec(line.trim());
-    if (!match) continue;
-    changes.push({
-      status: match[1] as "A" | "M" | "D",
-      path: match[2],
-    });
-  }
-  return changes;
-}
-
-/**
- * 底层 apply_patch 二进制对 Move to 仅输出 `M <源路径>`，在此结合已解析的 operations
- * 将对应移动条目校正为 `R <源路径> -> <目标路径>`，使 summaryText 与 changedFiles 准确反映磁盘现状。
- */
-export function reconcileApplyPatchChanges(
-  rawChanges: readonly ApplyPatchChange[],
-  operations: readonly PatchOperation[],
-): { changes: ApplyPatchChange[]; changedFiles: string[]; summaryLines: string[] } {
-  const pendingMoves = new Map<string, string[]>();
-  for (const op of operations) {
-    if (op.kind === "update" && op.moveTo !== undefined && op.moveTo !== op.path) {
-      const queue = pendingMoves.get(op.path) ?? [];
-      queue.push(op.moveTo);
-      pendingMoves.set(op.path, queue);
-    }
-  }
-
-  const changes: ApplyPatchChange[] = rawChanges.map((item) => {
-    if (item.status === "M") {
-      const queue = pendingMoves.get(item.path);
-      if (queue && queue.length > 0) {
-        const moveTo = queue.shift()!;
-        return { status: "R", path: moveTo, from: item.path };
-      }
-    }
-    return { ...item };
-  });
-
-  const changedFiles = [...new Set(changes.map((c) => c.path))];
-  const summaryLines = changes.map((c) =>
-    c.status === "R" && c.from ? `R ${c.from} -> ${c.path}` : `${c.status} ${c.path}`,
-  );
-  return { changes, changedFiles, summaryLines };
-}
-
-export function formatApplyPatchError(stderr: string, exitCode: number | null): string {
-  const trimmed = stderr.trim();
-  const base = trimmed || `apply_patch 执行失败（exitCode=${exitCode ?? "null"}）`;
-  const parts: string[] = [base];
-
-  if (!base.includes("此前文件操作可能已生效")) {
-    parts.push(NON_ATOMIC_NOTICE);
-  }
-
-  if (/Failed to find expected lines/i.test(base)) {
-    parts.push("纠偏建议：请先 read 目标文件核对最新上下文行与缩进，再重新提交补丁。");
-  } else if (/Invalid patch|Invalid hunk header|Added lines must start/i.test(base)) {
-    parts.push(
-      "纠偏建议：确认使用 `*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** End Patch` 格式，勿使用标准 unified diff 头。",
-    );
-  }
-
-  return parts.join("\n");
 }
 
 export function truncateToolText(
