@@ -18,6 +18,7 @@ import {
   capturePiPrompt,
 } from "../src/prompt-capture.ts";
 import type { CapturePiPromptMode, CapturedPiPrompt } from "../src/prompt-capture.ts";
+import { validateWorkerProfileName } from "../src/profiles.ts";
 
 const FORMATS = ["text", "json", "prompt", "tools", "sections"] as const;
 type DumpFormat = (typeof FORMATS)[number];
@@ -28,6 +29,8 @@ const HELP = `用法：node plugins/pi-worker/scripts/dump-prompt.ts [options]
 
 选项：
   --mode <worker|worker-readonly|interactive>  捕获形态（默认 worker）
+  --profile <name>                              角色 profile（默认 coding；可为本机 config.json 自定义角色），决定技能面与 MCP 白名单
+  --extra-skill <name-or-path>                  在角色技能面之后追加技能，可重复（逃生口）
   --read-only                                   等价于 --mode worker-readonly
   --cwd <dir>                                   目标工作区（默认当前目录）
   --format <text|json|prompt|tools|sections>    输出格式（默认 text）
@@ -49,6 +52,10 @@ interface CliOptions {
   includeMcp: boolean;
   timeoutMs: number | undefined;
   save: string | undefined;
+  /** 角色 profile 名（未指定时由 capturePiPrompt 按 coding 解析） */
+  profile: string | undefined;
+  /** --extra-skill 收集的技能名或路径（按出现顺序） */
+  extraSkills: string[];
 }
 
 function usageError(message: string): never {
@@ -72,6 +79,8 @@ export function parseCliOptions(argv: readonly string[]): CliOptions {
   let includeMcp = true;
   let timeoutMs: number | undefined;
   let save: string | undefined;
+  let profile: string | undefined;
+  const extraSkills: string[] = [];
 
   const takeValue = (flag: string, index: number): string => {
     const value = argv[index + 1];
@@ -89,6 +98,15 @@ export function parseCliOptions(argv: readonly string[]): CliOptions {
       index += 1;
     } else if (arg === "--read-only") {
       readOnly = true;
+    } else if (arg === "--profile") {
+      const name = validateWorkerProfileName(takeValue("--profile", index));
+      if (!name) usageError(`profile 名非法: ${argv[index + 1]}（仅允许小写字母、数字、-、_、.）`);
+      profile = name;
+      index += 1;
+    } else if (arg === "--extra-skill") {
+      const value = takeValue("--extra-skill", index).trim();
+      if (!extraSkills.includes(value)) extraSkills.push(value);
+      index += 1;
     } else if (arg === "--cwd") {
       cwd = takeValue("--cwd", index);
       index += 1;
@@ -115,7 +133,16 @@ export function parseCliOptions(argv: readonly string[]): CliOptions {
   if (readOnly && mode !== undefined && mode !== "worker-readonly") {
     usageError("--read-only 与 --mode 不能同时指定不同的形态");
   }
-  return { mode: readOnly ? "worker-readonly" : (mode ?? "worker"), cwd, format: format ?? "text", includeMcp, timeoutMs, save };
+  return {
+    mode: readOnly ? "worker-readonly" : (mode ?? "worker"),
+    cwd,
+    format: format ?? "text",
+    includeMcp,
+    timeoutMs,
+    save,
+    profile,
+    extraSkills,
+  };
 }
 
 function pad(value: string | number, width: number): string {
@@ -150,7 +177,7 @@ function formatSectionsTable(result: CapturedPiPrompt): string {
 
 function formatSummaryLine(result: CapturedPiPrompt): string {
   const { stats } = result;
-  return `mode=${result.mode} pi=${result.piVersion || "?"} systemPrompt ${stats.systemPromptChars} chars / ${stats.systemPromptBytes} bytes / ≈${stats.estimatedSystemPromptTokens} tokens；工具 ${stats.toolCount} 个 / schema ${stats.totalToolSchemaBytes} bytes / ≈${stats.estimatedToolsTokens} tokens；耗时 ${result.durationMs} ms`;
+  return `mode=${result.mode} profile=${result.profile || "-"} pi=${result.piVersion || "?"} 显式技能 ${stats.skillCount} 个；systemPrompt ${stats.systemPromptChars} chars / ${stats.systemPromptBytes} bytes / ≈${stats.estimatedSystemPromptTokens} tokens；工具 ${stats.toolCount} 个 / schema ${stats.totalToolSchemaBytes} bytes / ≈${stats.estimatedToolsTokens} tokens；耗时 ${result.durationMs} ms`;
 }
 
 /** 按格式渲染捕获结果（供 CLI 与测试复用） */
@@ -167,8 +194,10 @@ export function renderCapturedPiPrompt(result: CapturedPiPrompt, format: DumpFor
     case "text":
     default:
       return [
-        `=== pi 离线 Prompt 捕获（mode=${result.mode}）===`,
+        `=== pi 离线 Prompt 捕获（mode=${result.mode}，profile=${result.profile || "-"}）===`,
         `Pi 版本         : ${result.piVersion || "?"}`,
+        `profile         : ${result.profile || "-"}`,
+        `显式技能        : ${result.stats.skillCount} 个（经 --skill 传入）`,
         `cwd             : ${result.cwd}`,
         `耗时            : ${result.durationMs} ms（exitCode=${result.exitCode ?? "-"}）`,
         `System Prompt   : ${result.stats.systemPromptChars} chars / ${result.stats.systemPromptBytes} bytes / ≈${result.stats.estimatedSystemPromptTokens} tokens`,
@@ -195,6 +224,8 @@ async function main(argv: readonly string[]): Promise<number> {
     cwd: options.cwd,
     includeMcp: options.includeMcp,
     timeoutMs: options.timeoutMs,
+    profile: options.profile,
+    extraSkills: options.extraSkills,
   });
   const output = renderCapturedPiPrompt(result, options.format);
   if (options.save) {

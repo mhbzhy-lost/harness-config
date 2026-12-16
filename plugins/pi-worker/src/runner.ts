@@ -66,6 +66,8 @@ export {
   resolveWorkerExtensionArgs,
   validateWorkerCwd,
 } from "./launch-spec.ts";
+import { FALLBACK_LEGACY_PROFILE, resolveWorkerProfile } from "./profiles.ts";
+import type { ResolvedWorkerProfile } from "./profiles.ts";
 
 /** 任务/会话标题统一截断长度 */
 export const MAX_TITLE_CHARS = 48;
@@ -134,10 +136,34 @@ export interface StartTaskInput {
   provider?: string;
   thinking?: string;
   excludeTools?: string[];
+  /** 角色 profile 名（缺省 coding）；显式 tier / readOnly / model 始终覆盖角色默认值 */
+  profile?: string;
+  /** 逃生口：在角色技能面之后按名或路径追加的技能 */
+  extraSkills?: string[];
   waitSeconds?: number;
   waitUntilSettled?: boolean;
   onTaskCreated?: (taskId: string) => void;
   onProgress?: (event: FormattedStreamEvent) => void;
+}
+
+/** 一次启动所需的角色上下文：在获取 cwd 锁之前解析完毕，launchRound 与 fallback 重试全程复用 */
+interface LaunchContext {
+  resolvedProfile: ResolvedWorkerProfile;
+  extraSkills: readonly string[];
+  workerModeExtensions: readonly string[];
+}
+
+/** 校验并规范化 extraSkills（允许空数组 / undefined；元素必须是非空字符串） */
+function normalizeExtraSkills(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error("extraSkills 必须是字符串数组");
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim()) throw new Error("extraSkills 必须是字符串数组");
+    const trimmed = item.trim();
+    if (!result.includes(trimmed)) result.push(trimmed);
+  }
+  return result;
 }
 
 export interface ReplyTaskInput {
@@ -374,32 +400,49 @@ export class PiWorkerRunner {
     return resolvePiBinary(this.baseEnv);
   }
 
+  /**
+   * 角色解析与校验必须在获取 cwd 锁之前完成：非法 / 已删除的 profile 直接抛错，绝不泄漏锁；
+   * config.json 只在此读取一次，launchRound 与 fallback 重试不再于异步 close 回调里重解析。
+   */
+  private resolveLaunchContext(profileName: string | undefined, extraSkills: unknown): LaunchContext {
+    const config = this.store.loadConfig(this.baseEnv);
+    return {
+      resolvedProfile: resolveWorkerProfile(profileName, config.profiles),
+      extraSkills: normalizeExtraSkills(extraSkills),
+      workerModeExtensions: config.workerModeExtensions,
+    };
+  }
+
   /** 完整 CLI 参数只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源） */
-  private buildArgs(record: TaskRecord): string[] {
+  private buildArgs(record: TaskRecord, launch: LaunchContext): string[] {
     return buildWorkerLaunchArgs({
       cwd: record.cwd,
       readOnly: record.readOnly,
       sessionDir: record.sessionDir,
       sessionId: record.taskId,
       excludeTools: record.excludeTools,
-      workerModeExtensions: this.store.loadConfig(this.baseEnv).workerModeExtensions,
+      workerModeExtensions: [...launch.workerModeExtensions],
       provider: record.provider,
       model: record.model,
       thinking: record.thinking,
-    }, { repoRoot: this.repoRoot });
+      profile: launch.resolvedProfile,
+      extraSkills: launch.extraSkills,
+    }, { repoRoot: this.repoRoot, env: this.baseEnv });
   }
 
   /** 子进程环境变量只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源） */
-  private buildChildEnv(record: TaskRecord): NodeJS.ProcessEnv {
+  private buildChildEnv(record: TaskRecord, launch: LaunchContext): NodeJS.ProcessEnv {
     return buildWorkerChildEnv(this.baseEnv, {
       outcomeFile: record.outcomePath,
       steerFile: record.steerPath,
+      profile: launch.resolvedProfile,
     });
   }
 
   private launchRound(
     record: TaskRecord,
     promptText: string,
+    launch: LaunchContext,
     onProgress?: (event: FormattedStreamEvent) => void,
   ): ActiveExecution {
     const piBinary = this.resolveBinary();
@@ -432,8 +475,8 @@ export class PiWorkerRunner {
     try { unlinkSync(record.steerPath); } catch { /* 文件不存在忽略 */ }
     try { unlinkSync(getSteerCursorPath(record.steerPath)); } catch { /* 文件不存在忽略 */ }
 
-    const firstArgs = this.buildArgs(record);
-    const firstChildEnv = this.buildChildEnv(record);
+    const firstArgs = this.buildArgs(record, launch);
+    const firstChildEnv = this.buildChildEnv(record, launch);
     let firstChild: ChildProcess;
     try {
       firstChild = spawn(piBinary, firstArgs, {
@@ -856,8 +899,8 @@ export class PiWorkerRunner {
 
           applyProfileToRecord(record, nextProfile, nextIndex);
           // 每候选必须重新构造 argv 与 childEnv，绝不复用上一候选模型参数
-          const nextArgs = this.buildArgs(record);
-          const nextChildEnv = this.buildChildEnv(record);
+          const nextArgs = this.buildArgs(record, launch);
+          const nextChildEnv = this.buildChildEnv(record, launch);
           let nextChild: ChildProcess;
           try {
             nextChild = spawn(piBinary, nextArgs, {
@@ -1014,8 +1057,14 @@ export class PiWorkerRunner {
     if (input.provider && !input.model) {
       throw new Error("指定 provider 时必须同时指定 model");
     }
-    const tier = validateWorkerTier(input.tier);
-    const readOnly = input.readOnly === true;
+    // 角色解析在锁前完成；显式 tier / readOnly 覆盖角色默认，显式 model（未传 tier）绝不继承角色默认档位
+    const launch = this.resolveLaunchContext(input.profile, input.extraSkills);
+    const tier = validateWorkerTier(
+      input.tier ?? (input.model === undefined ? launch.resolvedProfile.defaultTier : undefined),
+    );
+    const readOnly = input.readOnly !== undefined
+      ? input.readOnly === true
+      : launch.resolvedProfile.defaultReadOnly === true;
     const rawParentSession = input.parentSessionId ?? this.baseEnv.PI_WORKER_PARENT_SESSION_ID;
     const parentSessionId = typeof rawParentSession === "string" && rawParentSession.trim()
       ? rawParentSession.trim()
@@ -1072,6 +1121,8 @@ export class PiWorkerRunner {
       modelCandidates,
       modelCandidateIndex: 0,
       excludeTools,
+      profile: launch.resolvedProfile.name,
+      ...(launch.extraSkills.length > 0 ? { extraSkills: [...launch.extraSkills] } : {}),
       createdAt: now,
       updatedAt: now,
       lastActivityAt: now,
@@ -1090,7 +1141,7 @@ export class PiWorkerRunner {
       gitChanges: [],
     };
 
-    const execState = this.launchRound(record, input.prompt, input.onProgress);
+    const execState = this.launchRound(record, input.prompt, launch, input.onProgress);
     input.onTaskCreated?.(taskId);
     if (input.waitUntilSettled) {
       const settled = await execState.settled;
@@ -1111,6 +1162,8 @@ export class PiWorkerRunner {
       throw new Error(`任务 ${existing.taskId} 正在运行中，无法立即回复`);
     }
 
+    // 旧记录缺 profile 时按 FALLBACK_LEGACY_PROFILE(full) 续跑；角色已被删除则在此（锁前）直接报错
+    const launch = this.resolveLaunchContext(existing.profile ?? FALLBACK_LEGACY_PROFILE, existing.extraSkills);
     const nextTier = validateWorkerTier(input.tier);
     const finalTier = nextTier ?? existing.tier;
 
@@ -1214,6 +1267,7 @@ export class PiWorkerRunner {
     } = existing;
     const nextRecord: TaskRecord = {
       ...baseExisting,
+      profile: launch.resolvedProfile.name,
       ...(finalTier ? { tier: finalTier } : {}),
       ...(activeProfile.model ? { model: activeProfile.model } : {}),
       ...(activeProfile.provider ? { provider: activeProfile.provider } : {}),
@@ -1236,7 +1290,7 @@ export class PiWorkerRunner {
       error: null,
     };
 
-    const execState = this.launchRound(nextRecord, input.reply, input.onProgress);
+    const execState = this.launchRound(nextRecord, input.reply, launch, input.onProgress);
     input.onTaskCreated?.(nextRecord.taskId);
     if (input.waitUntilSettled) {
       const settled = await execState.settled;

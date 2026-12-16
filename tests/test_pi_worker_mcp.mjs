@@ -1057,3 +1057,93 @@ process.exit(0);
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("test_mcp_tools_list_injects_profile_catalog_dynamically_and_start_passes_profile_extra_skills", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-mcp-profile-"));
+  let client;
+  try {
+    const workDir = join(dir, "repo");
+    const stateDir = join(dir, "state");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    const configPath = join(stateDir, "config.json");
+    const specialistConfig = JSON.stringify({
+      profiles: { "example-specialist": { description: "本机自定义专职角色", skills: ["alpha"], mcpServers: [] } },
+    });
+    writeFileSync(configPath, specialistConfig, "utf8");
+    const fakePi = createFakePiForMcp(dir, join(dir, "rounds.txt"), join(dir, "sleep.pid"));
+
+    client = startMcpClient({ PI_WORKER_BIN: fakePi, PI_WORKER_STATE_DIR: stateDir });
+
+    // 1) tools/list 动态注入角色目录：内置角色 + 本机 config.json 自定义角色，同时写入 description 与 profile 参数描述
+    let startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
+    for (const name of ["coding", "reviewer", "browser", "home-media", "full", "example-specialist"]) {
+      assert.ok(startTool.description.includes(`- ${name}`), `pi_worker_start 描述应包含角色 ${name}`);
+      assert.ok(startTool.inputSchema.properties.profile.description.includes(name), `profile 参数描述应包含角色 ${name}`);
+    }
+    assert.match(startTool.description, /- coding \(默认\)/);
+    assert.match(startTool.description, /本机自定义专职角色/);
+    assert.match(startTool.description, /- reviewer：.*\[tier=heavy, readOnly\]/);
+    assert.equal(startTool.inputSchema.properties.profile.type, "string");
+    assert.equal(startTool.inputSchema.properties.extraSkills.type, "array");
+    assert.equal(startTool.inputSchema.properties.extraSkills.items.type, "string");
+    assert.equal("profile" in (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_reply").inputSchema.properties, false, "reply 不新增 profile 参数");
+
+    // 2) config.json 实时重读：删除自定义角色后无需重启即从目录消失
+    writeFileSync(configPath, JSON.stringify({ profiles: {} }), "utf8");
+    startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
+    assert.ok(!startTool.description.includes("example-specialist"));
+    assert.ok(startTool.description.includes("- coding (默认)"), "内置角色不受影响");
+
+    // 3) 损坏的 profiles fail-open：回退内置角色目录，tools/list 不崩
+    writeFileSync(configPath, JSON.stringify({ profiles: { bad: { description: "x", skills: "not-array" } } }), "utf8");
+    startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
+    assert.ok(startTool.description.includes("- reviewer"));
+    assert.ok(!startTool.description.includes("- bad"));
+
+    // 4) start 透传 profile / extraSkills；非法 extraSkills 与未知 profile 返回 isError 且进程不崩
+    writeFileSync(configPath, specialistConfig, "utf8");
+    const startRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "审查新接口", profile: "reviewer", extraSkills: ["writing-plans"], waitSeconds: 5 },
+    });
+    assert.equal(startRes.result.isError, undefined, JSON.stringify(startRes.result));
+    const task = startRes.result.structuredContent;
+    assert.equal(task.status, "needs_input");
+    assert.equal(task.profile, "reviewer");
+    assert.deepEqual(task.extraSkills, ["writing-plans"]);
+    assert.equal(task.readOnly, true);
+    assert.equal(task.tier, "heavy");
+
+    const badRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "p", extraSkills: "writing-plans" },
+    });
+    assert.equal(badRes.result.isError, true);
+    assert.match(badRes.result.content[0].text, /extraSkills 必须是字符串数组/);
+
+    const unknownRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "p", profile: "no-such-profile" },
+    });
+    assert.equal(unknownRes.result.isError, true);
+    assert.match(unknownRes.result.content[0].text, /未知 profile \\"no-such-profile\\"/);
+
+    const badNameRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "p", profile: "Bad Name" },
+    });
+    assert.equal(badNameRes.result.isError, true);
+    assert.match(badNameRes.result.content[0].text, /profile 名非法/);
+
+    const specialistRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "专职", profile: "example-specialist", waitSeconds: 0 },
+    });
+    assert.equal(specialistRes.result.isError, undefined, JSON.stringify(specialistRes.result));
+    assert.equal(specialistRes.result.structuredContent.profile, "example-specialist");
+  } finally {
+    if (client) await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

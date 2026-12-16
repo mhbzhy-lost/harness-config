@@ -18,6 +18,7 @@ import {
   validateWorkerTier,
 } from "./store.ts";
 import type { TaskRecord, TaskSessionGroup, TaskStatus, WorkerTier } from "./store.ts";
+import { formatProfilesCatalogForToolDescription, resolveWorkerProfiles, validateWorkerProfileName } from "./profiles.ts";
 import { formatTerminalLine, readFormattedEventsDelta } from "./stream.ts";
 import type { FormattedStreamEvent } from "./stream.ts";
 
@@ -47,7 +48,7 @@ const BASE_TOOLS: ToolDefinition[] = [
   {
     name: "pi_worker_start",
     description:
-      "在独立隔离的 Pi Session 中启动子代理/工作器任务：支持代码库探索与调研、测试/构建/lint 验证与日志压缩（tier=fast, readOnly=true，支持同 cwd 多路并发）、独立代码审查（tier=heavy, readOnly=true）及多步编码任务（tier=default）。返回机器提取的 executedCommands、eventsPath（未截断工具输入输出）与 gitChanges 供主代理核验；严禁在 Pi 会话内部自我嵌套调用。",
+      "在独立隔离的 Pi Session 中启动子代理/工作器任务：支持代码库探索与调研、测试/构建/lint 验证与日志压缩（tier=fast, readOnly=true，支持同 cwd 多路并发）、独立代码审查（profile=reviewer：tier=heavy, readOnly=true）及多步编码任务（tier=default）。profile 决定子代理的技能面与 MCP 白名单（缺省 coding），命中专职角色职责时优先选用对应 profile。返回机器提取的 executedCommands、eventsPath（未截断工具输入输出）与 gitChanges 供主代理核验；严禁在 Pi 会话内部自我嵌套调用。",
     inputSchema: {
       type: "object",
       properties: {
@@ -68,14 +69,23 @@ const BASE_TOOLS: ToolDefinition[] = [
           type: "string",
           description: "可选：父会话可读标题（用于监控面板会话归属展示；清洗并截断到 48 字）",
         },
+        profile: {
+          type: "string",
+          description: "可选：角色 profile 名（缺省 coding）。决定子代理加载的技能面与插件 MCP 白名单；显式 tier / readOnly / model 始终覆盖角色默认值。可选角色目录（含本机 config.json 自定义角色）见工具描述。",
+        },
+        extraSkills: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：在 profile 技能面之后按名或路径追加 1–2 个技能的逃生口（不需要为此改用 full）",
+        },
         tier: {
           type: "string",
           enum: ["fast", "default", "heavy"],
-          description: "可选：抽象模型档位（fast/default/heavy），按本机 <stateDir>/config.json 的 tiers 映射解析（支持有序模型列表，遇额度用满、链路/5xx 或鉴权/不可用错误自动顺延），未配置档位自动回退 default",
+          description: "可选：抽象模型档位（fast/default/heavy），按本机 <stateDir>/config.json 的 tiers 映射解析（支持有序模型列表，遇额度用满、链路/5xx 或鉴权/不可用错误自动顺延），未配置档位自动回退 default；显式传入时覆盖 profile 的 defaultTier",
         },
         readOnly: {
           type: "boolean",
-          description: "可选：只读模式（默认 false）。设为 true 时自动禁用 write/edit/apply_patch 工具，且不占 cwd 写锁，允许同工作区多路只读任务并发",
+          description: "可选：只读模式（缺省取 profile 的 defaultReadOnly，coding 为 false）。设为 true 时自动禁用 write/edit/apply_patch 工具，且不占 cwd 写锁，允许同工作区多路只读任务并发",
         },
         model: { type: "string", description: "可选：显式指定传给 Pi 的 --model 参数（优先级高于 tier 与默认配置）" },
         provider: { type: "string", description: "可选：传给 Pi 的 --provider 参数（须配合 model；缺省且未显式指定 model 时按 tier/默认配置解析）" },
@@ -279,6 +289,44 @@ const AGY_APP_TOOLS: ToolDefinition[] = [
 const ACTIVE_TOOLS: ToolDefinition[] = agyMode ? [...BASE_TOOLS, ...AGY_APP_TOOLS] : BASE_TOOLS;
 const TOOL_NAME_SET = new Set(ACTIVE_TOOLS.map((t) => t.name));
 
+/**
+ * 实时读取本机 config.json 的角色目录（每次 tools/list 重新读取，自定义角色无需重启即可出现）。
+ * config.json 损坏或非法时 fail-open 回退内置角色，绝不因配置问题让工具列表为空。
+ */
+function loadProfilesCatalogText(): string {
+  let profiles;
+  try {
+    profiles = resolveWorkerProfiles(store.loadConfig(process.env).profiles);
+  } catch {
+    profiles = resolveWorkerProfiles();
+  }
+  try {
+    return formatProfilesCatalogForToolDescription(profiles);
+  } catch {
+    return "";
+  }
+}
+
+/** 把角色目录注入 pi_worker_start 的 description 与 profile 参数描述（工具名集合不变） */
+function buildActiveTools(profilesCatalog: string): ToolDefinition[] {
+  if (!profilesCatalog) return ACTIVE_TOOLS;
+  return ACTIVE_TOOLS.map((tool) => {
+    if (tool.name !== "pi_worker_start") return tool;
+    const properties = tool.inputSchema.properties as Record<string, { description?: string }>;
+    return {
+      ...tool,
+      description: `${tool.description}\n\n${profilesCatalog}`,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...properties,
+          profile: { ...properties.profile, description: `${properties.profile.description}\n${profilesCatalog}` },
+        },
+      },
+    };
+  });
+}
+
 const BASE_INSTRUCTIONS = [
   "磁盘证据核验（跨 Harness 通用，严禁只信自述）：任务返回中的 summary 与 verifiedCommands 仅为 Pi 自述，不得直接当已验证事实转述。整合回复前必须对照机器提取的 executedCommands（真实命令、isError、startSeq/endSeq）、eventsPath（未截断 tool_start/tool_end 磁盘日志）、gitChanges/git diff 及引用 file:line 源码做交叉核验。",
   "当任务返回 status=needs_input 时，优先依据主会话已有上下文通过 pi_worker_reply 秒答续跑（命中前缀缓存），拍不了板再转问用户。",
@@ -378,6 +426,15 @@ function optionalBoolean(value: unknown, field: string): boolean | undefined {
 function optionalTier(value: unknown): WorkerTier | undefined {
   if (value === undefined) return undefined;
   return validateWorkerTier(optionalString(value, "tier"));
+}
+
+function optionalProfile(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const name = validateWorkerProfileName(value);
+  if (!name) {
+    throw new Error(`profile 名非法: ${JSON.stringify(value)}（仅允许小写字母、数字、-、_、.）`);
+  }
+  return name;
 }
 
 function optionalStringArray(value: unknown, field: string): string[] | undefined {
@@ -611,6 +668,8 @@ async function callTool(
           parentSessionId: optionalString(args.parentSessionId, "parentSessionId"),
           title: optionalString(args.title, "title"),
           parentSessionTitle: optionalString(args.parentSessionTitle, "parentSessionTitle"),
+          profile: optionalProfile(args.profile),
+          extraSkills: optionalStringArray(args.extraSkills, "extraSkills"),
           tier: optionalTier(args.tier),
           readOnly: optionalBoolean(args.readOnly, "readOnly"),
           model: optionalString(args.model, "model"),
@@ -758,7 +817,7 @@ async function handleRequest(message: { id?: unknown; method?: string; params?: 
     };
   }
   if (method === "ping") return {};
-  if (method === "tools/list") return { tools: nested ? [] : ACTIVE_TOOLS };
+  if (method === "tools/list") return { tools: nested ? [] : buildActiveTools(loadProfilesCatalogText()) };
   if (method === "tools/call") {
     const params = message.params as {
       name?: string;
