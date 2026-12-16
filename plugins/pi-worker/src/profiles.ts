@@ -495,25 +495,7 @@ export function resolveProfileSkillPlan(
   };
 
   if (profile.skills === "all" && excluded.size === 0) {
-    for (const spec of extraSkills) {
-      const found = resolveSkillSpec(spec, cwd, buildSkillNameIndex(profile, context));
-      if (found) push(found);
-      else plan.missingSkills.push(spec);
-    }
-    return plan;
-  }
-
-  plan.disableDiscovery = true;
-  const nameIndex = buildSkillNameIndex(profile, context);
-  if (profile.skills === "all") {
-    for (const [name, path] of nameIndex) {
-      if (!excluded.has(name)) push(path);
-    }
-    if (profile.includeProjectSkills) {
-      for (const entry of discoverProjectSkillEntries(cwd, options)) {
-        if (!excluded.has(entry.name)) push(entry.path);
-      }
-    }
+    const nameIndex = buildSkillNameIndex(profile, context, { roleSkills: true });
     for (const spec of extraSkills) {
       const found = resolveSkillSpec(spec, cwd, nameIndex);
       if (found) push(found);
@@ -522,6 +504,29 @@ export function resolveProfileSkillPlan(
     return plan;
   }
 
+  plan.disableDiscovery = true;
+  if (profile.skills === "all") {
+    // denylist 枚举：~/.agents/role-skills 是隔离目录，不随 skills: "all" 自动扫入（skillRoots 显式声明除外）
+    for (const [name, path] of buildSkillNameIndex(profile, context, { roleSkills: false })) {
+      if (!excluded.has(name)) push(path);
+    }
+    if (profile.includeProjectSkills) {
+      for (const entry of discoverProjectSkillEntries(cwd, options)) {
+        if (!excluded.has(entry.name)) push(entry.path);
+      }
+    }
+    if (extraSkills.length > 0) {
+      const lookupIndex = buildSkillNameIndex(profile, context, { roleSkills: true });
+      for (const spec of extraSkills) {
+        const found = resolveSkillSpec(spec, cwd, lookupIndex);
+        if (found) push(found);
+        else plan.missingSkills.push(spec);
+      }
+    }
+    return plan;
+  }
+
+  const nameIndex = buildSkillNameIndex(profile, context, { roleSkills: true });
   for (const spec of [...profile.skills.map((name) => expandHomePath(name, context.homeDir)), ...extraSkills]) {
     const found = resolveSkillSpec(spec, cwd, nameIndex);
     if (found) push(found);
@@ -572,8 +577,15 @@ function sanitizeCatalogText(text: string, maxLength: number): string {
   return flat.length > maxLength ? `${flat.slice(0, maxLength - 1)}…` : flat;
 }
 
-/** 白名单 / denylist 共用的搜索根（有序；skillRoots → role-skills → ~/.agents → agentDir → ~/.claude → settings → 仓内 → 插件） */
-function buildSkillSearchRoots(profile: ResolvedWorkerProfile, context: ProfileContext): string[] {
+/**
+ * 白名单 / denylist 共用的搜索根（有序；skillRoots → [role-skills] → ~/.agents → agentDir → ~/.claude → settings → 仓内 → 插件）。
+ * `roleSkills: false` 时不自动纳入 `~/.agents/role-skills`（隔离目录仅供白名单与 extraSkills 按需引用，或经 skillRoots 显式声明）。
+ */
+function buildSkillSearchRoots(
+  profile: ResolvedWorkerProfile,
+  context: ProfileContext,
+  options: { roleSkills: boolean },
+): string[] {
   const roots: string[] = [];
   const seenReal = new Set<string>();
   const add = (dir: string): void => {
@@ -583,7 +595,7 @@ function buildSkillSearchRoots(profile: ResolvedWorkerProfile, context: ProfileC
     roots.push(resolve(dir));
   };
   for (const root of profile.skillRoots ?? []) add(resolve(expandHomePath(root, context.homeDir)));
-  add(join(context.homeDir, ...ROLE_SKILLS_DIR_SEGMENTS));
+  if (options.roleSkills) add(join(context.homeDir, ...ROLE_SKILLS_DIR_SEGMENTS));
   add(join(context.homeDir, ".agents", "skills"));
   add(join(context.agentDir, "skills"));
   add(join(context.homeDir, ".claude", "skills"));
@@ -595,10 +607,14 @@ function buildSkillSearchRoots(profile: ResolvedWorkerProfile, context: ProfileC
 }
 
 /** name → canonical SKILL.md 路径，首个命中的根优先 */
-function buildSkillNameIndex(profile: ResolvedWorkerProfile, context: ProfileContext): Map<string, string> {
+function buildSkillNameIndex(
+  profile: ResolvedWorkerProfile,
+  context: ProfileContext,
+  options: { roleSkills: boolean },
+): Map<string, string> {
   const index = new Map<string, string>();
   const visitedRealDirs = new Set<string>();
-  for (const root of buildSkillSearchRoots(profile, context)) {
+  for (const root of buildSkillSearchRoots(profile, context, options)) {
     if (!isDirectory(root)) continue;
     for (const entry of collectSkillEntriesInDir(root, visitedRealDirs)) {
       if (!index.has(entry.name)) index.set(entry.name, entry.path);

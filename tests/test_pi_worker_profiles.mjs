@@ -495,6 +495,51 @@ test("resolveProfileSkillPlan：coding denylist 枚举全局/settings/插件/项
   }
 });
 
+test("resolveProfileSkillPlan：coding denylist 不自动枚举 ~/.agents/role-skills，白名单与 extraSkills 仍可命中", () => {
+  const { cwd, options, cleanup } = setupDenylistFixture();
+  try {
+    const roleSkillFile = join(options.homeDir, ".agents", "role-skills", "solo", "SKILL.md");
+    writeSkill(join(options.homeDir, ".agents", "role-skills", "solo"));
+    const coding = resolveWorkerProfile("coding");
+
+    // 默认 denylist：role-skills 是隔离目录，不随 skills: "all" 自动扫入
+    const plan = resolveProfileSkillPlan(coding, cwd, options);
+    assert.equal(plan.disableDiscovery, true);
+    assert.equal(realSet(plan.skillPaths).has(realpathSync(roleSkillFile)), false, "coding 默认不加载 role-skills");
+    assert.deepEqual(plan.skillPaths.map((p) => basename(dirname(p))).sort(), [...DENYLIST_EXPECTED].sort());
+
+    // 仅当角色自身在 skillRoots 显式声明后才参与枚举
+    const withRoots = resolveProfileSkillPlan(
+      { ...coding, skillRoots: [join(options.homeDir, ".agents", "role-skills")] },
+      cwd,
+      options,
+    );
+    assert.equal(realSet(withRoots.skillPaths).has(realpathSync(roleSkillFile)), true, "skillRoots 显式声明后可枚举");
+
+    // extraSkills 逃生口按需引用 role-skills
+    const withExtra = resolveProfileSkillPlan(coding, cwd, { ...options, extraSkills: ["solo"] });
+    assert.deepEqual(withExtra.missingSkills, []);
+    assert.equal(realSet(withExtra.skillPaths).has(realpathSync(roleSkillFile)), true, "coding + extraSkills 可命中 role-skills");
+    assert.equal(withExtra.skillPaths.length, DENYLIST_EXPECTED.length + 1);
+
+    // 白名单角色仍以 role-skills 为搜索根
+    const allow = resolveProfileSkillPlan(
+      resolveWorkerProfile("solo-role", { "solo-role": { description: "x", skills: ["solo"] } }),
+      cwd,
+      options,
+    );
+    assert.deepEqual(realPaths(allow.skillPaths), [realpathSync(roleSkillFile)]);
+    assert.deepEqual(allow.missingSkills, []);
+
+    // full + extraSkills 同样可按需引用 role-skills（保持原生发现）
+    const fullExtra = resolveProfileSkillPlan(resolveWorkerProfile("full"), cwd, { ...options, extraSkills: ["solo"] });
+    assert.equal(fullExtra.disableDiscovery, false);
+    assert.deepEqual(realPaths(fullExtra.skillPaths), [realpathSync(roleSkillFile)]);
+  } finally {
+    cleanup();
+  }
+});
+
 test("resolveProfileSkillPlan：coding 模式尊重 HOME / PI_CODING_AGENT_DIR / AGENT_PLUGINS_HOME 环境变量", () => {
   const { cwd, homeDir, agentDir, pluginsHome, repoRoot, cleanup } = setupDenylistFixture();
   try {
