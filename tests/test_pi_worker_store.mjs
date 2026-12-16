@@ -854,3 +854,80 @@ test("resolveWorkerTierProfiles 支持三档位模型列表、混合继承、环
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("loadWorkerConfig 解析 profiles（旧 config.json 缺省空对象、合法角色、非法拒绝）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-store-profiles-"));
+  try {
+    // 无 config.json：缺省 {}
+    assert.deepEqual(loadWorkerConfig(dir, {}).profiles, {});
+    // 旧版 config.json（无 profiles 字段）向后兼容
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ default: { model: "m" } }), "utf8");
+    const legacy = loadWorkerConfig(dir, {});
+    assert.deepEqual(legacy.profiles, {});
+    assert.equal(legacy.default.model, "m");
+
+    // 合法：内置 coding 部分覆写 + 自定义角色（~/ 按 HOME 展开）
+    const fakeHome = join(dir, "fake-home");
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({
+        profiles: {
+          coding: { excludeSkills: ["noisy"] },
+          "example-specialist": {
+            description: "示例",
+            skills: ["alpha"],
+            skillRoots: ["~/role-skills"],
+            mcpServers: [],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const config = loadWorkerConfig(dir, { HOME: fakeHome });
+    assert.deepEqual(config.profiles, {
+      coding: { excludeSkills: ["noisy"] },
+      "example-specialist": {
+        description: "示例",
+        skills: ["alpha"],
+        skillRoots: [join(fakeHome, "role-skills")],
+        mcpServers: [],
+      },
+    });
+
+    // 非法：自定义角色缺 description
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ profiles: { bad: {} } }), "utf8");
+    assert.throws(() => loadWorkerConfig(dir, {}), /profiles\.bad 缺少 description/);
+    // 非法：profiles 非对象
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ profiles: [] }), "utf8");
+    assert.throws(() => loadWorkerConfig(dir, {}), /profiles 必须是 JSON 对象/);
+    // 非法：内置角色 defaultTier 类型错误
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({ profiles: { reviewer: { defaultTier: "ultra" } } }),
+      "utf8",
+    );
+    assert.throws(() => loadWorkerConfig(dir, {}), /defaultTier/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TaskRecord 持久化 profile 与 extraSkills 字段", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worker-store-profile-record-"));
+  try {
+    const store = new TaskStore(dir, { isPidAlive: () => true });
+    const record = makeRecord(store, { profile: "reviewer", extraSkills: ["writing-plans"] });
+    store.save(record);
+    const loaded = store.load(record.taskId);
+    assert.equal(loaded?.profile, "reviewer");
+    assert.deepEqual(loaded?.extraSkills, ["writing-plans"]);
+    // 历史记录无这两个字段时保持缺省
+    const plain = makeRecord(store, { taskId: "22222222-2222-4222-8222-222222222222" });
+    store.save(plain);
+    const loadedPlain = store.load(plain.taskId);
+    assert.equal(loadedPlain?.profile, undefined);
+    assert.equal(loadedPlain?.extraSkills, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
