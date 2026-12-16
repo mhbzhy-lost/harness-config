@@ -61,6 +61,8 @@ export interface TaskRecord {
   profile?: string;
   /** 调用方显式追加的技能（名称或路径），参与角色技能面解析 */
   extraSkills?: string[];
+  /** 启动时解析不到的技能（白名单 / extraSkills 条目）；仅非空时写入，历史记录缺省兼容 */
+  missingSkills?: string[];
   model?: string;
   provider?: string;
   thinking?: string;
@@ -523,6 +525,10 @@ function validateTaskId(taskId: string): string {
   return taskId;
 }
 
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string" && item.length > 0);
+}
+
 function writeAtomicPrivateJson(targetPath: string, payload: unknown): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -923,6 +929,10 @@ export class TaskStore {
       }
       if (!Array.isArray(parsed.executedCommands)) {
         parsed.executedCommands = [];
+      }
+      if (parsed.missingSkills !== undefined && !isNonEmptyStringArray(parsed.missingSkills)) {
+        // 仅非空才保留：历史记录 / 空数组 / 非法形态一律视为缺省
+        delete parsed.missingSkills;
       }
       return parsed;
     } catch {

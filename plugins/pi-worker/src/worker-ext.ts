@@ -72,6 +72,71 @@ export interface RegisterWorkerExtOptions {
   setExitCode?: (code: number) => void;
 }
 
+// ---------------------------------------------------------------------------
+// MCP 工具调用门控（白名单角色的纵深防御）
+// ---------------------------------------------------------------------------
+
+/** Pi MCP 工具名前缀：`mcp__<server 名中非 [A-Za-z0-9_] 字符替换为 _>__<tool>` */
+const MCP_TOOL_PREFIX = "mcp__";
+
+/** `<plugin>__<server>` 白名单条目 → Pi MCP 工具名前缀 `mcp__<normalized server>__` */
+export function toMcpToolPrefix(serverName: string): string {
+  return `${MCP_TOOL_PREFIX}${serverName.replace(/[^A-Za-z0-9_]/g, "_")}__`;
+}
+
+/**
+ * 解析 AGENT_PLUGINS_MCP_ALLOWLIST（与 agent-plugins 的 parseMcpAllowlist 同口径 fail-closed）：
+ * - 未设置 / 纯空白 → null：不过滤；
+ * - 合法 JSON 字符串数组 → 允许的 MCP 工具名前缀集合（`[]` 即空集合，全部拦截）；
+ * - 非法 JSON / 非数组 / 含非字符串或空白元素 → 空集合（fail-closed，绝不 fail-open）。
+ */
+export function parseMcpToolAllowlist(raw: string | undefined): Set<string> | null {
+  if (!raw || raw.trim() === "") return null;
+  const failClosed = (): Set<string> => new Set<string>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return failClosed();
+  }
+  if (!Array.isArray(parsed)) return failClosed();
+  const prefixes = new Set<string>();
+  for (const item of parsed) {
+    if (typeof item !== "string" || item.trim() === "") return failClosed();
+    prefixes.add(toMcpToolPrefix(item));
+  }
+  return prefixes;
+}
+
+/** 纯判定：存在白名单且 toolName 为不匹配任一允许前缀的 `mcp__*` 工具时拦截；非 MCP 工具与无白名单时放行 */
+export function isMcpToolCallBlocked(toolName: string, allowedPrefixes: ReadonlySet<string> | null): boolean {
+  if (allowedPrefixes === null || !toolName.startsWith(MCP_TOOL_PREFIX)) return false;
+  for (const prefix of allowedPrefixes) {
+    if (toolName.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
+/**
+ * 注册 `tool_call` 门控：Pi 1.10.0 的 builtin:mcp 会独立读取 `~/.pi/agent/mcp.json` 与 `.pi/mcp.json`，
+ * 这些 server 不经 agent-plugins 的注册期白名单；官方工具管道保证每次 MCP 调用（含 codemode 内调用）
+ * 都经过扩展 `tool_call` handler，故在此按 `mcp__<server>__` 前缀二次拦截。
+ * 未设置白名单时不注册任何 handler（保持无过滤角色的行为不变）。
+ */
+export function registerMcpToolCallGate(pi: PiExtensionApiLike, env: NodeJS.ProcessEnv = process.env): void {
+  const allowedPrefixes = parseMcpToolAllowlist(env.AGENT_PLUGINS_MCP_ALLOWLIST);
+  if (allowedPrefixes === null) return;
+  const allowedText = [...allowedPrefixes].join(", ") || "（空，不加载任何 MCP）";
+  pi.on("tool_call", (event) => {
+    const toolName = typeof event.toolName === "string" ? event.toolName : "";
+    if (!isMcpToolCallBlocked(toolName, allowedPrefixes)) return;
+    return {
+      block: true,
+      reason: `MCP 工具 ${toolName} 不在当前角色 mcpServers 白名单内（允许的前缀：${allowedText}），已拦截；如需使用请在 pi_worker_start 的 profile 中显式授权对应 MCP server。`,
+    };
+  });
+}
+
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
@@ -387,6 +452,8 @@ export function registerPiWorkerExtension(
 }
 
 export default function piWorkerExtension(pi: PiExtensionApiLike): void {
+  // MCP 隔离不依赖协议工具是否启用：只要存在 AGENT_PLUGINS_MCP_ALLOWLIST 就注册 tool_call 门控
+  registerMcpToolCallGate(pi, process.env);
   const outcomeFile = process.env.PI_WORKER_OUTCOME_FILE?.trim();
   if (!outcomeFile) return;
   registerPiWorkerExtension(pi, {

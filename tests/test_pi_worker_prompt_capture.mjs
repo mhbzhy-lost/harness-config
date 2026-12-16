@@ -231,6 +231,45 @@ test("CLI: dump-prompt.ts --mode worker-readonly --format json 端到端退出 0
   );
 });
 
+test("CLI: dump-prompt.ts --mode interactive 不再误报 profile / extraSkills 仅适用于 worker（交互式对照可用）", { skip: skipWithoutPi, timeout: REAL_CAPTURE_TIMEOUT_MS + 60000 }, () => {
+  // 回归：parseCliOptions 未传 --extra-skill 时得到空数组，曾被误判为 worker 专属参数而必败
+  const res = spawnSync(process.execPath, [DUMP_SCRIPT, "--mode", "interactive", "--format", "sections"], {
+    cwd: REPO_ROOT, env: cleanEnv(), encoding: "utf8", timeout: REAL_CAPTURE_TIMEOUT_MS + 30000, maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.doesNotMatch(res.stderr ?? "", /仅适用于 worker/);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /mode=interactive/);
+  assert.match(res.stdout, /<tools>|tools/);
+  // 显式 --profile 仍被互斥拒绝（运行期抛错 exit 1，非用法错误）
+  const usage = spawnSync(process.execPath, [DUMP_SCRIPT, "--mode", "interactive", "--profile", "reviewer"], {
+    cwd: REPO_ROOT, env: cleanEnv(), encoding: "utf8", timeout: 30000,
+  });
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /仅适用于 worker/);
+});
+
+/** 模拟离线捕获 pi：记录 argv，并把最小合法捕获记录写到 PI_PROMPT_CAPTURE_OUT（不发任何模型请求） */
+function createFakeCapturePi(dir) {
+  const scriptPath = join(dir, "fake-capture-pi.mjs");
+  writeFileSync(
+    scriptPath,
+    `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from "node:fs";
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+appendFileSync(${JSON.stringify(join(dir, "capture-argv.jsonl"))}, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n", "utf8");
+writeFileSync(process.env.PI_PROMPT_CAPTURE_OUT, JSON.stringify({
+  schemaVersion: 1, capturedAt: new Date().toISOString(), pid: process.pid, piVersion: "0.0.0-fake", cwd: process.cwd(),
+  argv: process.argv.slice(2), model: { provider: "x", id: "y", api: "z" }, messageCount: 0, systemMessages: [],
+  systemPrompt: "<skills>fake</skills>", tools: [],
+}), { mode: 0o600 });
+`,
+    { mode: 0o755 },
+  );
+  chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
 function createFakePiRecorder(dir, recordFile) {
   const scriptPath = join(dir, "fake-pi.mjs");
   writeFileSync(
@@ -520,6 +559,17 @@ test("CLI 参数解析：默认 worker/text/含 MCP，--read-only 等价 worker-
     () => buildCaptureLaunchPlan({ mode: "interactive", profile: "reviewer", piBinary: "/nonexistent/pi", env: cleanEnv() }, resolveCaptureTempPaths("/nonexistent/tmp")),
     /仅适用于 worker/,
   );
+  // interactive 的互斥仅针对显式 profile 与非空 extraSkills：空数组（CLI 未传 --extra-skill 时）不得误报
+  const interactiveEmptyExtra = buildCaptureLaunchPlan(
+    { mode: "interactive", extraSkills: [], piBinary: "/nonexistent/pi", env: cleanEnv() },
+    resolveCaptureTempPaths("/nonexistent/tmp"),
+  );
+  assert.deepEqual(interactiveEmptyExtra.missingSkills, []);
+  assert.equal(interactiveEmptyExtra.profile, "");
+  assert.throws(
+    () => buildCaptureLaunchPlan({ mode: "interactive", extraSkills: ["writing-plans"], piBinary: "/nonexistent/pi", env: cleanEnv() }, resolveCaptureTempPaths("/nonexistent/tmp")),
+    /仅适用于 worker/,
+  );
   await assert.rejects(capturePiPrompt({ timeoutMs: 0 }), /timeoutMs 必须是正数/);
   await assert.rejects(capturePiPrompt({ mode: "bogus" }), /mode 必须是/);
   // 未知 profile 必须在启动 pi 之前报错（不依赖本机是否安装 pi）
@@ -586,8 +636,9 @@ test("共享构造器 profile 语义：--no-skills/--skill/AGENT_PLUGINS_*/MCP �
     assert.ok(valuesAfter(reviewerArgs, "-e").includes(join(REPO_ROOT, "plugins", "pi-worker", "src", "codemode-only-ext.ts")));
 
     // coding：denylist 角色 → --no-skills + 剔除无头禁用技能，保留 builtin:mcp
+    // （code-review 仅在仓内 plugins/、未安装到 AGENT_PLUGINS_HOME：denylist 不自动枚举未安装的仓内插件技能）
     const codingArgs = buildWorkerLaunchArgs({ cwd: sb.cwd, noSession: true, profile: coding }, planOptions);
-    assert.deepEqual(skillNamesFromArgv(codingArgs), ["alpha", "beta", "code-review", "epsilon", "proj-a", "writing-plans"]);
+    assert.deepEqual(skillNamesFromArgv(codingArgs), ["alpha", "beta", "epsilon", "proj-a", "writing-plans"]);
     assert.ok(valuesAfter(codingArgs, "-e").includes("builtin:mcp"));
     assert.ok(!codingArgs.at(-1).includes(READONLY_APPEND_PROMPT), "coding 默认非只读");
 
@@ -660,16 +711,62 @@ test("结构对照：profile 经同一构造器产出 --no-skills/--skill/AGENT_
   }
 });
 
-test("渲染：摘要头输出当前 profile 与显式技能数", () => {
+test("渲染：摘要头输出当前 profile 与显式技能数；缺失技能非空时打印 missingSkills，为空时不打印", () => {
   const captured = {
     mode: "worker", profile: "reviewer", cwd: "/tmp/x", durationMs: 1, args: ["--no-skills", "--skill", "/a/SKILL.md"], piVersion: "0.0.0", exitCode: 0,
-    systemPrompt: "", sections: [], systemMessages: [], tools: [],
+    systemPrompt: "", sections: [], systemMessages: [], tools: [], missingSkills: [],
     stats: { systemPromptChars: 0, systemPromptBytes: 0, estimatedSystemPromptTokens: 0, toolCount: 0, toolNames: [], totalToolSchemaBytes: 0, estimatedToolsTokens: 0, skillCount: 1 },
   };
   const text = renderCapturedPiPrompt(captured, "text");
   assert.match(text, /profile\s*:\s*reviewer/);
   assert.match(text, /显式技能\s*:\s*1/);
+  assert.doesNotMatch(text, /missingSkills/, "无缺失时不打印");
   assert.equal(JSON.parse(renderCapturedPiPrompt(captured, "json")).profile, "reviewer");
+  // 非空 missingSkills：text / sections / tools / json 四种格式均透出，prompt 保持纯净
+  const withMissing = { ...captured, missingSkills: ["ghost-skill", "another-ghost"] };
+  for (const format of ["text", "sections", "tools"]) {
+    const rendered = renderCapturedPiPrompt(withMissing, format);
+    assert.match(rendered, /missingSkills\s*:\s*ghost-skill, another-ghost/, `${format} 格式应打印 missingSkills`);
+  }
+  assert.deepEqual(JSON.parse(renderCapturedPiPrompt(withMissing, "json")).missingSkills, ["ghost-skill", "another-ghost"]);
+  assert.equal(renderCapturedPiPrompt(withMissing, "prompt").trim(), "", "prompt 格式不得混入摘要信息");
+  // 历史捕获结果无 missingSkills 字段时渲染不报错
+  const legacy = { ...captured };
+  delete legacy.missingSkills;
+  assert.doesNotMatch(renderCapturedPiPrompt(legacy, "text"), /missingSkills/);
+});
+
+test("missingSkills 透出：CaptureLaunchPlan / CapturedPiPrompt 记录解析不到的技能，CLI 摘要打印 missingSkills，缺失项不影响其余技能注入", async () => {
+  const sb = makeCaptureProfileSandbox("pi-worker-capture-missing-");
+  try {
+    const fakePi = createFakeCapturePi(sb.base);
+    const captureOptions = { mode: "worker", cwd: sb.cwd, env: sb.env, piBinary: fakePi, repoRoot: sb.repoRoot, profile: "reviewer" };
+
+    // 计划阶段即可见（不启动进程）
+    const plan = buildCaptureLaunchPlan(
+      { ...captureOptions, extraSkills: ["ghost", "writing-plans", "./no-such-dir"] },
+      resolveCaptureTempPaths(join(sb.base, "plan-tmp")),
+    );
+    assert.deepEqual(plan.missingSkills, ["ghost", "./no-such-dir"]);
+
+    const captured = await capturePiPrompt({ ...captureOptions, extraSkills: ["ghost", "writing-plans", "./no-such-dir"] });
+    assert.deepEqual(captured.missingSkills, ["ghost", "./no-such-dir"], "缺失技能不再被静默丢弃");
+    assert.deepEqual(skillNamesFromArgv(captured.args), ["code-review", "proj-a", "writing-plans"], "已找到的技能仍全部注入");
+    assert.equal(captured.stats.skillCount, 3);
+    assert.match(renderCapturedPiPrompt(captured, "text"), /missingSkills\s*:\s*ghost, \.\/no-such-dir/);
+
+    // 无缺失时为空数组；interactive 对照恒为空
+    const clean = await capturePiPrompt(captureOptions);
+    assert.deepEqual(clean.missingSkills, []);
+    assert.doesNotMatch(renderCapturedPiPrompt(clean, "text"), /missingSkills/);
+    const interactive = buildCaptureLaunchPlan(
+      { mode: "interactive", cwd: sb.cwd, env: sb.env, piBinary: fakePi, repoRoot: sb.repoRoot },
+      resolveCaptureTempPaths(join(sb.base, "plan-tmp")),
+    );
+    assert.deepEqual(interactive.missingSkills, []);
+  } finally {
+    sb.cleanup();
+  }
 });
 
 test("真实离线捕获：profile reviewer 收窄为 code-review + 项目技能且工具面只读锁定；coding 保留常规技能并剔除无头禁用编排技能", { skip: skipWithoutPi, timeout: REAL_CAPTURE_TIMEOUT_MS * 2 + 120000 }, async () => {

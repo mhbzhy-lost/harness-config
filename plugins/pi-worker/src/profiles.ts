@@ -3,7 +3,7 @@
  *
  * 目标：让每个无头 worker 子进程拿到"刚好够用"的技能与 MCP 面积。
  * - `skills: "all"` + 非空 `excludeSkills`（默认 coding）：关闭 Pi 原生技能发现，由本模块显式
- *   枚举全局根 / settings.json / 仓内 / 插件 / 项目技能并剔除禁用名，结果经 `--skill` 传入；
+ *   枚举全局根 / settings.json / 仓内 skills / 本机已安装插件 / 项目技能并剔除禁用名，结果经 `--skill` 传入；
  * - `skills: string[]`（白名单）：仅解析列出的技能（按根顺序首个命中）+ 项目技能；
  * - `skills: "all"` 无排除（full）：保留 Pi 原生发现，仅把 extraSkills 经 `--skill` 追加。
  *
@@ -104,7 +104,7 @@ export interface DiscoveredSkill {
   path: string;
 }
 
-/** 启动规格所需的技能面：disableDiscovery 对应 `--no-skills`，skillPaths 逐个经 `--skill` 传入 */
+/** 启动规格所需的技能面：disableDiscovery 对应 `--no-skills`，skillPaths 逐个经 `--skill` 传入；missingSkills 为解析不到的技能（调用方应透出，不得静默丢弃） */
 export interface ProfileSkillPlan {
   disableDiscovery: boolean;
   skillPaths: string[];
@@ -419,7 +419,11 @@ function discoverProjectSkillEntries(cwd: string, options: ProfilePathOptions = 
   return result;
 }
 
-/** 读取 settings.json 的 `skills` 数组（目录列表）；文件缺失 / 非法 / 字段缺失时返回 `[]` */
+/**
+ * 读取 settings.json 的 `skills` 数组（技能文件或目录；函数名沿用）：`~` 展开后，相对路径以 settings.json 所在目录
+ * （即 agentDir）为基准解析，与 Pi 读取自身设置资源的语义一致，不受 process.cwd() 影响；
+ * 文件缺失 / 非法 / 字段缺失时返回 `[]`。
+ */
 export function collectSettingsSkillDirs(
   settingsPath?: string,
   options: Pick<ProfilePathOptions, "homeDir" | "agentDir" | "env"> = {},
@@ -427,10 +431,11 @@ export function collectSettingsSkillDirs(
   const context = resolveProfileContext({ ...options, settingsPath });
   const parsed = readJsonSafe(context.settingsPath);
   if (!isPlainObject(parsed) || !Array.isArray(parsed.skills)) return [];
+  const baseDir = dirname(context.settingsPath);
   const dirs: string[] = [];
   for (const item of parsed.skills) {
     if (typeof item !== "string" || item.trim() === "") continue;
-    dirs.push(resolve(expandHomePath(item.trim(), context.homeDir)));
+    dirs.push(resolve(baseDir, expandHomePath(item.trim(), context.homeDir)));
   }
   return dirs;
 }
@@ -450,7 +455,7 @@ export function collectSkillEntriesInDir(
     visitedRealDirs.add(realDir);
     const skillFile = join(dir, SKILL_FILE_NAME);
     if (isFile(skillFile)) {
-      entries.push({ name: readSkillName(dir) ?? basename(dir), path: realpathSafe(skillFile) ?? skillFile });
+      entries.push({ name: readSkillNameFromFile(skillFile) ?? basename(dir), path: realpathSafe(skillFile) ?? skillFile });
       return;
     }
     let dirents;
@@ -472,10 +477,10 @@ export function collectSkillEntriesInDir(
 /**
  * 把角色解析为启动规格所需的技能面：
  * - `"all"` 且无排除：保留原生发现，仅解析 extraSkills；
- * - `"all"` 且有排除（denylist）：枚举全局根 / settings.json / 仓内 / 插件 / skillRoots / 项目技能，
+ * - `"all"` 且有排除（denylist）：枚举全局根 / settings.json / 仓内 skills / 本机已安装插件 / skillRoots / 项目技能，
  *   剔除 excludeSkills 中的名字，extraSkills 显式追加可越过排除；
  * - 数组白名单：按根顺序解析 `[...skills, ...extraSkills]`，首个命中优先；includeProjectSkills 时追加项目技能。
- * 全部路径按 realpath 去重；解析失败的白名单 / extra 条目进入 missingSkills。
+ * 全部路径按 realpath 去重；解析不到的白名单 / extra 条目进入 missingSkills（裸名绝不回退到 cwd 下同名目录或文件）。
  */
 export function resolveProfileSkillPlan(
   profile: ResolvedWorkerProfile,
@@ -578,8 +583,10 @@ function sanitizeCatalogText(text: string, maxLength: number): string {
 }
 
 /**
- * 白名单 / denylist 共用的搜索根（有序；skillRoots → [role-skills] → ~/.agents → agentDir → ~/.claude → settings → 仓内 → 插件）。
- * `roleSkills: false` 时不自动纳入 `~/.agents/role-skills`（隔离目录仅供白名单与 extraSkills 按需引用，或经 skillRoots 显式声明）。
+ * 白名单 / denylist 共用的搜索根（有序；skillRoots → [role-skills] → ~/.agents → agentDir → ~/.claude → settings → 仓内 skills → 已安装插件 → [仓内插件]）。
+ * `roleSkills: false` 时不自动纳入 `~/.agents/role-skills` 与仓内 `<repoRoot>/plugins/<plugin>/skills`：隔离目录仅供白名单与
+ * extraSkills 按需引用（或经 skillRoots 显式声明）；仓内插件技能仅对白名单角色与 extraSkills 作为按名查找的兜底根，
+ * `coding` denylist 的自动枚举只扫本机已安装插件（`pluginsHome/<plugin>/skills`），不加载未安装的仓内插件技能。
  */
 function buildSkillSearchRoots(
   profile: ResolvedWorkerProfile,
@@ -602,11 +609,19 @@ function buildSkillSearchRoots(
   for (const dir of collectSettingsSkillDirs(context.settingsPath, { homeDir: context.homeDir })) add(dir);
   add(join(context.repoRoot, "skills"));
   for (const pluginDir of listChildDirs(context.pluginsHome)) add(join(pluginDir, "skills"));
-  for (const pluginDir of listChildDirs(join(context.repoRoot, "plugins"))) add(join(pluginDir, "skills"));
+  if (options.roleSkills) {
+    for (const pluginDir of listChildDirs(join(context.repoRoot, "plugins"))) add(join(pluginDir, "skills"));
+  }
   return roots;
 }
 
-/** name → canonical SKILL.md 路径，首个命中的根优先 */
+/** 单文件技能条目（Pi 接受独立 Markdown 技能文件）：name 取 frontmatter，缺省为去 `.md` 扩展名的文件名；非 `.md` 或不存在返回 undefined */
+function singleFileSkillEntry(path: string): DiscoveredSkill | undefined {
+  if (!path.endsWith(".md") || !isFile(path)) return undefined;
+  return { name: readSkillNameFromFile(path) ?? basename(path, ".md"), path: realpathSafe(path) ?? path };
+}
+
+/** name → canonical SKILL.md / 单文件技能路径，首个命中的根优先（settings.json `skills` 与 `skillRoots` 可直接指向 `.md` 文件） */
 function buildSkillNameIndex(
   profile: ResolvedWorkerProfile,
   context: ProfileContext,
@@ -615,6 +630,11 @@ function buildSkillNameIndex(
   const index = new Map<string, string>();
   const visitedRealDirs = new Set<string>();
   for (const root of buildSkillSearchRoots(profile, context, options)) {
+    const singleFile = singleFileSkillEntry(root);
+    if (singleFile) {
+      if (!index.has(singleFile.name)) index.set(singleFile.name, singleFile.path);
+      continue;
+    }
     if (!isDirectory(root)) continue;
     for (const entry of collectSkillEntriesInDir(root, visitedRealDirs)) {
       if (!index.has(entry.name)) index.set(entry.name, entry.path);
@@ -623,23 +643,27 @@ function buildSkillNameIndex(
   return index;
 }
 
-/** 单条技能规格：路径（绝对 / `~` / `./` / `../`）直接解析（目录自动收敛到其 SKILL.md 以便去重），否则按名查找，再回退为相对 cwd 的路径 */
+/** 是否为显式路径规格（绝对 / `./` / `../` / 含 `/`；`~` 已在 normalizeSkillSpecs 展开为绝对路径） */
+function isExplicitSkillPath(spec: string): boolean {
+  return isAbsolute(spec) || spec.startsWith("./") || spec.startsWith("../") || spec.includes("/");
+}
+
+/**
+ * 单条技能规格：显式路径相对 cwd 解析（目录须含 SKILL.md，文件直接命中）；
+ * 裸名仅按名查索引，未命中即进入 missingSkills，绝不回退匹配 cwd 下的同名目录或文件。
+ */
 function resolveSkillSpec(spec: string, cwd: string, nameIndex: Map<string, string>): string | undefined {
-  if (isAbsolute(spec) || spec.startsWith("./") || spec.startsWith("../")) {
-    return canonicalSkillPath(resolve(cwd, spec));
-  }
-  const byName = nameIndex.get(spec);
-  if (byName) return byName;
-  return canonicalSkillPath(resolve(cwd, spec));
+  if (isExplicitSkillPath(spec)) return canonicalSkillPath(resolve(cwd, spec));
+  return nameIndex.get(spec);
 }
 
 function canonicalSkillPath(candidate: string): string | undefined {
-  if (!existsSync(candidate)) return undefined;
   if (isDirectory(candidate)) {
+    // 目录仅在含 SKILL.md 时视为技能，避免把任意项目目录整树交给 --skill 扫描
     const skillFile = join(candidate, SKILL_FILE_NAME);
-    return isFile(skillFile) ? skillFile : candidate;
+    return isFile(skillFile) ? skillFile : undefined;
   }
-  return candidate;
+  return isFile(candidate) ? candidate : undefined;
 }
 
 function normalizeSkillSpecs(specs: readonly string[] | undefined, homeDir: string): string[] {
@@ -714,9 +738,10 @@ function isFile(path: string): boolean {
   }
 }
 
-function readSkillName(dir: string): string | undefined {
+/** 读取技能文件的 frontmatter name（缺省 undefined，由调用方回退目录名 / 文件名） */
+function readSkillNameFromFile(skillFile: string): string | undefined {
   try {
-    const head = readFileSync(join(dir, SKILL_FILE_NAME), "utf8").slice(0, 8192);
+    const head = readFileSync(skillFile, "utf8").slice(0, 8192);
     const frontmatter = head.match(/^---\r?\n([\s\S]*?)\r?\n---/);
     if (!frontmatter) return undefined;
     const nameLine = frontmatter[1].split(/\r?\n/).find((line) => /^name\s*:/.test(line));

@@ -2671,7 +2671,8 @@ test("profile: 缺省 start() 以 coding 启动，--no-skills + denylist 技能�
 
     const [record] = readLaunchRecords(recordFile);
     assert.ok(record.argv.includes("--no-skills"), "coding 走 denylist，必须关闭原生技能发现");
-    assert.deepEqual(skillNamesFromArgv(record.argv), ["alpha", "beta", "code-review", "epsilon", "proj-a", "writing-plans"]);
+    // code-review 仅存在于仓内 plugins/、未安装到 AGENT_PLUGINS_HOME：denylist 不自动枚举未安装的仓内插件技能
+    assert.deepEqual(skillNamesFromArgv(record.argv), ["alpha", "beta", "epsilon", "proj-a", "writing-plans"]);
     assert.ok(collectOptionValues(record.argv, "-e").includes("builtin:mcp"), "coding 保留插件 MCP（mcpServers: all）");
     assert.equal(record.env.AGENT_PLUGINS_DISABLE_SKILLS, "1");
     assert.equal(record.env.AGENT_PLUGINS_MCP_ALLOWLIST, null, "mcpServers: all 不得写白名单");
@@ -2728,6 +2729,41 @@ test("profile: reviewer 默认 heavy + 只读、仅挂载 code-review 与项目�
   }
 });
 
+test("profile: 解析不到的 extraSkills 以 missingSkills 透出到 start() 返回值并持久化，不再静默丢弃", async () => {
+  const sb = makeProfileSandbox("pi-worker-profile-missing-");
+  try {
+    const recordFile = join(sb.base, "launch.jsonl");
+    const store = new TaskStore(sb.stateDir);
+    const runner = new PiWorkerRunner({ store, piBinary: createProfileFakePi(sb.base, recordFile), repoRoot: sb.repoRoot, env: sb.env });
+
+    // 1) 缺失项进入 missingSkills，已找到的仍经 --skill 注入
+    const task = await runner.start({
+      cwd: sb.cwd, prompt: "缺失技能", profile: "reviewer", extraSkills: ["nonexistent-skill-xyz", "writing-plans"], waitSeconds: 5,
+    });
+    assert.equal(task.status, "done");
+    assert.deepEqual(task.extraSkills, ["nonexistent-skill-xyz", "writing-plans"]);
+    assert.deepEqual(task.missingSkills, ["nonexistent-skill-xyz"], "pi_worker_start 返回结果立即可见");
+    assert.deepEqual(store.load(task.taskId)?.missingSkills, ["nonexistent-skill-xyz"], "持久化到 TaskRecord");
+    const [record] = readLaunchRecords(recordFile);
+    assert.deepEqual(skillNamesFromArgv(record.argv), ["code-review", "proj-a", "writing-plans"], "缺失项不影响其余技能注入");
+
+    // 2) 全部命中时不写字段（与旧记录形态一致）
+    const found = await runner.start({ cwd: sb.cwd, prompt: "无缺失", profile: "reviewer", extraSkills: ["writing-plans"], waitSeconds: 5 });
+    assert.equal(found.missingSkills, undefined);
+    assert.equal(store.load(found.taskId)?.missingSkills, undefined);
+
+    // 3) reply 续跑保留启动时记录的 missingSkills；status/load 等读取路径同样透出
+    assert.deepEqual((await runner.status({ taskId: task.taskId })).missingSkills, ["nonexistent-skill-xyz"]);
+
+    // 4) 白名单角色自身的缺失技能同样透出
+    const doomed = await runner.start({ cwd: sb.cwd, prompt: "角色缺技能", profile: "browser", waitSeconds: 5 });
+    assert.deepEqual(doomed.missingSkills, ["playwright"]);
+    assert.deepEqual(store.load(doomed.taskId)?.missingSkills, ["playwright"]);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("profile: full 不过滤且删除继承的 AGENT_PLUGINS_DISABLE_SKILLS / AGENT_PLUGINS_MCP_ALLOWLIST", async () => {
   const sb = makeProfileSandbox("pi-worker-profile-full-");
   try {
@@ -2772,7 +2808,15 @@ test("profile: 自定义角色 mcpServers [] 关闭 builtin:mcp；未知 profile
     const [record] = readLaunchRecords(recordFile);
     assert.deepEqual(skillNamesFromArgv(record.argv), ["alpha"]);
     assert.ok(!collectOptionValues(record.argv, "-e").includes("builtin:mcp"), "mcpServers: [] 必须关闭 builtin:mcp");
+    assert.ok(record.argv.includes("--no-mcp"), "mcpServers: [] 必须同时传 --no-mcp，彻底阻止 builtin:mcp 读取用户/项目 mcp.json");
     assert.equal(record.env.AGENT_PLUGINS_MCP_ALLOWLIST, "[]");
+
+    // 非空白名单角色不得误传 --no-mcp（仍需 builtin:mcp 承载被允许的插件 MCP）
+    const reviewerRunner = new PiWorkerRunner({ store: new TaskStore(sb.stateDir), piBinary: createProfileFakePi(sb.base, recordFile), repoRoot: sb.repoRoot, env: sb.env });
+    await reviewerRunner.start({ cwd: sb.cwd, prompt: "审查", profile: "reviewer", waitSeconds: 5 });
+    const [, reviewerRecord] = readLaunchRecords(recordFile);
+    assert.ok(!reviewerRecord.argv.includes("--no-mcp"), "非空白名单不得传 --no-mcp");
+    assert.ok(collectOptionValues(reviewerRecord.argv, "-e").includes("builtin:mcp"));
 
     const tasksBefore = readdirSync(join(sb.stateDir, "tasks"));
     await assert.rejects(

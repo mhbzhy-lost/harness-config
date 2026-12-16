@@ -178,7 +178,8 @@ function formatSectionsTable(result: CapturedPiPrompt): string {
 
 function formatSummaryLine(result: CapturedPiPrompt): string {
   const { stats } = result;
-  return `mode=${result.mode} profile=${result.profile || "-"} pi=${result.piVersion || "?"} 显式技能 ${stats.skillCount} 个；systemPrompt ${stats.systemPromptChars} chars / ${stats.systemPromptBytes} bytes / ≈${stats.estimatedSystemPromptTokens} tokens；工具 ${stats.toolCount} 个 / schema ${stats.totalToolSchemaBytes} bytes / ≈${stats.estimatedToolsTokens} tokens；耗时 ${result.durationMs} ms`;
+  const missing = missingSkillsSummary(result);
+  return `mode=${result.mode} profile=${result.profile || "-"} pi=${result.piVersion || "?"} 显式技能 ${stats.skillCount} 个；systemPrompt ${stats.systemPromptChars} chars / ${stats.systemPromptBytes} bytes / ≈${stats.estimatedSystemPromptTokens} tokens；工具 ${stats.toolCount} 个 / schema ${stats.totalToolSchemaBytes} bytes / ≈${stats.estimatedToolsTokens} tokens；耗时 ${result.durationMs} ms${missing ? `；${missing}` : ""}`;
 }
 
 /** 按格式渲染捕获结果（供 CLI 与测试复用） */
@@ -189,9 +190,9 @@ export function renderCapturedPiPrompt(result: CapturedPiPrompt, format: DumpFor
     case "prompt":
       return result.systemPrompt.endsWith("\n") ? result.systemPrompt : `${result.systemPrompt}\n`;
     case "tools":
-      return [`--- 顶层可见工具明细（mode=${result.mode}）---`, formatToolsTable(result), ""].join("\n");
+      return [`--- 顶层可见工具明细（mode=${result.mode}）---`, missingSkillsSummary(result), formatToolsTable(result), ""].filter(isPresent).join("\n");
     case "sections":
-      return [`--- 分段字节分布（mode=${result.mode}）---`, formatSectionsTable(result), ""].join("\n");
+      return [`--- 分段字节分布（mode=${result.mode}）---`, missingSkillsSummary(result), formatSectionsTable(result), ""].filter(isPresent).join("\n");
     case "text":
     default:
       return [
@@ -199,6 +200,7 @@ export function renderCapturedPiPrompt(result: CapturedPiPrompt, format: DumpFor
         `Pi 版本         : ${result.piVersion || "?"}`,
         `profile         : ${result.profile || "-"}`,
         `显式技能        : ${result.stats.skillCount} 个（经 --skill 传入）`,
+        missingSkillsSummary(result) ? `missingSkills    : ${(result.missingSkills ?? []).join(", ")}` : undefined,
         `cwd             : ${result.cwd}`,
         `耗时            : ${result.durationMs} ms（exitCode=${result.exitCode ?? "-"}）`,
         `System Prompt   : ${result.stats.systemPromptChars} chars / ${result.stats.systemPromptBytes} bytes / ≈${result.stats.estimatedSystemPromptTokens} tokens`,
@@ -214,8 +216,18 @@ export function renderCapturedPiPrompt(result: CapturedPiPrompt, format: DumpFor
         "--- System Prompt（完整）---",
         result.systemPrompt,
         "",
-      ].join("\n");
+      ].filter(isPresent).join("\n");
   }
+}
+
+/** 非空 missingSkills 的摘要片段（`missingSkills: a, b`）；为空 / 缺省时返回 undefined，不打印 */
+function missingSkillsSummary(result: CapturedPiPrompt): string | undefined {
+  const missing = result.missingSkills ?? [];
+  return missing.length > 0 ? `missingSkills: ${missing.join(", ")}` : undefined;
+}
+
+function isPresent<T>(value: T | undefined): value is T {
+  return value !== undefined;
 }
 
 async function main(argv: readonly string[]): Promise<number> {
@@ -226,7 +238,8 @@ async function main(argv: readonly string[]): Promise<number> {
     includeMcp: options.includeMcp,
     timeoutMs: options.timeoutMs,
     profile: options.profile,
-    extraSkills: options.extraSkills,
+    // 空数组是未传 --extra-skill 的缺省，不传入：interactive 对照不因此被误判为显式指定
+    ...(options.extraSkills.length > 0 ? { extraSkills: options.extraSkills } : {}),
   });
   const output = renderCapturedPiPrompt(result, options.format);
   if (options.save) {

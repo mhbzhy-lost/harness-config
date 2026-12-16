@@ -21,7 +21,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_APPEND_PROMPT } from "./protocol.ts";
 import { resolveProfileSkillPlan } from "./profiles.ts";
-import type { ResolvedWorkerProfile } from "./profiles.ts";
+import type { ProfileSkillPlan, ResolvedWorkerProfile } from "./profiles.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 /** 仓根路径（由本文件位置推导；测试可经 repoRoot 选项覆盖） */
@@ -330,6 +330,8 @@ export interface WorkerLaunchSpec {
   profile?: ResolvedWorkerProfile;
   /** 逃生口：在角色技能面之后按名或路径追加的技能（full 等原生发现模式下仅追加这些） */
   extraSkills?: readonly string[];
+  /** 调用方已解析的角色技能面（如 runner 在锁前经 resolveWorkerSkillPlan 得到）；传入则不再重复扫盘 */
+  skillPlan?: ProfileSkillPlan;
 }
 
 export interface WorkerLaunchOptions {
@@ -350,12 +352,54 @@ export interface WorkerLaunchOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+/** 完整启动计划：CLI 参数 + 本次解析得到的角色技能面（missingSkills 供调用方透出，避免静默丢弃） */
+export interface WorkerLaunchPlan {
+  args: string[];
+  skillPlan: ProfileSkillPlan;
+}
+
+/** 未传 profile（不过滤）时的空技能面（每次返回新对象，避免共享可变状态） */
+function emptySkillPlan(): ProfileSkillPlan {
+  return { disableDiscovery: false, skillPaths: [], missingSkills: [] };
+}
+
+/**
+ * 解析启动规格对应的角色技能面（runner 与离线捕获共用的唯一入口）：未传 profile 时不过滤（空技能面，保持 Pi 原生发现）；
+ * spec.skillPlan 已给出时直接复用，保证同一任务只扫盘一次。
+ */
+export function resolveWorkerSkillPlan(
+  spec: Pick<WorkerLaunchSpec, "cwd" | "profile" | "extraSkills" | "skillPlan">,
+  options: WorkerLaunchOptions = {},
+): ProfileSkillPlan {
+  if (!spec.profile) return emptySkillPlan();
+  if (spec.skillPlan) return spec.skillPlan;
+  return resolveProfileSkillPlan(spec.profile, spec.cwd, {
+    extraSkills: spec.extraSkills ?? [],
+    repoRoot: options.repoRoot,
+    homeDir: options.homeDir,
+    agentDir: options.agentDir,
+    pluginsHome: options.pluginsHome,
+    settingsPath: options.settingsPath,
+    env: options.env,
+  });
+}
+
 /**
  * 产出 worker 子进程的完整 CLI 参数（参数顺序即协议：最后一个 `-e` 为 worker-ext.ts，
  * 最后一条 `--append-system-prompt` 为 worker 协议 prompt）。
  * 角色技能面经 `--no-skills` + 逐个 `--skill <SKILL.md>` 传入，是 runner 与离线捕获的唯一事实源。
  */
 export function buildWorkerLaunchArgs(spec: WorkerLaunchSpec, options: WorkerLaunchOptions = {}): string[] {
+  return buildWorkerLaunchPlan(spec, options).args;
+}
+
+/**
+ * 与 buildWorkerLaunchArgs 同源，额外返回本次解析的技能面（missingSkills 等供调用方透出），
+ * 需要 args 与 skillPlan 两者的调用方应使用本函数以避免重复扫盘。
+ * 角色 `mcpServers` 为空数组时同时跳过 `builtin:mcp` 并传 `--no-mcp`，彻底阻止内置 MCP 读取用户 / 项目 mcp.json。
+ */
+export function buildWorkerLaunchPlan(spec: WorkerLaunchSpec, options: WorkerLaunchOptions = {}): WorkerLaunchPlan {
+  const skillPlan = resolveWorkerSkillPlan(spec, options);
   const args: string[] = ["--mode", "json", "--print"];
   if (spec.noSession) {
     args.push("--no-session");
@@ -367,7 +411,9 @@ export function buildWorkerLaunchArgs(spec: WorkerLaunchSpec, options: WorkerLau
   }
   // 角色 mcpServers 白名单：空数组表示不挂载任何 MCP（含 builtin:mcp）；非数组（"all"）保持调用方语义
   const mcpAllowlist = spec.profile && Array.isArray(spec.profile.mcpServers) ? spec.profile.mcpServers : undefined;
-  const includeMcp = mcpAllowlist && mcpAllowlist.length === 0 ? false : spec.includeMcp;
+  const mcpDisabledByProfile = mcpAllowlist !== undefined && mcpAllowlist.length === 0;
+  const includeMcp = mcpDisabledByProfile ? false : spec.includeMcp;
+  if (mcpDisabledByProfile) args.push("--no-mcp");
   args.push(...resolveWorkerExtensionArgs(options.repoRoot, spec.workerModeExtensions, {
     readOnly: spec.readOnly,
     includeMcp,
@@ -382,17 +428,8 @@ export function buildWorkerLaunchArgs(spec: WorkerLaunchSpec, options: WorkerLau
     "--no-context-files",
   );
   if (spec.profile) {
-    const plan = resolveProfileSkillPlan(spec.profile, spec.cwd, {
-      extraSkills: spec.extraSkills ?? [],
-      repoRoot: options.repoRoot,
-      homeDir: options.homeDir,
-      agentDir: options.agentDir,
-      pluginsHome: options.pluginsHome,
-      settingsPath: options.settingsPath,
-      env: options.env,
-    });
-    if (plan.disableDiscovery) args.push("--no-skills");
-    for (const skillPath of plan.skillPaths) args.push("--skill", skillPath);
+    if (skillPlan.disableDiscovery) args.push("--no-skills");
+    for (const skillPath of skillPlan.skillPaths) args.push("--skill", skillPath);
   }
   for (const contextFile of discoverProjectContextFiles(spec.cwd, { agentDir: options.agentDir })) {
     args.push("--append-system-prompt", contextFile);
@@ -404,7 +441,7 @@ export function buildWorkerLaunchArgs(spec: WorkerLaunchSpec, options: WorkerLau
   if (spec.provider) args.push("--provider", spec.provider);
   if (spec.model) args.push("--model", spec.model);
   if (spec.thinking) args.push("--thinking", spec.thinking);
-  return args;
+  return { args, skillPlan };
 }
 
 /**

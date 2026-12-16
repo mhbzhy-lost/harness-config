@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readOutcomeFile, appendSteerEntry, readSteerEntriesFromOffset } from "../plugins/pi-worker/src/protocol.ts";
-import piWorkerExtension, { registerPiWorkerExtension, sanitizeWorkerSystemPrompt } from "../plugins/pi-worker/src/worker-ext.ts";
+import piWorkerExtension, {
+  isMcpToolCallBlocked,
+  parseMcpToolAllowlist,
+  registerMcpToolCallGate,
+  registerPiWorkerExtension,
+  sanitizeWorkerSystemPrompt,
+} from "../plugins/pi-worker/src/worker-ext.ts";
 
 function createMockPi({ withSendUserMessage = false } = {}) {
   const tools = new Map();
@@ -501,5 +507,124 @@ test("test_steer_cursor_persists_across_candidate_restarts_without_replay", asyn
     await pi2.emit("agent_settled", { type: "agent_settled" }, ctx);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** 触发 mock pi 上某事件的全部 handler 并收集返回值（tool_call 的 { block } 语义由返回值承载） */
+async function collectHandlerResults(mockPi, event, payload) {
+  const results = [];
+  for (const fn of mockPi.handlers.get(event) ?? []) {
+    results.push(await fn(payload, {}));
+  }
+  return results;
+}
+
+test("test_mcp_tool_allowlist_prefix_mapping_and_fail_closed", () => {
+  // 未设置 / 纯空白 → null（不过滤）；合法 JSON 字符串数组 → Pi 工具名前缀 mcp__<normalized server>__
+  assert.equal(parseMcpToolAllowlist(undefined), null);
+  assert.equal(parseMcpToolAllowlist(""), null);
+  assert.equal(parseMcpToolAllowlist("   \n"), null);
+  assert.deepEqual([...parseMcpToolAllowlist("[]")], []);
+  assert.deepEqual(
+    [...parseMcpToolAllowlist(JSON.stringify(["code-review__code-review", "home-connect__home"]))],
+    ["mcp__code_review__code_review__", "mcp__home_connect__home__"],
+    "server 名中非 [A-Za-z0-9_] 字符替换为 _，与 Pi 的 MCP 工具命名规则一致",
+  );
+  // 非法非空 JSON / 非数组 / 含非法元素 → fail-closed 视为空集合（全部拦截，绝不 fail-open）
+  for (const malformed of ["not json", "{\"a\":1}", "\"playwright__playwright\"", '["a", 1]', '["a", ""]', '["a", null]']) {
+    assert.deepEqual([...parseMcpToolAllowlist(malformed)], [], `非法输入必须 fail-closed: ${malformed}`);
+  }
+});
+
+test("test_is_mcp_tool_call_blocked", () => {
+  const allowed = parseMcpToolAllowlist('["code-review__code-review"]');
+  // 白名单放行：带 - 的 server 名映射为 mcp__code_review__code_review__*
+  assert.equal(isMcpToolCallBlocked("mcp__code_review__code_review__code_review_inventory", allowed), false);
+  assert.equal(isMcpToolCallBlocked("mcp__code_review__code_review__code_review_ledger", allowed), false);
+  // 非白名单拦截：其他 server、同前缀但不同 server 的工具均不放行
+  assert.equal(isMcpToolCallBlocked("mcp__playwright__playwright__browser_navigate", allowed), true);
+  assert.equal(isMcpToolCallBlocked("mcp__home_connect__home__home_run", allowed), true);
+  assert.equal(isMcpToolCallBlocked("mcp__code_review__other__x", allowed), true);
+  // 非 MCP 工具不受影响
+  assert.equal(isMcpToolCallBlocked("bash", allowed), false);
+  assert.equal(isMcpToolCallBlocked("codemode", allowed), false);
+  assert.equal(isMcpToolCallBlocked("worker_finish", allowed), false);
+  assert.equal(isMcpToolCallBlocked("", allowed), false);
+  // 未设置 env（null）→ 不过滤；空白名单 → 全部 mcp__* 拦截
+  assert.equal(isMcpToolCallBlocked("mcp__anything__x", null), false);
+  assert.equal(isMcpToolCallBlocked("mcp__anything__x", new Set()), true);
+});
+
+test("test_tool_call_gate_blocks_non_allowlisted_mcp_tools", async () => {
+  const mockPi = createMockPi();
+  registerMcpToolCallGate(mockPi, { AGENT_PLUGINS_MCP_ALLOWLIST: '["playwright__playwright"]' });
+  assert.equal(mockPi.handlers.get("tool_call")?.length, 1, "存在白名单时必须注册 tool_call 门控");
+  assert.equal(mockPi.tools.size, 0, "门控不注册任何工具");
+
+  // 白名单放行：handler 返回 undefined（不阻断）
+  assert.deepEqual(
+    await collectHandlerResults(mockPi, "tool_call", { toolName: "mcp__playwright__playwright__browser_navigate", input: { url: "https://example.invalid" } }),
+    [undefined],
+  );
+  // 直调与 codemode 内调用（携带 parentToolCallId）一律经同一 tool_call 管道拦截
+  for (const event of [
+    { toolName: "mcp__code_review__code_review__code_review_inventory", input: {} },
+    { toolName: "mcp__deepseek_search__deepseek_search__web_search", input: {}, parentToolCallId: "codemode-1" },
+  ]) {
+    const [result] = await collectHandlerResults(mockPi, "tool_call", event);
+    assert.equal(result?.block, true, `${event.toolName} 应被拦截`);
+    assert.match(result.reason, /mcp__code_review|deepseek_search/, "拦截原因需点明被拒工具");
+    assert.match(result.reason, /playwright__playwright/, "拦截原因列出允许的白名单");
+  }
+  // 畸形 env fail-closed：全部 mcp__* 拦截
+  const malformedPi = createMockPi();
+  registerMcpToolCallGate(malformedPi, { AGENT_PLUGINS_MCP_ALLOWLIST: "not-json" });
+  const [blocked] = await collectHandlerResults(malformedPi, "tool_call", { toolName: "mcp__playwright__playwright__browser_navigate", input: {} });
+  assert.equal(blocked?.block, true);
+  const [nonMcp] = await collectHandlerResults(malformedPi, "tool_call", { toolName: "read", input: {} });
+  assert.equal(nonMcp, undefined, "fail-closed 仅针对 mcp__*，不影响普通工具");
+  // 未设置 env：不注册门控，mcp__* 放行
+  const openPi = createMockPi();
+  registerMcpToolCallGate(openPi, {});
+  assert.equal(openPi.handlers.size, 0, "未设置白名单时不注册门控");
+  const blankPi = createMockPi();
+  registerMcpToolCallGate(blankPi, { AGENT_PLUGINS_MCP_ALLOWLIST: "  " });
+  assert.equal(blankPi.handlers.size, 0);
+});
+
+test("test_default_extension_registers_mcp_gate_with_or_without_outcome_file", async () => {
+  const prevOutcome = process.env.PI_WORKER_OUTCOME_FILE;
+  const prevAllowlist = process.env.AGENT_PLUGINS_MCP_ALLOWLIST;
+  try {
+    // 无 outcomeFile 但存在白名单：仍注册门控（MCP 隔离不依赖协议工具是否启用）
+    delete process.env.PI_WORKER_OUTCOME_FILE;
+    process.env.AGENT_PLUGINS_MCP_ALLOWLIST = "[]";
+    const gateOnly = createMockPi();
+    piWorkerExtension(gateOnly);
+    assert.equal(gateOnly.tools.size, 0);
+    assert.equal(gateOnly.handlers.get("tool_call")?.length, 1);
+    const [blocked] = await collectHandlerResults(gateOnly, "tool_call", { toolName: "mcp__x__y__z", input: {} });
+    assert.equal(blocked?.block, true, "空白名单 = 不加载任何 MCP，全部拦截");
+
+    // 有 outcomeFile 且存在白名单：协议工具与门控并存
+    const dir = mkdtempSync(join(tmpdir(), "pi-worker-ext-mcp-gate-"));
+    try {
+      process.env.PI_WORKER_OUTCOME_FILE = join(dir, "outcome.json");
+      process.env.AGENT_PLUGINS_MCP_ALLOWLIST = '["code-review__code-review"]';
+      const full = createMockPi();
+      piWorkerExtension(full);
+      assert.equal(full.tools.size, 3);
+      const handlers = full.handlers.get("tool_call") ?? [];
+      assert.equal(handlers.length, 1);
+      assert.equal(await handlers[0]({ toolName: "mcp__code_review__code_review__code_review_inventory", input: {} }, {}), undefined);
+      assert.equal((await handlers[0]({ toolName: "mcp__playwright__playwright__browser_navigate", input: {} }, {}))?.block, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevOutcome === undefined) delete process.env.PI_WORKER_OUTCOME_FILE;
+    else process.env.PI_WORKER_OUTCOME_FILE = prevOutcome;
+    if (prevAllowlist === undefined) delete process.env.AGENT_PLUGINS_MCP_ALLOWLIST;
+    else process.env.AGENT_PLUGINS_MCP_ALLOWLIST = prevAllowlist;
   }
 });

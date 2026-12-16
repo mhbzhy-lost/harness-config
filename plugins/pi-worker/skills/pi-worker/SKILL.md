@@ -129,7 +129,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 
 ## 角色 profile（技能面与 MCP 白名单）
 
-`profile` 决定子进程加载的技能面（`--no-skills` 后逐个 `--skill <SKILL.md>` 显式注入，`full` 除外）与插件 MCP 白名单（经 `AGENT_PLUGINS_MCP_ALLOWLIST` 传给 `agent-plugins`），缺省 `coding`；任务记录会保存 `profile` / `extraSkills`，`pi_worker_reply` 续跑沿原角色，无 `profile` 的旧记录按 `full` 续跑。显式 `tier` / `readOnly` / `model` 始终覆盖角色默认值。
+`profile` 决定子进程加载的技能面（`--no-skills` 后逐个 `--skill <SKILL.md>` 显式注入，`full` 除外）与插件 MCP 白名单（经 `AGENT_PLUGINS_MCP_ALLOWLIST` 传给 `agent-plugins` 并由 `worker-ext` 在调用管道二次拦截），缺省 `coding`；任务记录会保存 `profile` / `extraSkills`，解析不到的技能以 `missingSkills` 随 `pi_worker_start` 返回值与任务记录透出（仅非空时写入），`pi_worker_reply` 续跑沿原角色，无 `profile` 的旧记录按 `full` 续跑。显式 `tier` / `readOnly` / `model` 始终覆盖角色默认值。
 
 | profile | 技能面 | 插件 MCP | 默认档位 / 只读 | 适用 |
 | --- | --- | --- | --- | --- |
@@ -139,7 +139,8 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 | `home-media` | `home-connect`、`comfyui`、`comfyui-download` | `home-connect__home`、`home-connect__comfyui` | `default` / 读写 | 家中机器连接、ComfyUI 生图与模型下载 |
 | `full` | 不过滤（Pi 原生技能发现） | 全部 | `default` / 读写 | 窄角色无法覆盖时的无过滤兜底 |
 
-- **技能来源与解析顺序**：`coding` 的 `all` 枚举全局技能目录（`~/.agents/skills`、`~/.pi/agent/skills`、`~/.claude/skills`，尊重 `HOME` / `PI_CODING_AGENT_DIR`）、`settings.json` 的 `skills` 数组、仓内 `<git 根>/skills`、插件 `*/skills`（`AGENT_PLUGINS_HOME` 与 `<git 根>/plugins`）及项目技能（git 根 → `cwd` 递归扫描 `.agents/skills`、`.pi/skills`、`.claude/skills`，跳过 `.git` / `node_modules`，软链环安全），按 `realpath` 去重；白名单角色的技能名按 `skillRoots` → `~/.agents/role-skills` → 全局技能目录 → `settings.json` `skills` → 仓内 `skills` → 插件 `*/skills` 顺序解析，解析不到的名字不阻断启动（仅标记为缺失）。
+- **技能来源与解析顺序**：`coding` 的 `all` 自动枚举全局技能目录（`~/.agents/skills`、`~/.pi/agent/skills`、`~/.claude/skills`，尊重 `HOME` / `PI_CODING_AGENT_DIR`）、`settings.json` 的 `skills` 数组（相对路径以 `settings.json` 所在目录为基准，条目可为技能目录或单文件 `.md`）、仓内 `<git 根>/skills`、**本机已安装**插件的 `AGENT_PLUGINS_HOME/*/skills` 及项目技能（git 根 → `cwd` 递归扫描 `.agents/skills`、`.pi/skills`、`.claude/skills`，跳过 `.git` / `node_modules`，软链环安全），按 `realpath` 去重；仅存在于仓内 `<git 根>/plugins` 而未安装的插件技能不会被 `coding` 自动加载。白名单角色与 `extraSkills` 的技能名按 `skillRoots` → `~/.agents/role-skills` → 全局技能目录 → `settings.json` `skills` → 仓内 `skills` → 已安装插件 → 仓内 `<git 根>/plugins/*/skills` 顺序解析（`skillRoots` 亦可直接指向单文件 `.md`）；解析不到的名字不阻断启动，经 `missingSkills` 透出。**裸名只按名查索引，绝不回退匹配 `cwd` 下的同名目录或文件**；显式路径（绝对 / `./` / `../` / 含 `/`）相对 `cwd` 解析，目录必须含 `SKILL.md`（单文件直接命中），否则进入 `missingSkills`。
+- **MCP 隔离（白名单角色）**：`mcpServers` 白名单在注册阶段由 `agent-plugins` 跳过非白名单插件 MCP server（避免拉起进程）；Pi 1.10.0 的 `builtin:mcp` 会独立读取用户 `~/.pi/agent/mcp.json` 与项目 `.pi/mcp.json`，因此 `worker-ext` 同时在 `tool_call` 管道拦截不在白名单内的 `mcp__<server>__*` 工具调用（含 `mcp.json` 来源、直调与 codemode 内调用；`AGENT_PLUGINS_MCP_ALLOWLIST` 非法时 fail-closed 全部拦截，未设置时不过滤）；`mcpServers: []` 直接跳过 `builtin:mcp` 并传 `--no-mcp`，子进程不读取任何 `mcp.json`、无 MCP 工具。
 - **`~/.agents/role-skills`**：机器专属技能的隔离目录，仅供白名单角色与 `extraSkills` 按需引用；`coding` / `full` 的 `all` 不会自动枚举，需在角色 `skillRoots` 显式声明。
 
 ### 在本机 `config.json` 中扩展 `profiles`
@@ -165,7 +166,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 }
 ```
 
-- 字段含义：`skills` 为 `"all"`（配合 `excludeSkills` 做 denylist）或技能名数组（白名单）；`mcpServers` 为 `"all"` 或 `<plugin>__<server>` 数组（空数组即不加载任何插件 MCP）；`skillRoots` 为优先解析的额外技能根目录（支持 `~`）；`defaultTier` / `defaultReadOnly` 为未显式传参时的档位与只读；`appendPrompt` 为追加到系统提示词末尾的角色约束。
+- 字段含义：`skills` 为 `"all"`（配合 `excludeSkills` 做 denylist）或技能名数组（白名单）；`mcpServers` 为 `"all"` 或 `<plugin>__<server>` 数组（空数组即不加载任何 MCP：跳过 `builtin:mcp` 并传 `--no-mcp`）；`skillRoots` 为优先解析的额外技能根目录（支持 `~`，可指向单文件 `.md`）；`defaultTier` / `defaultReadOnly` 为未显式传参时的档位与只读；`appendPrompt` 为追加到系统提示词末尾的角色约束。
 - 调整后用离线捕获验证角色的真实技能面与工具面（零网络、零 token，参数与 `launch-spec.ts` 同源）：`node plugins/pi-worker/scripts/dump-prompt.ts --profile reviewer --format sections`；`--format text` 另给出工具数、显式技能数与完整 system prompt，`--extra-skill <name-or-path>` 可重复以预览逃生口效果，`--profile` 可填本机自定义角色。
 
 ## 标准派单模板（`prompt` 必须包含 4 要素）

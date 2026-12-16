@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
   BUILTIN_WORKER_PROFILES,
   DEFAULT_HEADLESS_EXCLUDED_SKILLS,
   DEFAULT_WORKER_PROFILE,
   FALLBACK_LEGACY_PROFILE,
+  collectSettingsSkillDirs,
   discoverProjectSkillPaths,
   formatProfilesCatalogForToolDescription,
   parseConfigProfiles,
@@ -374,8 +375,9 @@ function setupDenylistFixture() {
   writeSkill(join(repoRoot, "skills", "epsilon"));
   writeSkill(join(repoRoot, "skills", "cm"), "council-mode");
   writeSkill(join(pluginsHome, "plug-a", "skills", "zeta"));
+  // plug-b 仅存在于仓内 plugins/、未安装到 AGENT_PLUGINS_HOME：coding denylist 不得自动枚举（eta），白名单 / extraSkills 可按名查到
   writeSkill(join(repoRoot, "plugins", "plug-b", "skills", "eta"));
-  // 同一技能经软链出现在两个插件根：按 realpath 去重
+  // 同一技能经软链出现在两个插件根：plug-b 安装（软链）到 pluginsHome 后按 realpath 去重
   symlinkSync(join(pluginsHome, "plug-a", "skills", "zeta"), join(repoRoot, "plugins", "plug-b", "skills", "zeta-link"));
   writeSkill(join(repoRoot, ".agents", "skills", "theta"));
   writeSkill(join(repoRoot, ".agents", "skills", "grp", "iota"));
@@ -393,7 +395,6 @@ const DENYLIST_EXPECTED = [
   "delta",
   "epsilon",
   "zeta",
-  "eta",
   "theta",
   "iota",
   "kappa",
@@ -435,7 +436,6 @@ test("resolveProfileSkillPlan：coding denylist 枚举全局/settings/插件/项
       [options.homeDir, "settings-skills", "delta"],
       [options.repoRoot, "skills", "epsilon"],
       [options.pluginsHome, "plug-a", "skills", "zeta"],
-      [options.repoRoot, "plugins", "plug-b", "skills", "eta"],
       [options.repoRoot, ".agents", "skills", "theta"],
       [options.repoRoot, ".agents", "skills", "grp", "iota"],
       [options.repoRoot, ".pi", "skills", "kappa"],
@@ -449,6 +449,7 @@ test("resolveProfileSkillPlan：coding denylist 枚举全局/settings/插件/项
       assert.ok(!path.includes(`${join(options.homeDir, ".agents", "skills", "worker-dir")}`), "禁用名 pi-worker 被排除");
       assert.ok(!path.includes(join("skills", "cm", "SKILL.md")), "禁用名 council-mode 被排除");
       assert.ok(!path.includes(join("other", ".agents")), "链路外目录不发现");
+      assert.ok(!path.includes(join("plugins", "plug-b")), "未安装的仓内插件技能不被 denylist 自动枚举");
     }
 
     // extraSkills 显式追加可越过 excludeSkills
@@ -678,4 +679,156 @@ test("formatProfilesCatalogForToolDescription 输出紧凑目录并做长度与�
   assert.match(capped, /省略/);
   assert.ok(capped.includes("coding"));
   assert.equal(capped.includes("role-59"), false);
+});
+
+test("collectSettingsSkillDirs：settings.json 相对路径以 settings.json 所在目录（agentDir）为基准，与 process.cwd() 无关", () => {
+  const { base, homeDir, agentDir, settingsPath, options, cleanup } = makeSandbox("pi-worker-profiles-settings-rel-");
+  const prevCwd = process.cwd();
+  try {
+    // agentDir = <home>/.pi/agent，故 ../extra-skills 解析为 <home>/.pi/extra-skills
+    writeSkill(join(homeDir, ".pi", "extra-skills", "rel-skill"));
+    writeFileSync(settingsPath, JSON.stringify({ skills: ["../extra-skills", "~/tilde-skills"] }), "utf8");
+    writeSkill(join(homeDir, "tilde-skills", "tilde-skill"));
+    // 从另一个 cwd 调用，并在该 cwd 下放置同名目录：证明不是按 cwd 解析
+    const elsewhere = join(base, "elsewhere");
+    writeSkill(join(elsewhere, "extra-skills", "cwd-decoy"));
+    process.chdir(elsewhere);
+
+    assert.deepEqual(collectSettingsSkillDirs(settingsPath, { homeDir, agentDir }), [
+      resolve(homeDir, ".pi", "extra-skills"),
+      join(homeDir, "tilde-skills"),
+    ]);
+    // 经 coding denylist 真实收录：命中的是 agentDir 同级的 rel-skill，而非 cwd 下的 cwd-decoy
+    const plan = resolveProfileSkillPlan(resolveWorkerProfile("coding"), elsewhere, options);
+    assert.deepEqual(plan.skillPaths.map((p) => basename(dirname(p))).sort(), ["rel-skill", "tilde-skill"]);
+    assert.ok(!plan.skillPaths.some((p) => p.includes("cwd-decoy")));
+    // settings.json 缺省路径（<agentDir>/settings.json）同样以 agentDir 为基准
+    assert.deepEqual(collectSettingsSkillDirs(undefined, { homeDir, agentDir }), [
+      resolve(homeDir, ".pi", "extra-skills"),
+      join(homeDir, "tilde-skills"),
+    ]);
+  } finally {
+    process.chdir(prevCwd);
+    cleanup();
+  }
+});
+
+test("settings.json skills / skillRoots 支持单文件 .md 技能条目：按 frontmatter name（缺省文件名）建索引并受 excludeSkills 约束", () => {
+  const { homeDir, settingsPath, repoRoot, options, cleanup } = makeSandbox("pi-worker-profiles-single-file-");
+  try {
+    const loose = join(homeDir, "loose-skills");
+    mkdirSync(loose, { recursive: true });
+    writeFileSync(join(loose, "excluded.md"), "---\nname: council-mode\ndescription: 单文件但命中无头禁用名\n---\n# excluded\n", "utf8");
+    writeFileSync(join(loose, "named.md"), "---\nname: loose-named\ndescription: 单文件技能\n---\n# named\n", "utf8");
+    writeFileSync(join(loose, "unnamed.md"), "---\ndescription: 无 name → 取去 .md 的文件名\n---\n# unnamed\n", "utf8");
+    writeFileSync(join(loose, "not-md.txt"), "---\nname: not-a-skill\ndescription: 非 markdown 文件不是技能\n---\n", "utf8");
+    writeFileSync(join(loose, "root-file.md"), "---\nname: root-file\ndescription: 经 skillRoots 声明的单文件\n---\n# root-file\n", "utf8");
+    writeFileSync(settingsPath, JSON.stringify({ skills: [join(loose, "excluded.md"), join(loose, "named.md"), join(loose, "unnamed.md"), join(loose, "not-md.txt")] }), "utf8");
+
+    // coding denylist：单文件技能被收录，frontmatter name 命中 excludeSkills 的被剔除；非 .md 文件忽略
+    const codingPlan = resolveProfileSkillPlan(resolveWorkerProfile("coding"), repoRoot, options);
+    const files = codingPlan.skillPaths.map((p) => basename(p));
+    assert.ok(files.includes("named.md") && files.includes("unnamed.md"), `单文件技能应被 coding 收录: ${files}`);
+    assert.ok(!files.includes("excluded.md"), "excludeSkills 按 frontmatter name 约束单文件技能");
+    assert.ok(!files.includes("not-md.txt"), "非 .md 文件不是技能");
+
+    // 白名单角色：按 name / 去扩展名文件名 命中；非法条目进入 missingSkills
+    const looseRole = resolveWorkerProfile("loose-role", {
+      "loose-role": { description: "x", skills: ["loose-named", "unnamed", "council-mode", "root-file", "not-a-skill"], skillRoots: [join(loose, "root-file.md")] },
+    });
+    const allow = resolveProfileSkillPlan(looseRole, repoRoot, options);
+    assert.deepEqual(allow.skillPaths, [
+      realpathSync(join(loose, "named.md")),
+      realpathSync(join(loose, "unnamed.md")),
+      realpathSync(join(loose, "excluded.md")),
+      realpathSync(join(loose, "root-file.md")),
+    ]);
+    assert.deepEqual(allow.missingSkills, ["not-a-skill"]);
+
+    // extraSkills 按名与显式路径均可引用单文件技能（按名需在其所在根已被索引：此处经 settings.json）
+    const extra = resolveProfileSkillPlan(resolveWorkerProfile("coding"), repoRoot, { ...options, extraSkills: ["unnamed", join(loose, "root-file.md")] });
+    assert.deepEqual(extra.missingSkills, []);
+    assert.ok(realSet(extra.skillPaths).has(realpathSync(join(loose, "root-file.md"))));
+    assert.ok(realSet(extra.skillPaths).has(realpathSync(join(loose, "unnamed.md"))));
+  } finally {
+    cleanup();
+  }
+});
+
+test("resolveSkillSpec：裸名仅查索引、绝不回退到 cwd 下同名目录/文件；显式路径目录须含 SKILL.md 才命中", () => {
+  const { repoRoot, options, cleanup } = makeSandbox("pi-worker-profiles-bare-");
+  try {
+    const cwd = join(repoRoot, "pkg");
+    mkdirSync(cwd, { recursive: true });
+    // cwd 下的同名普通目录（无 SKILL.md）与同名普通文件：不得被当作技能交给 --skill
+    mkdirSync(join(cwd, "playwright"));
+    writeFileSync(join(cwd, "docs"), "plain file, not a skill\n", "utf8");
+    // 显式相对路径：含 SKILL.md 的目录命中；不含的目录进入 missingSkills；单文件 .md 直接命中
+    writeSkill(join(cwd, "local-skill"));
+    mkdirSync(join(cwd, "empty-skill"));
+    writeFileSync(join(cwd, "loose.md"), "---\nname: loose\ndescription: 单文件\n---\n# loose\n", "utf8");
+
+    const browser = resolveWorkerProfile("browser");
+    const plan = resolveProfileSkillPlan(browser, cwd, {
+      ...options,
+      extraSkills: ["docs", "./local-skill", "./empty-skill", "./loose.md", "./missing-skill"],
+    });
+    assert.deepEqual(plan.missingSkills, ["playwright", "docs", "./empty-skill", "./missing-skill"]);
+    assert.deepEqual(plan.skillPaths, [
+      realpathSync(join(cwd, "local-skill", "SKILL.md")),
+      realpathSync(join(cwd, "loose.md")),
+    ]);
+
+    // 显式绝对路径目录同样要求含 SKILL.md；绝对路径文件直接命中（browser 自身的裸名 playwright 未安装，同样计入缺失）
+    const abs = resolveProfileSkillPlan(browser, cwd, {
+      ...options,
+      extraSkills: [join(cwd, "playwright"), join(cwd, "local-skill"), join(cwd, "docs")],
+    });
+    assert.deepEqual(abs.missingSkills, ["playwright", join(cwd, "playwright")]);
+    assert.deepEqual(abs.skillPaths, [
+      realpathSync(join(cwd, "local-skill", "SKILL.md")),
+      realpathSync(join(cwd, "docs")),
+    ]);
+
+    // full + extraSkills（原生发现）同样不被 cwd 下同名目录劫持
+    const fullExtra = resolveProfileSkillPlan(resolveWorkerProfile("full"), cwd, { ...options, extraSkills: ["playwright", "./local-skill"] });
+    assert.deepEqual(fullExtra.missingSkills, ["playwright"]);
+    assert.deepEqual(fullExtra.skillPaths, [realpathSync(join(cwd, "local-skill", "SKILL.md"))]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("coding denylist 仅枚举已安装插件（AGENT_PLUGINS_HOME/*/skills）；白名单与 extraSkills 仍可按名命中未安装的仓内插件技能", () => {
+  const { cwd, options, pluginsHome, repoRoot, cleanup } = setupDenylistFixture();
+  try {
+    const coding = resolveWorkerProfile("coding");
+    const plan = resolveProfileSkillPlan(coding, cwd, options);
+    const names = plan.skillPaths.map((p) => basename(dirname(p)));
+    assert.deepEqual(names.sort(), [...DENYLIST_EXPECTED].sort());
+    assert.ok(names.includes("zeta"), "已安装插件 plug-a 的技能被枚举");
+    assert.ok(!names.includes("eta"), "仅存在于仓内 plugins/plug-b、未安装的技能不得被 coding 自动加载");
+    assert.ok(!plan.skillPaths.some((p) => p.startsWith(`${realpathSync(join(repoRoot, "plugins"))}/`)), "coding 不得扫入仓内 plugins/");
+
+    // extraSkills 逃生口：按名显式查找可命中未安装的仓内插件技能
+    const withExtra = resolveProfileSkillPlan(coding, cwd, { ...options, extraSkills: ["eta"] });
+    assert.deepEqual(withExtra.missingSkills, []);
+    assert.ok(realSet(withExtra.skillPaths).has(realpathSync(join(repoRoot, "plugins", "plug-b", "skills", "eta", "SKILL.md"))));
+    assert.equal(withExtra.skillPaths.length, DENYLIST_EXPECTED.length + 1);
+
+    // 白名单角色同样可按名查到
+    const allow = resolveProfileSkillPlan(resolveWorkerProfile("eta-role", { "eta-role": { description: "x", skills: ["eta"] } }), cwd, options);
+    assert.deepEqual(realPaths(allow.skillPaths), [realpathSync(join(repoRoot, "plugins", "plug-b", "skills", "eta", "SKILL.md"))]);
+    assert.deepEqual(allow.missingSkills, []);
+
+    // 安装（插件级软链，与 init-pi.sh 受管链接形态一致）后即被 coding 枚举，且与另一插件根的软链技能按 realpath 去重
+    symlinkSync(join(repoRoot, "plugins", "plug-b"), join(pluginsHome, "plug-b"));
+    const installed = resolveProfileSkillPlan(coding, cwd, options);
+    const installedNames = installed.skillPaths.map((p) => basename(dirname(p)));
+    assert.ok(installedNames.includes("eta"), "安装后 plug-b 的技能进入 coding 技能面");
+    assert.equal(installedNames.filter((name) => name === "zeta").length, 1, "zeta-link 与 plug-a/zeta 为同一 realpath，仅出现一次");
+    assert.equal(realSet(installed.skillPaths).size, installed.skillPaths.length);
+  } finally {
+    cleanup();
+  }
 });

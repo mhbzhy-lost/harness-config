@@ -22,7 +22,7 @@ import {
   PROMPT_CAPTURE_OUT_ENV,
   buildPromptCaptureOverrideArgs,
   buildWorkerChildEnv,
-  buildWorkerLaunchArgs,
+  buildWorkerLaunchPlan,
   resolvePiBinary,
   validateWorkerCwd,
 } from "./launch-spec.ts";
@@ -115,6 +115,8 @@ export interface CapturedPiPrompt {
   systemMessages: PromptCaptureSystemMessage[];
   /** 顶层可见工具（发往模型的最终工具清单） */
   tools: CapturedPiPromptTool[];
+  /** 解析不到的技能（角色白名单 / extraSkills 条目）；interactive 恒为空，历史结果可能缺省 */
+  missingSkills?: string[];
   stats: CapturedPiPromptStats;
 }
 
@@ -134,6 +136,8 @@ export interface CaptureLaunchPlan {
   args: string[];
   env: NodeJS.ProcessEnv;
   paths: CaptureTempPaths;
+  /** 本次解析不到的技能（worker / worker-readonly 与 runner 同源；interactive 恒为空） */
+  missingSkills: string[];
 }
 
 /** 估算 token 数：与 Pi 内置 estimateTokens 相同的启发式（字符数 / 4 向上取整） */
@@ -209,13 +213,15 @@ export function buildCaptureLaunchPlan(
   const piBinary = options.piBinary ?? resolvePiBinary(baseEnv);
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const overrideArgs = buildPromptCaptureOverrideArgs({ userPrompt });
-  if (mode === "interactive" && (options.profile !== undefined || options.extraSkills !== undefined)) {
+  // profile / 非空 extraSkills 仅适用于 worker 形态；空数组是 CLI 未传 --extra-skill 时的缺省，不视为显式指定
+  if (mode === "interactive" && (options.profile !== undefined || (options.extraSkills?.length ?? 0) > 0)) {
     throw new Error("profile / extraSkills 仅适用于 worker / worker-readonly 模式");
   }
 
   let args: string[];
   let env: NodeJS.ProcessEnv;
   let profile = "";
+  let missingSkills: string[] = [];
   if (mode === "interactive") {
     // 对齐 pi/launcher.zsh：--print + 交互式锁版包 -e 注入；--no-mcp 关闭内置 MCP
     args = [
@@ -231,17 +237,15 @@ export function buildCaptureLaunchPlan(
     const resolvedProfile = resolveWorkerProfile(options.profile, profiles);
     profile = resolvedProfile.name;
     const readOnly = mode === "worker-readonly" || resolvedProfile.defaultReadOnly === true;
-    const launchOptions = { repoRoot, env: baseEnv };
-    args = [
-      ...buildWorkerLaunchArgs(
-        {
-          cwd, readOnly, noSession: true, includeMcp, workerModeExtensions, excludeTools: options.extraExcludeTools,
-          profile: resolvedProfile, extraSkills: normalizeExtraSkills(options.extraSkills),
-        },
-        launchOptions,
-      ),
-      ...overrideArgs,
-    ];
+    const launch = buildWorkerLaunchPlan(
+      {
+        cwd, readOnly, noSession: true, includeMcp, workerModeExtensions, excludeTools: options.extraExcludeTools,
+        profile: resolvedProfile, extraSkills: normalizeExtraSkills(options.extraSkills),
+      },
+      { repoRoot, env: baseEnv },
+    );
+    args = [...launch.args, ...overrideArgs];
+    missingSkills = [...launch.skillPlan.missingSkills];
     env = buildWorkerChildEnv(baseEnv, {
       outcomeFile: paths.outcomeFile,
       steerFile: paths.steerFile,
@@ -249,7 +253,7 @@ export function buildCaptureLaunchPlan(
     });
   }
   env[PROMPT_CAPTURE_OUT_ENV] = paths.captureOutFile;
-  return { mode, profile, cwd, piBinary, args, env, paths };
+  return { mode, profile, cwd, piBinary, args, env, paths, missingSkills };
 }
 
 /** 校验并规范化 extraSkills（允许 undefined / 空数组；元素必须是非空字符串，去重保序） */
@@ -514,6 +518,7 @@ function buildCapturedPiPrompt(
     sections: deriveCapturedSections(record),
     systemMessages: Array.isArray(record.systemMessages) ? record.systemMessages : [],
     tools,
+    missingSkills: [...plan.missingSkills],
     stats: {
       systemPromptChars: systemPrompt.length,
       systemPromptBytes: Buffer.byteLength(systemPrompt, "utf8"),

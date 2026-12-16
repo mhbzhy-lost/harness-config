@@ -43,6 +43,7 @@ import {
   buildWorkerExcludeTools,
   buildWorkerLaunchArgs,
   resolvePiBinary,
+  resolveWorkerSkillPlan,
   validateWorkerCwd,
 } from "./launch-spec.ts";
 
@@ -61,13 +62,15 @@ export {
   buildWorkerChildEnv,
   buildWorkerExcludeTools,
   buildWorkerLaunchArgs,
+  buildWorkerLaunchPlan,
   discoverProjectContextFiles,
   resolvePiBinary,
   resolveWorkerExtensionArgs,
+  resolveWorkerSkillPlan,
   validateWorkerCwd,
 } from "./launch-spec.ts";
 import { FALLBACK_LEGACY_PROFILE, resolveWorkerProfile } from "./profiles.ts";
-import type { ResolvedWorkerProfile } from "./profiles.ts";
+import type { ProfileSkillPlan, ResolvedWorkerProfile } from "./profiles.ts";
 
 /** 任务/会话标题统一截断长度 */
 export const MAX_TITLE_CHARS = 48;
@@ -151,6 +154,8 @@ interface LaunchContext {
   resolvedProfile: ResolvedWorkerProfile;
   extraSkills: readonly string[];
   workerModeExtensions: readonly string[];
+  /** 与 CLI 参数同源解析的技能面（锁前解析一次；missingSkills 透出到任务记录，fallback 重试复用同一份） */
+  skillPlan: ProfileSkillPlan;
 }
 
 /** 校验并规范化 extraSkills（允许空数组 / undefined；元素必须是非空字符串） */
@@ -403,17 +408,24 @@ export class PiWorkerRunner {
   /**
    * 角色解析与校验必须在获取 cwd 锁之前完成：非法 / 已删除的 profile 直接抛错，绝不泄漏锁；
    * config.json 只在此读取一次，launchRound 与 fallback 重试不再于异步 close 回调里重解析。
+   * 技能面也在此经 launch-spec 单源解析一次：missingSkills 可随任务记录透出，CLI 参数构造复用同一份不再扫盘。
    */
-  private resolveLaunchContext(profileName: string | undefined, extraSkills: unknown): LaunchContext {
+  private resolveLaunchContext(profileName: string | undefined, extraSkills: unknown, cwd: string): LaunchContext {
     const config = this.store.loadConfig(this.baseEnv);
+    const resolvedProfile = resolveWorkerProfile(profileName, config.profiles);
+    const normalizedExtraSkills = normalizeExtraSkills(extraSkills);
     return {
-      resolvedProfile: resolveWorkerProfile(profileName, config.profiles),
-      extraSkills: normalizeExtraSkills(extraSkills),
+      resolvedProfile,
+      extraSkills: normalizedExtraSkills,
       workerModeExtensions: config.workerModeExtensions,
+      skillPlan: resolveWorkerSkillPlan(
+        { cwd, profile: resolvedProfile, extraSkills: normalizedExtraSkills },
+        { repoRoot: this.repoRoot, env: this.baseEnv },
+      ),
     };
   }
 
-  /** 完整 CLI 参数只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源） */
+  /** 完整 CLI 参数只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源；技能面复用锁前解析结果） */
   private buildArgs(record: TaskRecord, launch: LaunchContext): string[] {
     return buildWorkerLaunchArgs({
       cwd: record.cwd,
@@ -427,6 +439,7 @@ export class PiWorkerRunner {
       thinking: record.thinking,
       profile: launch.resolvedProfile,
       extraSkills: launch.extraSkills,
+      skillPlan: launch.skillPlan,
     }, { repoRoot: this.repoRoot, env: this.baseEnv });
   }
 
@@ -1058,7 +1071,7 @@ export class PiWorkerRunner {
       throw new Error("指定 provider 时必须同时指定 model");
     }
     // 角色解析在锁前完成；显式 tier / readOnly 覆盖角色默认，显式 model（未传 tier）绝不继承角色默认档位
-    const launch = this.resolveLaunchContext(input.profile, input.extraSkills);
+    const launch = this.resolveLaunchContext(input.profile, input.extraSkills, canonicalCwd);
     const tier = validateWorkerTier(
       input.tier ?? (input.model === undefined ? launch.resolvedProfile.defaultTier : undefined),
     );
@@ -1123,6 +1136,8 @@ export class PiWorkerRunner {
       excludeTools,
       profile: launch.resolvedProfile.name,
       ...(launch.extraSkills.length > 0 ? { extraSkills: [...launch.extraSkills] } : {}),
+      // 解析不到的技能随任务记录透出（仅非空时写入），调用方在 pi_worker_start 返回值里立即可见
+      ...(launch.skillPlan.missingSkills.length > 0 ? { missingSkills: [...launch.skillPlan.missingSkills] } : {}),
       createdAt: now,
       updatedAt: now,
       lastActivityAt: now,
@@ -1163,7 +1178,7 @@ export class PiWorkerRunner {
     }
 
     // 旧记录缺 profile 时按 FALLBACK_LEGACY_PROFILE(full) 续跑；角色已被删除则在此（锁前）直接报错
-    const launch = this.resolveLaunchContext(existing.profile ?? FALLBACK_LEGACY_PROFILE, existing.extraSkills);
+    const launch = this.resolveLaunchContext(existing.profile ?? FALLBACK_LEGACY_PROFILE, existing.extraSkills, existing.cwd);
     const nextTier = validateWorkerTier(input.tier);
     const finalTier = nextTier ?? existing.tier;
 
