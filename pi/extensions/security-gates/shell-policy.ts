@@ -12,13 +12,57 @@ function isGitExecutable(value: string | undefined): boolean {
 }
 
 function isApplyPatchExecutable(value: string | undefined): boolean {
-  return value === "apply_patch" || Boolean(value?.endsWith("/apply_patch"));
+  if (!value) return false;
+  const cleaned = value
+    .replace(/^[({]+/, "")
+    .replace(/(?:<<?.*|[&});]+)$/, "");
+  return cleaned === "apply_patch" || cleaned.endsWith("/apply_patch");
 }
 
+const APPLY_PATCH_WRAPPERS = new Set(["env", "sudo", "command", "exec", "eval", "time", "nohup", "nice", "xargs"]);
+const APPLY_PATCH_WRAPPER_VALUE_FLAGS = new Set(["-u", "-C", "-n", "-g", "-h", "-p", "-I", "-L", "-P", "-S"]);
+
 function checkApplyPatchCommand(tokens: string[]) {
-  if (!isApplyPatchExecutable(tokens[0])) return undefined;
-  return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+  if (tokens.length === 0) return undefined;
+  let index = 0;
+  // 剥离行首分组符 `{` / `(`
+  while (index < tokens.length && (tokens[index] === "{" || tokens[index] === "(")) {
+    index += 1;
+  }
+  // 跳过 env/sudo/command/exec/time/nohup/nice/xargs 等包装器及其选项/环境变量赋值
+  for (let steps = 0; steps < MAX_WRAPPER_DEPTH && index < tokens.length; steps += 1) {
+    const raw = tokens[index]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
+      index += 1;
+      continue;
+    }
+    if (isApplyPatchExecutable(raw)) {
+      return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+    }
+    const base = raw.replace(/^[({]+/, "").split("/").pop();
+    if (!base || !APPLY_PATCH_WRAPPERS.has(base)) break;
+    index += 1;
+    while (index < tokens.length) {
+      const opt = tokens[index]!;
+      if (opt === "--") {
+        index += 1;
+        break;
+      }
+      if (!opt.startsWith("-") || opt === "-") break;
+      index += 1;
+      // 跳过带值的单参数选项（如 env -u PATH / sudo -u root / nice -n 5）
+      if (APPLY_PATCH_WRAPPER_VALUE_FLAGS.has(opt) && index < tokens.length && !isApplyPatchExecutable(tokens[index])) {
+        index += 1;
+      }
+    }
+  }
+  if (index < tokens.length && isApplyPatchExecutable(tokens[index])) {
+    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+  }
+  return undefined;
 }
+
+const APPLY_PATCH_SUBSHELL_RE = /(?:\$\(\s*|`)([^\s)`"]*\/)?apply_patch(?=$|[\s<)&};`])/;
 
 function violation(code: string, reason: string) {
   return { block: true as const, code, reason };
@@ -80,15 +124,44 @@ function unwrap(segment: string) {
   while (tokens[0] && (WRAPPERS.has(tokens[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]))) {
     if (tokens[0] === "env") {
       tokens = tokens.slice(1);
-      while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0] ?? "")) {
-        environment.push(tokens[0]!);
-        tokens = tokens.slice(1);
+      while (tokens[0]) {
+        if (tokens[0] === "--") {
+          tokens = tokens.slice(1);
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
+          environment.push(tokens[0]!);
+          tokens = tokens.slice(1);
+          continue;
+        }
+        if (tokens[0].startsWith("-") && tokens[0] !== "-") {
+          const opt = tokens[0];
+          tokens = tokens.slice(1);
+          if ((opt === "-u" || opt === "-C" || opt === "-S") && tokens[0]) {
+            tokens = tokens.slice(1);
+          }
+          continue;
+        }
+        break;
       }
     } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
       environment.push(tokens[0]);
       tokens = tokens.slice(1);
     } else {
+      const wrapper = tokens[0];
       tokens = tokens.slice(1);
+      while (tokens[0]) {
+        if (tokens[0] === "--") {
+          tokens = tokens.slice(1);
+          break;
+        }
+        if (!tokens[0].startsWith("-") || tokens[0] === "-") break;
+        const opt = tokens[0];
+        tokens = tokens.slice(1);
+        if (wrapper === "sudo" && (opt === "-u" || opt === "-g" || opt === "-h" || opt === "-C" || opt === "-p") && tokens[0]) {
+          tokens = tokens.slice(1);
+        }
+      }
     }
   }
   return { tokens, environment };
@@ -315,6 +388,9 @@ function validateCommit(tokens: string[]) {
 function checkCommands(command: string, cwd: string, workspaceRoot: string, env: Record<string, string | undefined>, skipCommitValidation: boolean, depth = 0): ReturnType<typeof violation> | undefined {
   if (depth >= MAX_WRAPPER_DEPTH) {
     return violation("SHELL_WRAPPER_DEPTH_EXCEEDED", "嵌套 shell 包装层数超过安全上限");
+  }
+  if (APPLY_PATCH_SUBSHELL_RE.test(command)) {
+    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
   }
   const commands = commandContext(command, cwd);
   for (const { tokens, cwd: commandCwd } of commands) {

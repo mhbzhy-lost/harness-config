@@ -186,13 +186,28 @@ test("security-gates: 拦截 apply_patch 敏感路径（含空白变体/Move to/
       );
     }
 
-    // 4. bash 中直接调用 apply_patch 拦截（覆盖 heredoc / 绝对路径 / 管道 / env / sh -c）
+    // 4. bash 中直接调用 apply_patch 拦截（覆盖 heredoc / 无空格重定向 / 分组 / 包装器 / 绝对路径 / 管道 / sh -c）
     for (const cmd of [
       "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF",
+      "apply_patch<<'EOF'\n*** Begin Patch\n*** End Patch\nEOF",
+      "apply_patch<p.diff",
+      "apply_patch&",
+      "(apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF)",
+      "{ apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF\n}",
       "~/.pi/agent/bin/apply_patch",
       "/Users/demo/.pi/agent/bin/apply_patch",
       "echo ok | apply_patch",
       "env apply_patch",
+      "env -i apply_patch",
+      "env -u PATH apply_patch",
+      "sudo -u root apply_patch",
+      "command -p apply_patch",
+      "exec apply_patch",
+      "time apply_patch",
+      "nohup apply_patch",
+      "nice -n 5 apply_patch",
+      "xargs -0 apply_patch",
+      "echo $(apply_patch)",
       'sh -c "apply_patch"',
     ]) {
       assert.equal(

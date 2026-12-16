@@ -20,14 +20,15 @@ export interface ParsedPatchPlan {
 }
 
 export interface ApplyPatchChange {
-  status: "A" | "M" | "D";
+  status: "A" | "M" | "D" | "R";
   path: string;
+  from?: string;
 }
 
 const BEGIN_MARKER = "*** Begin Patch";
 const END_MARKER = "*** End Patch";
 const EOF_MARKER = "*** End of File";
-const NON_ATOMIC_NOTICE =
+export const NON_ATOMIC_NOTICE =
   "注意：`apply_patch` 非原子事务，此前文件操作可能已生效，重试前请先检查目标文件状态";
 
 const LOOSE_HEADER_RE = /^(\s*)\*\*\* (Add File|Update File|Delete File|Move to):(.*)$/;
@@ -50,20 +51,24 @@ export function extractApplyPatchPaths(patch: string): ExtractedPatchPaths {
   const paths: string[] = [];
   let hasEmptyPath = false;
   let inHunk = false;
+  let inUpdateSection = false;
 
   for (const line of lines) {
     if (line.startsWith("@@")) {
-      inHunk = true;
+      if (inUpdateSection) {
+        inHunk = true;
+      }
       continue;
     }
     const match = LOOSE_HEADER_RE.exec(line);
     if (!match) continue;
-    const [, indent, , rawTarget] = match;
+    const [, indent, directive, rawTarget] = match;
     if (inHunk && indent === " ") {
       // diff hunk 内单空格前导为合法上下文行，非操作头
       continue;
     }
     inHunk = false;
+    inUpdateSection = directive === "Update File" || directive === "Move to";
     const trimmed = rawTarget.trim();
     if (!trimmed) {
       hasEmptyPath = true;
@@ -190,8 +195,9 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
       throw new Error(`apply_patch 补丁格式错误：\`*** Add File: ${current.path}\` 的内容行必须以 "+" 开头`);
     }
 
-    // update hunk lines
+    // update hunk lines（底层二进制将裸空行视为空上下文行，此处保持语义对齐）
     if (
+      line === "" ||
       line.startsWith("@@") ||
       line.startsWith("+") ||
       line.startsWith("-") ||
@@ -281,6 +287,41 @@ export function parseApplyPatchOutput(stdout: string): ApplyPatchChange[] {
     });
   }
   return changes;
+}
+
+/**
+ * 底层 apply_patch 二进制对 Move to 仅输出 `M <源路径>`，在此结合已解析的 operations
+ * 将对应移动条目校正为 `R <源路径> -> <目标路径>`，使 summaryText 与 changedFiles 准确反映磁盘现状。
+ */
+export function reconcileApplyPatchChanges(
+  rawChanges: readonly ApplyPatchChange[],
+  operations: readonly PatchOperation[],
+): { changes: ApplyPatchChange[]; changedFiles: string[]; summaryLines: string[] } {
+  const pendingMoves = new Map<string, string[]>();
+  for (const op of operations) {
+    if (op.kind === "update" && op.moveTo !== undefined && op.moveTo !== op.path) {
+      const queue = pendingMoves.get(op.path) ?? [];
+      queue.push(op.moveTo);
+      pendingMoves.set(op.path, queue);
+    }
+  }
+
+  const changes: ApplyPatchChange[] = rawChanges.map((item) => {
+    if (item.status === "M") {
+      const queue = pendingMoves.get(item.path);
+      if (queue && queue.length > 0) {
+        const moveTo = queue.shift()!;
+        return { status: "R", path: moveTo, from: item.path };
+      }
+    }
+    return { ...item };
+  });
+
+  const changedFiles = [...new Set(changes.map((c) => c.path))];
+  const summaryLines = changes.map((c) =>
+    c.status === "R" && c.from ? `R ${c.from} -> ${c.path}` : `${c.status} ${c.path}`,
+  );
+  return { changes, changedFiles, summaryLines };
 }
 
 export function formatApplyPatchError(stderr: string, exitCode: number | null): string {

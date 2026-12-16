@@ -78,6 +78,17 @@ test("extractApplyPatchPaths: 宽松扫描前导/尾随空白与 CRLF，且不�
   const emptyHeader = extractApplyPatchPaths("*** Begin Patch\n*** Update File:   \n*** End Patch");
   assert.equal(emptyHeader.hasEmptyPath, true);
   assert.deepEqual(emptyHeader.paths, []);
+
+  // Delete / Add 段内的 @@ 不应开启 Update hunk 上下文豁免（纵深防御）
+  const deleteWithAt = extractApplyPatchPaths(
+    "*** Begin Patch\n*** Delete File: f.txt\n@@\n *** Add File: .env\n+x\n*** End Patch",
+  );
+  assert.deepEqual(deleteWithAt.paths, ["f.txt", ".env"]);
+
+  const addWithAt = extractApplyPatchPaths(
+    "*** Begin Patch\n*** Add File: g.txt\n+g\n@@\n *** Add File: .env\n+x\n*** End Patch",
+  );
+  assert.deepEqual(addWithAt.paths, ["g.txt", ".env"]);
 });
 
 test("parseApplyPatchPlan: 正常多操作解析与路径归一化状态机", () => {
@@ -346,6 +357,20 @@ test("executeApplyPatch: 真实二进制一次完成 Add/Update/Move/Delete 并�
     assert.equal(existsSync(join(dir, "to-delete.txt")), false);
     assert.ok(res.details.changedFiles.includes("sub/added.txt"));
     assert.ok(res.details.changedFiles.includes("keep.txt"));
+    assert.ok(res.details.changedFiles.includes("moved/renamed.txt"));
+    assert.ok(!res.details.changedFiles.includes("to-move.txt"));
+    assert.ok(res.content[0].text.includes("moved/renamed.txt"));
+
+    // 1.5 Update hunk 内裸空行作为空上下文行（与底层二进制语义对齐）
+    writeFileSync(join(dir, "blank-ctx.txt"), "a\n\nc\n", "utf8");
+    const blankRes = await executeApplyPatch(
+      {
+        patch: "*** Begin Patch\n*** Update File: blank-ctx.txt\n@@\n a\n\n+b2\n c\n*** End Patch",
+      },
+      { cwd: dir },
+    );
+    assert.equal(blankRes.details.ok, true);
+    assert.equal(readFileSync(join(dir, "blank-ctx.txt"), "utf8"), "a\n\nb2\nc\n");
 
     // 2. Add File 禁止静默覆盖已存在文件
     await assert.rejects(
@@ -460,10 +485,60 @@ test("executeApplyPatch: AbortSignal 等待子进程 close 后才释放写锁，
     );
     setTimeout(() => controller.abort(), 15);
 
-    await assert.rejects(() => promise, /取消|abort/i);
+    await assert.rejects(() => promise, /取消[\s\S]*此前文件操作可能已生效/);
     assert.deepEqual(signalsSent, ["SIGTERM"]);
     assert.equal(childClosed, true);
     assert.equal(lockReleasedBeforeClose, false, "子进程尚未 close 不得提前释放写锁");
+
+    // 2.5 Abort 竞态：子进程已完成写入并 exit 0，仅在 close(0) 前收到 abort → 按成功返回并附提示
+    const raceController = new AbortController();
+    const exitZeroRaceSpawn = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      setTimeout(() => {
+        child.stdout.end("A done.txt\n");
+        child.stderr.end();
+        child.emit("close", 0, null);
+      }, 30);
+      return child;
+    };
+    setTimeout(() => raceController.abort(), 10);
+    const raceRes = await executeApplyPatch(
+      { patch: "*** Begin Patch\n*** Add File: done.txt\n+ok\n*** End Patch" },
+      { cwd: dir },
+      { binaryPath: resolveApplyPatchBinary(), spawnProcess: exitZeroRaceSpawn },
+      raceController.signal,
+    );
+    assert.equal(raceRes.details.ok, true);
+    assert.ok(raceRes.content[0].text.includes("A done.txt"));
+    assert.ok(raceRes.content[0].text.includes("已全部生效"));
+
+    // 2.6 非兼容平台 ENOEXEC：给出清晰的 PI_APPLY_PATCH_BIN 提示
+    const enoexecSpawn = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => {
+        const err = new Error("spawn /bin/apply_patch ENOEXEC");
+        err.code = "ENOEXEC";
+        child.emit("error", err);
+      });
+      return child;
+    };
+    await assert.rejects(
+      () =>
+        executeApplyPatch(
+          { patch: "*** Begin Patch\n*** Add File: x.txt\n+1\n*** End Patch" },
+          { cwd: dir },
+          { binaryPath: resolveApplyPatchBinary(), spawnProcess: enoexecSpawn },
+        ),
+      /PI_APPLY_PATCH_BIN/,
+    );
 
     // 3. 子进程立即触发 stdin EPIPE + 非 0 退出：不产生未捕获异常，保留英文 stderr + 非原子提示
     const epipeSpawn = () => {

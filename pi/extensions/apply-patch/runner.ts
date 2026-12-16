@@ -4,9 +4,11 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  NON_ATOMIC_NOTICE,
   formatApplyPatchError,
   parseApplyPatchOutput,
   parseApplyPatchPlan,
+  reconcileApplyPatchChanges,
   truncateToolText,
   type ApplyPatchChange,
 } from "./patch.ts";
@@ -174,10 +176,18 @@ function runBinaryWithStdin(
     // 防止子进程提前退出导致 stdin EPIPE 触发未捕获异常
     child.stdin?.on("error", () => {});
 
-    child.on("error", (err: Error) => {
+    child.on("error", (err: NodeJS.ErrnoException) => {
       if (settled) return;
       settled = true;
       cleanup();
+      if (err?.code === "ENOEXEC") {
+        rejectPromise(
+          new Error(
+            `apply_patch 启动失败（ENOEXEC，二进制与当前平台/架构不兼容；请设置 PI_APPLY_PATCH_BIN 指向本机构建）：${err.message}`,
+          ),
+        );
+        return;
+      }
       rejectPromise(new Error(`apply_patch 启动失败：${err.message}`));
     });
 
@@ -232,17 +242,26 @@ export async function executeApplyPatch(
       }
 
       const result = await runBinaryWithStdin(binaryPath, input.patch, cwd, spawnProcess, signal);
-      if (result.aborted) {
-        throw new Error("apply_patch 已取消（子进程已终止）");
+      if (result.aborted && result.exitCode !== 0) {
+        throw new Error(`apply_patch 已取消（子进程已终止）\n${NON_ATOMIC_NOTICE}`);
       }
       if (result.exitCode !== 0) {
         throw new Error(formatApplyPatchError(result.stderr, result.exitCode));
       }
 
       const rawOutput = result.stdout.trim();
-      const changes = parseApplyPatchOutput(rawOutput);
-      const changedFiles = [...new Set(changes.map((c) => c.path))];
-      const summaryText = rawOutput || `已应用补丁（共 ${plan.operations.length} 项文件操作）`;
+      const rawChanges = parseApplyPatchOutput(rawOutput);
+      const { changes, changedFiles, summaryLines } = reconcileApplyPatchChanges(
+        rawChanges,
+        plan.operations,
+      );
+      const baseSummary =
+        summaryLines.length > 0
+          ? summaryLines.join("\n")
+          : rawOutput || `已应用补丁（共 ${plan.operations.length} 项文件操作）`;
+      const summaryText = result.aborted
+        ? `${baseSummary}\n（注：取消信号在子进程完成后到达，以上变更已全部生效）`
+        : baseSummary;
 
       return {
         content: [{ type: "text", text: truncateToolText(summaryText) }],
