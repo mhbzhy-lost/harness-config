@@ -1068,22 +1068,30 @@ test("test_mcp_tools_list_injects_profile_catalog_dynamically_and_start_passes_p
     mkdirSync(stateDir, { recursive: true });
     const configPath = join(stateDir, "config.json");
     const specialistConfig = JSON.stringify({
-      profiles: { "example-specialist": { description: "本机自定义专职角色", skills: ["alpha"], mcpServers: [] } },
+      profiles: {
+        "example-specialist": { description: "本机自定义专职角色", skills: ["alpha"], mcpServers: [] },
+        // 本机隐藏内部角色：不出现在公开目录，但可显式传入 profile 调用
+        "internal-helper": { description: "本机隐藏内部角色", skills: [], mcpServers: [], defaultReadOnly: true, hidden: true },
+      },
     });
     writeFileSync(configPath, specialistConfig, "utf8");
     const fakePi = createFakePiForMcp(dir, join(dir, "rounds.txt"), join(dir, "sleep.pid"));
 
     client = startMcpClient({ PI_WORKER_BIN: fakePi, PI_WORKER_STATE_DIR: stateDir });
 
-    // 1) tools/list 动态注入角色目录：内置角色 + 本机 config.json 自定义角色，同时写入 description 与 profile 参数描述
+    // 1) tools/list 动态注入角色目录：公开内置角色 + 本机未隐藏自定义角色，同时写入 description 与 profile 参数描述
     let startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
-    for (const name of ["coding", "reviewer", "browser", "home-media", "full", "example-specialist"]) {
+    for (const name of ["coding", "browser", "home-media", "full", "example-specialist"]) {
       assert.ok(startTool.description.includes(`- ${name}`), `pi_worker_start 描述应包含角色 ${name}`);
       assert.ok(startTool.inputSchema.properties.profile.description.includes(name), `profile 参数描述应包含角色 ${name}`);
     }
     assert.match(startTool.description, /- coding \(默认\)/);
     assert.match(startTool.description, /本机自定义专职角色/);
-    assert.match(startTool.description, /- reviewer：.*\[tier=heavy, readOnly\]/);
+    // 隐藏角色（内置 reviewer 与本机 hidden: true 自定义角色）不进入工具描述与 profile 参数描述的任何位置
+    for (const hidden of ["reviewer", "internal-helper"]) {
+      assert.equal(startTool.description.includes(hidden), false, `pi_worker_start 描述不应暴露隐藏角色 ${hidden}`);
+      assert.equal(startTool.inputSchema.properties.profile.description.includes(hidden), false, `profile 参数描述不应暴露隐藏角色 ${hidden}`);
+    }
     assert.equal(startTool.inputSchema.properties.profile.type, "string");
     assert.equal(startTool.inputSchema.properties.extraSkills.type, "array");
     assert.equal(startTool.inputSchema.properties.extraSkills.items.type, "string");
@@ -1093,15 +1101,18 @@ test("test_mcp_tools_list_injects_profile_catalog_dynamically_and_start_passes_p
     writeFileSync(configPath, JSON.stringify({ profiles: {} }), "utf8");
     startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
     assert.ok(!startTool.description.includes("example-specialist"));
+    assert.ok(!startTool.description.includes("internal-helper"));
     assert.ok(startTool.description.includes("- coding (默认)"), "内置角色不受影响");
 
-    // 3) 损坏的 profiles fail-open：回退内置角色目录，tools/list 不崩
+    // 3) 损坏的 profiles fail-open：回退内置角色目录（仍不含隐藏的 reviewer），tools/list 不崩
     writeFileSync(configPath, JSON.stringify({ profiles: { bad: { description: "x", skills: "not-array" } } }), "utf8");
     startTool = (await client.request("tools/list")).result.tools.find((t) => t.name === "pi_worker_start");
-    assert.ok(startTool.description.includes("- reviewer"));
+    assert.ok(startTool.description.includes("- browser"));
+    assert.ok(!startTool.description.includes("- reviewer"), "fail-open 回退内置目录时同样不暴露隐藏的 reviewer");
     assert.ok(!startTool.description.includes("- bad"));
 
-    // 4) start 透传 profile / extraSkills；非法 extraSkills 与未知 profile 返回 isError 且进程不崩
+    // 4) start 透传 profile / extraSkills：隐藏角色 reviewer 不在公开目录，但 tools/call 显式传入仍正常启动（默认 heavy + readOnly）；
+    //    非法 extraSkills 与未知 profile 返回 isError 且进程不崩
     writeFileSync(configPath, specialistConfig, "utf8");
     const startRes = await client.request("tools/call", {
       name: "pi_worker_start",
@@ -1142,6 +1153,15 @@ test("test_mcp_tools_list_injects_profile_catalog_dynamically_and_start_passes_p
     });
     assert.equal(specialistRes.result.isError, undefined, JSON.stringify(specialistRes.result));
     assert.equal(specialistRes.result.structuredContent.profile, "example-specialist");
+
+    // 5) 本机 hidden: true 自定义角色同样不在公开目录，但显式传入 profile 仍可启动并应用角色默认值
+    const hiddenRes = await client.request("tools/call", {
+      name: "pi_worker_start",
+      arguments: { cwd: workDir, prompt: "内部", profile: "internal-helper", waitSeconds: 0 },
+    });
+    assert.equal(hiddenRes.result.isError, undefined, JSON.stringify(hiddenRes.result));
+    assert.equal(hiddenRes.result.structuredContent.profile, "internal-helper");
+    assert.equal(hiddenRes.result.structuredContent.readOnly, true);
   } finally {
     if (client) await client.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });

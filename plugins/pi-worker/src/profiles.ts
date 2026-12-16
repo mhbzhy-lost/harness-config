@@ -47,6 +47,7 @@ const OVERRIDE_FIELD_NAMES = [
   "defaultTier",
   "defaultReadOnly",
   "appendPrompt",
+  "hidden",
 ] as const;
 
 const SKILL_FILE_NAME = "SKILL.md";
@@ -81,6 +82,8 @@ export interface WorkerProfileOverride {
   defaultTier?: WorkerTier;
   defaultReadOnly?: boolean;
   appendPrompt?: string;
+  /** `true` 时该角色不进入 `pi_worker_start` 公开目录（仍可显式传入 `profile` 调用），用于仅供技能 / 计划流内部调用的隐藏内部角色 */
+  hidden?: boolean;
 }
 
 /** 合并内置缺省值后的完整角色 */
@@ -96,6 +99,8 @@ export interface ResolvedWorkerProfile {
   defaultTier?: WorkerTier;
   defaultReadOnly?: boolean;
   appendPrompt?: string;
+  /** 隐藏内部角色：不进入工具描述的公开目录，仅影响目录展示，不影响显式解析与启动 */
+  hidden?: boolean;
 }
 
 /** 已发现的技能：frontmatter name（缺省目录名）+ canonical `SKILL.md` 路径 */
@@ -152,7 +157,7 @@ export const BUILTIN_WORKER_PROFILES: Readonly<Record<string, ResolvedWorkerProf
     name: "reviewer",
     builtin: true,
     description:
-      "只读代码审查：仅加载 code-review 技能与 MCP，默认 heavy 档位且只读；负向边界：只产出审查结论，不修改代码。",
+      "审查叶子执行器（隐藏内部角色）：供 code-review 技能的 Detector/Verifier 或只读计划评审内部调用，仅加载 code-review 技能与 MCP，默认 heavy 档位且只读；不作为顶层独立审查角色直接外包，负向边界：只产出审查结论，不修改代码。",
     skills: ["code-review"],
     excludeSkills: [],
     includeProjectSkills: true,
@@ -160,6 +165,7 @@ export const BUILTIN_WORKER_PROFILES: Readonly<Record<string, ResolvedWorkerProf
     mcpServers: ["code-review__code-review"],
     defaultTier: "heavy",
     defaultReadOnly: true,
+    hidden: true,
   },
   browser: {
     name: "browser",
@@ -274,6 +280,9 @@ export function parseConfigProfiles(
         case "appendPrompt":
           override.appendPrompt = requireNonEmptyString(value, `${label}.appendPrompt`);
           break;
+        case "hidden":
+          override.hidden = requireBoolean(value, `${label}.hidden`);
+          break;
         default:
           throw new Error(`${label} 含未知字段 "${key}"（支持: ${OVERRIDE_FIELD_NAMES.join(" / ")}）`);
       }
@@ -312,6 +321,7 @@ export function resolveWorkerProfiles(
       ...(override.defaultTier !== undefined ? { defaultTier: override.defaultTier } : {}),
       ...(override.defaultReadOnly !== undefined ? { defaultReadOnly: override.defaultReadOnly } : {}),
       ...(override.appendPrompt !== undefined ? { appendPrompt: override.appendPrompt } : {}),
+      ...(override.hidden !== undefined ? { hidden: override.hidden } : {}),
     };
   }
   return resolved;
@@ -543,11 +553,14 @@ export function resolveProfileSkillPlan(
   return plan;
 }
 
-/** 生成工具描述用的紧凑 profile 目录：单块、无空行、换行净化、单条描述 ≤120 字、总体 ≤1500 字 */
+/**
+ * 生成工具描述用的紧凑 profile 目录：单块、无空行、换行净化、单条描述 ≤120 字、总体 ≤1500 字。
+ * 跳过 `hidden: true` 的隐藏内部角色（仅影响目录展示，显式传入 `profile` 仍可调用）；全部隐藏时返回空串。
+ */
 export function formatProfilesCatalogForToolDescription(
   profiles: Record<string, ResolvedWorkerProfile>,
 ): string {
-  const entries = Object.values(profiles);
+  const entries = Object.values(profiles).filter((profile) => profile.hidden !== true);
   if (entries.length === 0) return "";
   const lines: string[] = [CATALOG_HEADER];
   let used = CATALOG_HEADER.length;
@@ -699,6 +712,7 @@ function applyOverride(
   if (override.defaultTier !== undefined) merged.defaultTier = override.defaultTier;
   if (override.defaultReadOnly !== undefined) merged.defaultReadOnly = override.defaultReadOnly;
   if (override.appendPrompt !== undefined) merged.appendPrompt = override.appendPrompt;
+  if (override.hidden !== undefined) merged.hidden = override.hidden;
   return merged;
 }
 

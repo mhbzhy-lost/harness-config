@@ -22,7 +22,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
      - 跨目录广泛探索、调用链调查、仓库调研 → `tier: "fast"` + `readOnly: true`；
      - 常规测试、构建、lint、类型检查与报错日志压缩 → `tier: "fast"` + `readOnly: true`；
      - 多源网络调研/查外部技术文档、重噪声外部检索/长文档与大 JSON 抽取、Git 历史考古、基于最终 Diff 生成 PR/文档初稿 → `tier: "fast"` + `readOnly: true`；
-     - 独立代码审查（只读审查） → `profile: "reviewer"`（默认 `tier: "heavy"` + `readOnly: true`，仅挂载 `code-review` 技能与 MCP）。
+     - 独立代码审查（只读审查） → 统一经 `code-review` 技能编排，由其 Detector / Verifier 派发步骤显式传入隐藏内部角色 `profile: "reviewer"`（不在 `pi_worker_start` 公开目录列出；默认 `tier: "heavy"` + `readOnly: true`，仅挂载 `code-review` 技能与 MCP）。
   2. **多步编码与大范围实现任务（默认 `readOnly: false`，同 `cwd` 独占写锁；跨独立 `git worktree` 支持真并发）**：
      - **无明确计划（未走 `writing-plans`）**：超出 1–3 个文件小范围定向修改的跨多文件实现、大文件重构、批量迁移或预计多轮改测闭环 → 默认直接委派 `tier: "default"`（复杂任务可传 `heavy`），不得因已拿到 `file:line` 锚点就由主会话包揽全部写入；
      - **有明确计划（如 `writing-plans`）**：由用户在 **执行者（`pi-worker` vs `Native`）× 模式（`串行` vs `并发`）** 中选择；选 `pi-worker + 并发` 时，由主代理为无文件重叠的独立任务组分别创建 `git worktree` 并将各自 worktree 路径作为 `cwd` 并发派发，逐路验收后再合并并清理 worktree。
@@ -37,7 +37,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 - `pi_worker_start(cwd, prompt, parentSessionId?, title?, parentSessionTitle?, profile?, extraSkills?, tier?, readOnly?, model?, provider?, thinking?, excludeTools?, waitSeconds?)`：在独立隔离 Session 启动任务（不设总墙钟超时）。
   - `parentSessionId`：父会话标识（如宿主的对话/会话 ID；缺省时回退 `PI_WORKER_PARENT_SESSION_ID` 环境变量），用于公有核心层的父会话分组与作用域过滤。凡宿主上下文提供会话 ID 时，派单与打开监控均应透传，避免多项目/多会话任务混杂。
   - `title` / `parentSessionTitle`：任务与父会话的简短可读标题（清洗并截断到 48 字），供监控面板下拉与分组展示。建议派单时传入简短 `title`；未传时自动从 `prompt` 首条有意义文本行提取。AGY 下 `parentSessionTitle` 由 PreToolUse hook 自动注入（ConversationService 优先，降级取最近用户输入），显式传入则原样保留。
-  - `profile`：角色 profile 名（缺省 `coding`），决定子进程加载的技能面（`--no-skills` 后逐个 `--skill <SKILL.md>` 显式注入，`full` 除外）与插件 MCP 白名单；可选角色目录（含本机 `config.json` 自定义角色）实时出现在工具描述中，详见下方「角色 profile」。
+  - `profile`：角色 profile 名（缺省 `coding`），决定子进程加载的技能面（`--no-skills` 后逐个 `--skill <SKILL.md>` 显式注入，`full` 除外）与插件 MCP 白名单；可选公开角色目录（含本机 `config.json` 未隐藏自定义角色；隐藏内部角色不列出）实时出现在工具描述中，详见下方「角色 profile」。
   - `extraSkills`：在角色技能面之后按技能名或路径追加 1–2 个技能的逃生口（可越过 `excludeSkills`），不需要为此改用 `full`。
   - `tier`：抽象模型档位 `fast` / `default` / `heavy`，按本机独立配置文件映射到实际模型；未传时取 `profile` 的 `defaultTier`（内置角色仅 `reviewer` 为 `heavy`，其余为 `default`）；显式传入时覆盖角色默认，且显式传 `model` 而未传 `tier` 时不继承 `defaultTier`。
   - `readOnly`：设为 `true` 时机械禁用 `write` / `edit` / `apply_patch` 工具并追加只读约束，且不占 `cwd` 写锁，允许同工作区多路只读任务并发；未传时取 `profile` 的 `defaultReadOnly`（`coding` 为 `false`，同 `cwd` 独占写锁；`reviewer` 为 `true`）。
@@ -134,10 +134,12 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 | profile | 技能面 | 插件 MCP | 默认档位 / 只读 | 适用 |
 | --- | --- | --- | --- | --- |
 | `coding`（默认） | `all` 减去无头 worker 禁用的主会话编排技能（`pi-worker`、`pi-worker-monitor`、`pi-subagents`、`council-mode`）+ 项目技能 | 全部 | `default` / 读写 | 通用编码、探索、测试与构建 |
-| `reviewer` | 仅 `code-review` + 项目技能 | 仅 `code-review__code-review` | `heavy` / 只读 | 独立代码审查、计划验收审查；只产出结论不改代码 |
+| `reviewer`（隐藏内部角色，不在公开目录） | 仅 `code-review` + 项目技能 | 仅 `code-review__code-review` | `heavy` / 只读 | 仅供 `code-review` 技能的 Detector/Verifier 与只读计划评审显式传入的审查叶子执行器；只产出结论不改代码，不作为顶层独立审查角色直接外包 |
 | `browser` | 仅 `playwright` | 仅 `playwright__playwright` | `default` / 读写 | 浏览器自动化、截图、登录态复用 |
 | `home-media` | `home-connect`、`comfyui`、`comfyui-download` | `home-connect__home`、`home-connect__comfyui` | `default` / 读写 | 家中机器连接、ComfyUI 生图与模型下载 |
 | `full` | 不过滤（Pi 原生技能发现） | 全部 | `default` / 读写 | 窄角色无法覆盖时的无过滤兜底 |
+
+- **公开目录与隐藏内部角色**：`pi_worker_start` 工具描述仅列出未隐藏角色（内置 `coding`、`browser`、`home-media`、`full` + 本机未隐藏自定义角色）；内置 `reviewer` 为隐藏内部角色（`hidden: true`），不出现在公开目录，但显式传入 `profile: "reviewer"` 照常启动（默认 `heavy` + 只读、仅挂载 `code-review` 技能与 MCP），仅供 `code-review` 技能 Detector/Verifier 与只读计划评审内部调用，不作为顶层独立审查角色直接外包。
 
 - **技能来源与解析顺序**：`coding` 的 `all` 自动枚举全局技能目录（`~/.agents/skills`、`~/.pi/agent/skills`、`~/.claude/skills`，尊重 `HOME` / `PI_CODING_AGENT_DIR`）、`settings.json` 的 `skills` 数组（相对路径以 `settings.json` 所在目录为基准，条目可为技能目录或单文件 `.md`）、仓内 `<git 根>/skills`、**本机已安装**插件的 `AGENT_PLUGINS_HOME/*/skills` 及项目技能（git 根 → `cwd` 递归扫描 `.agents/skills`、`.pi/skills`、`.claude/skills`，跳过 `.git` / `node_modules`，软链环安全），按 `realpath` 去重；仅存在于仓内 `<git 根>/plugins` 而未安装的插件技能不会被 `coding` 自动加载。白名单角色与 `extraSkills` 的技能名按 `skillRoots` → `~/.agents/role-skills` → 全局技能目录 → `settings.json` `skills` → 仓内 `skills` → 已安装插件 → 仓内 `<git 根>/plugins/*/skills` 顺序解析（`skillRoots` 亦可直接指向单文件 `.md`）；解析不到的名字不阻断启动，经 `missingSkills` 透出。**裸名只按名查索引，绝不回退匹配 `cwd` 下的同名目录或文件**；显式路径（绝对 / `./` / `../` / 含 `/`）相对 `cwd` 解析，目录必须含 `SKILL.md`（单文件直接命中），否则进入 `missingSkills`。
 - **MCP 隔离（白名单角色）**：`mcpServers` 白名单在注册阶段由 `agent-plugins` 跳过非白名单插件 MCP server（避免拉起进程）；Pi 1.10.0 的 `builtin:mcp` 会独立读取用户 `~/.pi/agent/mcp.json` 与项目 `.pi/mcp.json`，因此 `worker-ext` 同时在 `tool_call` 管道拦截不在白名单内的 `mcp__<server>__*` 工具调用（含 `mcp.json` 来源、直调与 codemode 内调用；`AGENT_PLUGINS_MCP_ALLOWLIST` 非法时 fail-closed 全部拦截，未设置时不过滤）；`mcpServers: []` 直接跳过 `builtin:mcp` 并传 `--no-mcp`，子进程不读取任何 `mcp.json`、无 MCP 工具。
@@ -166,7 +168,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
 }
 ```
 
-- 字段含义：`skills` 为 `"all"`（配合 `excludeSkills` 做 denylist）或技能名数组（白名单）；`mcpServers` 为 `"all"` 或 `<plugin>__<server>` 数组（空数组即不加载任何 MCP：跳过 `builtin:mcp` 并传 `--no-mcp`）；`skillRoots` 为优先解析的额外技能根目录（支持 `~`，可指向单文件 `.md`）；`defaultTier` / `defaultReadOnly` 为未显式传参时的档位与只读；`appendPrompt` 为追加到系统提示词末尾的角色约束。
+- 字段含义：`skills` 为 `"all"`（配合 `excludeSkills` 做 denylist）或技能名数组（白名单）；`mcpServers` 为 `"all"` 或 `<plugin>__<server>` 数组（空数组即不加载任何 MCP：跳过 `builtin:mcp` 并传 `--no-mcp`）；`skillRoots` 为优先解析的额外技能根目录（支持 `~`，可指向单文件 `.md`）；`defaultTier` / `defaultReadOnly` 为未显式传参时的档位与只读；`appendPrompt` 为追加到系统提示词末尾的角色约束；`hidden` 为布尔值（可选），`true` 时该角色不进入工具描述的公开目录但仍可显式传入 `profile` 调用（内置 `reviewer` 即默认隐藏；本机可用 `hidden: false` 覆写内置角色将其重新公开，或把自定义角色设为仅内部调用的隐藏角色）。
 - 调整后用离线捕获验证角色的真实技能面与工具面（零网络、零 token，参数与 `launch-spec.ts` 同源）：`node plugins/pi-worker/scripts/dump-prompt.ts --profile reviewer --format sections`；`--format text` 另给出工具数、显式技能数与完整 system prompt，`--extra-skill <name-or-path>` 可重复以预览逃生口效果，`--profile` 可填本机自定义角色。
 
 ## 标准派单模板（`prompt` 必须包含 4 要素）

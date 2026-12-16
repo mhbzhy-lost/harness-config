@@ -48,7 +48,7 @@ const BASE_TOOLS: ToolDefinition[] = [
   {
     name: "pi_worker_start",
     description:
-      "在独立隔离的 Pi Session 中启动子代理/工作器任务：支持代码库探索与调研、测试/构建/lint 验证与日志压缩（tier=fast, readOnly=true，支持同 cwd 多路并发）、独立代码审查（profile=reviewer：tier=heavy, readOnly=true）及多步编码任务（tier=default）。profile 决定子代理的技能面与 MCP 白名单（缺省 coding），命中专职角色职责时优先选用对应 profile。返回机器提取的 executedCommands、eventsPath（未截断工具输入输出）与 gitChanges 供主代理核验；严禁在 Pi 会话内部自我嵌套调用。",
+      "在独立隔离的 Pi Session 中启动子代理/工作器任务：支持代码库探索与调研、测试/构建/lint 验证与日志压缩（tier=fast, readOnly=true，支持同 cwd 多路并发）及多步编码任务（tier=default）。profile 决定子代理的技能面与 MCP 白名单（缺省 coding），命中专职角色职责时优先选用对应 profile；独立代码审查统一经 code-review 技能编排，其审查用内部角色为隐藏角色，不在公开目录列出。返回机器提取的 executedCommands、eventsPath（未截断工具输入输出）与 gitChanges 供主代理核验；严禁在 Pi 会话内部自我嵌套调用。",
     inputSchema: {
       type: "object",
       properties: {

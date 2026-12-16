@@ -84,6 +84,10 @@ test("内置 profile 矩阵符合 Route 1 校准", () => {
   // 描述给出负向边界：仅只读审查、不改代码
   assert.match(reviewer.description, /只读/);
   assert.match(reviewer.description, /不改|不修改/);
+  // reviewer 为隐藏内部角色：不进入 pi_worker_start 公开目录，仅供 code-review 技能 Detector/Verifier 与只读计划评审显式传入
+  assert.equal(reviewer.hidden, true);
+  assert.match(reviewer.description, /code-review/);
+  assert.match(reviewer.description, /不作为顶层/);
 
   const browser = BUILTIN_WORKER_PROFILES.browser;
   assert.deepEqual(browser.skills, ["playwright"]);
@@ -106,6 +110,9 @@ test("内置 profile 矩阵符合 Route 1 校准", () => {
     assert.equal(profile.builtin, true);
     assert.ok(profile.description.length > 0, `${name} 必须有描述`);
     assert.ok(Array.isArray(profile.skillRoots));
+    if (name !== "reviewer") {
+      assert.equal(profile.hidden, undefined, `${name} 为公开角色，不应标记 hidden`);
+    }
   }
 });
 
@@ -186,6 +193,37 @@ test("parseConfigProfiles 拒绝非法角色名、缺描述与非法字段类型
   assert.throws(() => parseConfigProfiles({ coding: { includeProjectSkills: 1 } }), /includeProjectSkills/);
   assert.throws(() => parseConfigProfiles({ coding: { skillRoots: ["~/x"], extra: 1 } }), /extra/);
   assert.throws(() => parseConfigProfiles({ coding: { appendPrompt: "" } }), /appendPrompt/);
+});
+
+test("parseConfigProfiles 校验 hidden 为布尔值，并支持隐藏自定义角色 / 覆写内置角色的隐藏态", () => {
+  const parsed = parseConfigProfiles({
+    "internal-helper": { description: "本机隐藏内部角色", hidden: true },
+    reviewer: { hidden: false },
+    coding: { hidden: true },
+  });
+  assert.deepEqual(parsed, {
+    "internal-helper": { description: "本机隐藏内部角色", hidden: true },
+    reviewer: { hidden: false },
+    coding: { hidden: true },
+  });
+  // 未声明 hidden 的角色不带该键
+  assert.equal(Object.hasOwn(parseConfigProfiles({ full: {} }).full, "hidden"), false);
+
+  // 非布尔值一律拒绝
+  assert.throws(
+    () => parseConfigProfiles({ "internal-helper": { description: "x", hidden: "yes" } }),
+    /internal-helper\.hidden 必须是布尔值/,
+  );
+  assert.throws(() => parseConfigProfiles({ reviewer: { hidden: 1 } }), /reviewer\.hidden 必须是布尔值/);
+  assert.throws(() => parseConfigProfiles({ reviewer: { hidden: null } }), /reviewer\.hidden 必须是布尔值/);
+  // 未知字段报错时给出的支持字段清单包含 hidden
+  assert.throws(
+    () => parseConfigProfiles({ reviewer: { concealed: true } }),
+    (err) =>
+      err instanceof Error
+      && /含未知字段 "concealed"/.test(err.message)
+      && /hidden/.test(err.message),
+  );
 });
 
 test("resolveWorkerProfiles 合并内置与自定义：内置覆写保留未指定字段且 excludeSkills 取并集", () => {
@@ -641,7 +679,7 @@ test("resolveProfileSkillPlan：allowlist 模式按根顺序解析、追加 extr
 test("formatProfilesCatalogForToolDescription 输出紧凑目录并做长度与换行净化", () => {
   const catalog = formatProfilesCatalogForToolDescription(resolveWorkerProfiles());
   assert.match(catalog, /- coding \(默认\)/);
-  assert.match(catalog, /reviewer[^\n]*\[tier=heavy, readOnly\]/);
+  assert.equal(catalog.includes("reviewer"), false, "reviewer 为隐藏内部角色，不进入公开目录");
   assert.equal(catalog.includes("\r"), false);
   assert.ok(!/\n\s*\n/.test(catalog), "单块无空行");
   assert.ok(catalog.length <= 1500);
@@ -679,6 +717,60 @@ test("formatProfilesCatalogForToolDescription 输出紧凑目录并做长度与�
   assert.match(capped, /省略/);
   assert.ok(capped.includes("coding"));
   assert.equal(capped.includes("role-59"), false);
+});
+
+test("hidden 角色不进入公开目录：内置仅 reviewer 隐藏，自定义角色可隐藏 / 取消隐藏，全部隐藏时目录为空，显式解析照常", () => {
+  // 1) 公开目录仅列公开内置角色，reviewer 不出现
+  const catalog = formatProfilesCatalogForToolDescription(resolveWorkerProfiles());
+  for (const name of ["coding", "browser", "home-media", "full"]) {
+    assert.ok(catalog.includes(`- ${name}`), `公开目录应包含 ${name}`);
+  }
+  assert.equal(catalog.includes("reviewer"), false, "reviewer 为隐藏内部角色，不进入 pi_worker_start 公开目录");
+
+  // 2) 本机自定义角色可声明 hidden: true；未隐藏的自定义角色照常出现
+  const mixed = formatProfilesCatalogForToolDescription(
+    resolveWorkerProfiles({
+      "example-specialist": { description: "公开自定义角色" },
+      "internal-helper": { description: "本机隐藏内部角色", hidden: true },
+    }),
+  );
+  assert.ok(mixed.includes("- example-specialist"));
+  assert.equal(mixed.includes("internal-helper"), false);
+
+  // 3) 本机可覆写取消隐藏（reviewer 重新公开），也可把公开内置角色隐藏
+  const unhidden = resolveWorkerProfiles({ reviewer: { hidden: false } });
+  assert.equal(unhidden.reviewer.hidden, false);
+  assert.match(formatProfilesCatalogForToolDescription(unhidden), /- reviewer：[^\n]*\[tier=heavy, readOnly\]/);
+  const hiddenCoding = formatProfilesCatalogForToolDescription(resolveWorkerProfiles({ coding: { hidden: true } }));
+  assert.equal(hiddenCoding.includes("- coding"), false);
+  assert.ok(hiddenCoding.includes("- browser"), "隐藏 coding 不影响其他公开角色");
+
+  // 4) 自定义角色未声明 hidden 时 resolved 对象不带该键（与既有 deepEqual 契约一致）
+  assert.equal(Object.hasOwn(resolveWorkerProfiles({ "example-specialist": { description: "x" } })["example-specialist"], "hidden"), false);
+
+  // 5) 所有角色都隐藏时返回空串（tools/list 侧据此不注入目录）
+  const allHidden = {};
+  for (const name of BUILTIN_NAMES) allHidden[name] = { hidden: true };
+  assert.equal(formatProfilesCatalogForToolDescription(resolveWorkerProfiles(allHidden)), "");
+
+  // 6) 隐藏仅影响目录展示：resolveWorkerProfile / resolveWorkerProfiles 照常保留 reviewer，显式调用与启动不受影响
+  const cfg = { "internal-helper": { description: "x", hidden: true } };
+  assert.deepEqual(Object.keys(resolveWorkerProfiles(cfg)), [...BUILTIN_NAMES, "internal-helper"]);
+  const reviewer = resolveWorkerProfile("reviewer", cfg);
+  assert.equal(reviewer.name, "reviewer");
+  assert.equal(reviewer.hidden, true);
+  assert.equal(reviewer.defaultTier, "heavy");
+  assert.equal(reviewer.defaultReadOnly, true);
+  assert.deepEqual(reviewer.skills, ["code-review"]);
+  assert.deepEqual(reviewer.mcpServers, ["code-review__code-review"]);
+  const helper = resolveWorkerProfile("internal-helper", cfg);
+  assert.equal(helper.hidden, true);
+  assert.equal(helper.builtin, false);
+  // 未知名报错仍列出全部有效角色（含隐藏角色），便于排查本机 config.json
+  assert.throws(
+    () => resolveWorkerProfile("nope", cfg),
+    (err) => err instanceof Error && err.message.includes("reviewer") && err.message.includes("internal-helper"),
+  );
 });
 
 test("collectSettingsSkillDirs：settings.json 相对路径以 settings.json 所在目录（agentDir）为基准，与 process.cwd() 无关", () => {
