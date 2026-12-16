@@ -2,11 +2,19 @@ import { resolve } from "node:path";
 
 export type PatchOpKind = "add" | "update" | "delete";
 
-export interface PatchOperation {
-  kind: PatchOpKind;
-  path: string;
-  moveTo?: string;
+export interface UpdateFileChunk {
+  /** `@@ <context>` 锚点行（已 trim）；裸 `@@` 为 undefined */
+  changeContext?: string;
+  oldLines: string[];
+  newLines: string[];
+  /** hunk 以 `*** End of File` 结束：匹配时优先对齐文件尾 */
+  isEndOfFile: boolean;
 }
+
+export type PatchOperation =
+  | { kind: "add"; path: string; content: string }
+  | { kind: "delete"; path: string }
+  | { kind: "update"; path: string; moveTo?: string; chunks: UpdateFileChunk[] };
 
 export interface ExtractedPatchPaths {
   paths: string[];
@@ -84,7 +92,7 @@ export function extractApplyPatchPaths(patch: string): ExtractedPatchPaths {
 }
 
 function parseStrictHeaderPath(rawSegment: string, headerLabel: string): string {
-  // 允许冒号后紧跟 0 或 1 个分隔空格，拒绝额外前导/尾随空白避免与底层二进制解析差异
+  // 允许冒号后紧跟 0 或 1 个分隔空格，拒绝额外前导/尾随空白保证路径解析确定性
   const afterDelimiter = rawSegment.startsWith(" ") ? rawSegment.slice(1) : rawSegment;
   const trimmed = afterDelimiter.trim();
   if (!trimmed) {
@@ -100,7 +108,8 @@ function parseStrictHeaderPath(rawSegment: string, headerLabel: string): string 
 }
 
 /**
- * 严格行级状态机预检补丁语法与归一化多操作冲突。
+ * 严格行级状态机：解析为结构化 AST（add 携带 content、update 携带 chunks / moveTo），
+ * 并基于 resolve(cwd, path) 归一化同补丁目标冲突与防覆盖集合。
  */
 export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan {
   if (typeof patch !== "string" || patch.trim() === "") {
@@ -137,9 +146,21 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
     );
   }
 
-  const operations: PatchOperation[] = [];
-  let current: PatchOperation | null = null;
+  // 解析阶段先累积为草稿（add 行 / update chunks），结束时映射为可辨识联合 PatchOperation
+  interface DraftOperation {
+    kind: PatchOpKind;
+    path: string;
+    moveTo?: string;
+    addLines: string[];
+    chunks: UpdateFileChunk[];
+  }
+  const drafts: DraftOperation[] = [];
+  let current: DraftOperation | null = null;
   let inHunk = false;
+  let openChunk: UpdateFileChunk | null = null;
+
+  const isMeaningfulChunk = (chunk: UpdateFileChunk): boolean =>
+    chunk.oldLines.length > 0 || chunk.newLines.length > 0 || chunk.changeContext !== undefined;
 
   for (let i = 1; i < rawLines.length - 1; i += 1) {
     const line = rawLines[i];
@@ -166,8 +187,13 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
 
       const kind: PatchOpKind =
         directive === "Add File" ? "add" : directive === "Update File" ? "update" : "delete";
-      current = { kind, path: targetPath };
-      operations.push(current);
+      // 切换文件前先收束上一个 update 的尾随 chunk
+      if (openChunk && current?.kind === "update" && isMeaningfulChunk(openChunk)) {
+        current.chunks.push(openChunk);
+      }
+      openChunk = null;
+      current = { kind, path: targetPath, addLines: [], chunks: [] };
+      drafts.push(current);
       inHunk = false;
       continue;
     }
@@ -190,20 +216,41 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
     if (current.kind === "add") {
       if (line.startsWith("+") || line === EOF_MARKER) {
         inHunk = true;
+        if (line !== EOF_MARKER) current.addLines.push(line.slice(1));
         continue;
       }
       throw new Error(`apply_patch 补丁格式错误：\`*** Add File: ${current.path}\` 的内容行必须以 "+" 开头`);
     }
 
-    // update hunk lines（底层二进制将裸空行视为空上下文行，此处保持语义对齐）
-    if (
-      line === "" ||
-      line.startsWith("@@") ||
-      line.startsWith("+") ||
-      line.startsWith("-") ||
-      line.startsWith(" ") ||
-      line === EOF_MARKER
-    ) {
+    // update hunk：`@@ [context]` 开启新 chunk，裸空行视为空上下文行，`*** End of File` 标记并关闭当前 chunk；
+    // 缺少 `@@` 时直接遇到 -/+/空格行则开启隐式 chunk（changeContext 为 undefined），兼容模型输出
+    if (line.startsWith("@@")) {
+      if (openChunk && isMeaningfulChunk(openChunk)) current.chunks.push(openChunk);
+      const context = line.slice(2).trim();
+      openChunk = { changeContext: context === "" ? undefined : context, oldLines: [], newLines: [], isEndOfFile: false };
+      inHunk = true;
+      continue;
+    }
+    if (line === EOF_MARKER) {
+      if (openChunk) {
+        openChunk.isEndOfFile = true;
+        if (isMeaningfulChunk(openChunk)) current.chunks.push(openChunk);
+        openChunk = null;
+      }
+      inHunk = true;
+      continue;
+    }
+    if (line === "" || line.startsWith(" ") || line.startsWith("+") || line.startsWith("-")) {
+      if (!openChunk) openChunk = { changeContext: undefined, oldLines: [], newLines: [], isEndOfFile: false };
+      if (line.startsWith("+")) {
+        openChunk.newLines.push(line.slice(1));
+      } else if (line.startsWith("-")) {
+        openChunk.oldLines.push(line.slice(1));
+      } else {
+        const contextLine = line === "" ? "" : line.slice(1);
+        openChunk.oldLines.push(contextLine);
+        openChunk.newLines.push(contextLine);
+      }
       inHunk = true;
       continue;
     }
@@ -212,9 +259,39 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
       `apply_patch 补丁格式错误：\`*** Update File: ${current.path}\` 中存在非法 hunk 行（第 ${i + 1} 行）`,
     );
   }
+  if (openChunk && current?.kind === "update" && isMeaningfulChunk(openChunk)) {
+    current.chunks.push(openChunk);
+  }
+
+  const operations: PatchOperation[] = drafts.map((draft) => {
+    if (draft.kind === "add") {
+      return {
+        kind: draft.kind,
+        path: draft.path,
+        content: draft.addLines.length > 0 ? `${draft.addLines.join("\n")}\n` : "",
+      };
+    }
+    if (draft.kind === "update") {
+      return {
+        kind: draft.kind,
+        path: draft.path,
+        ...(draft.moveTo !== undefined ? { moveTo: draft.moveTo } : {}),
+        chunks: draft.chunks,
+      };
+    }
+    return { kind: draft.kind, path: draft.path };
+  });
 
   if (operations.length === 0) {
     throw new Error("apply_patch 补丁未包含任何文件操作（至少需要一个 Add / Update / Delete File）");
+  }
+
+  for (const op of operations) {
+    if (op.kind === "update" && op.moveTo === undefined && op.chunks.length === 0) {
+      throw new Error(
+        `apply_patch 补丁格式错误：\`*** Update File: ${op.path}\` 未包含任何 hunk（@@）或 \`*** Move to:\`，没有实际修改`,
+      );
+    }
   }
 
   // 基于 resolve(cwd, path) 的顺序状态机，校验同补丁目标冲突与防覆盖集合
@@ -274,6 +351,17 @@ export function parseApplyPatchPlan(patch: string, cwd: string): ParsedPatchPlan
     targetPaths: [...targetPaths],
     mustNotExistOnDisk: [...mustNotExistOnDisk],
   };
+}
+
+export function formatApplyPatchChanges(changes: readonly ApplyPatchChange[]): {
+  changedFiles: string[];
+  summaryLines: string[];
+} {
+  const changedFiles = [...new Set(changes.map((change) => change.path))];
+  const summaryLines = changes.map((change) =>
+    change.status === "R" && change.from !== undefined ? `R ${change.from} -> ${change.path}` : `${change.status} ${change.path}`,
+  );
+  return { changedFiles, summaryLines };
 }
 
 export function parseApplyPatchOutput(stdout: string): ApplyPatchChange[] {

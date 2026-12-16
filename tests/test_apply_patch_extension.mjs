@@ -24,6 +24,7 @@ import {
   parseApplyPatchPlan,
   truncateToolText,
 } from "../pi/extensions/apply-patch/patch.ts";
+import { applyUpdateChunks, normalizeUnicodePunctuation, seekSequence } from "../pi/extensions/apply-patch/engine.ts";
 import {
   canonicalizeMutationLockKey,
   executeApplyPatch,
@@ -251,6 +252,235 @@ test("formatApplyPatchError & truncateToolText: 保留原始 stderr、补齐非�
   assert.ok(Buffer.byteLength(truncated, "utf8") <= 50 * 1024 + 256);
   assert.ok(truncated.split("\n").length <= 2005);
   assert.ok(truncated.includes("truncated"));
+});
+
+// ---- 1b. 纯 TS AST（结构化 content / chunks）与 engine.ts 四级回退匹配引擎 ----
+
+function chunk(oldLines, newLines, extra = {}) {
+  return { changeContext: undefined, oldLines, newLines, isEndOfFile: false, ...extra };
+}
+
+test("parseApplyPatchPlan: add 操作携带结构化 content（空 Add 为空串，非空按 \\n 连接并保留尾随换行）", () => {
+  const cwd = "/repo/project";
+  const plan = parseApplyPatchPlan(
+    [
+      "*** Begin Patch",
+      "*** Add File: empty.txt",
+      "*** Add File: note.md",
+      "+# Title",
+      "+",
+      "+body",
+      "*** Add File: eof.txt",
+      "+x",
+      "*** End of File",
+      "*** End Patch",
+    ].join("\n"),
+    cwd,
+  );
+  assert.deepEqual(plan.operations, [
+    { kind: "add", path: "empty.txt", content: "" },
+    { kind: "add", path: "note.md", content: "# Title\n\nbody\n" },
+    { kind: "add", path: "eof.txt", content: "x\n" },
+  ]);
+  assert.deepEqual(plan.mustNotExistOnDisk, [
+    resolve(cwd, "empty.txt"),
+    resolve(cwd, "note.md"),
+    resolve(cwd, "eof.txt"),
+  ]);
+});
+
+test("parseApplyPatchPlan: update 操作解析为 chunks（@@ 锚点 / 裸空行上下文 / 多 hunk / End of File），Move to 无 hunk 即纯重命名", () => {
+  const cwd = "/repo/project";
+  const plan = parseApplyPatchPlan(
+    [
+      "*** Begin Patch",
+      "*** Update File: src/a.ts",
+      "@@ function foo() {",
+      "   int x = 1;",
+      "-  int y = 1;",
+      "+  int y = 2;",
+      "@@",
+      " return x + y;",
+      "-}",
+      "+  return x + y;",
+      "+}",
+      "*** End of File",
+      "@@",
+      " extra",
+      "*** Update File: src/b.txt",
+      "@@   ",
+      " a",
+      "",
+      "-b",
+      "+b2",
+      " c",
+      "@@ tail",
+      "-old tail",
+      "+new tail",
+      "*** Update File: src/legacy.ts",
+      "-a",
+      "+b",
+      " ctx",
+      "*** Update File: src/rename.ts",
+      "*** Move to: src/renamed.ts",
+      "*** End Patch",
+    ].join("\n"),
+    cwd,
+  );
+
+  assert.deepEqual(plan.operations, [
+    {
+      kind: "update",
+      path: "src/a.ts",
+      chunks: [
+        {
+          changeContext: "function foo() {",
+          oldLines: ["  int x = 1;", "  int y = 1;"],
+          newLines: ["  int x = 1;", "  int y = 2;"],
+          isEndOfFile: false,
+        },
+        {
+          changeContext: undefined,
+          oldLines: ["return x + y;", "}"],
+          newLines: ["return x + y;", "  return x + y;", "}"],
+          isEndOfFile: true,
+        },
+        {
+          changeContext: undefined,
+          oldLines: ["extra"],
+          newLines: ["extra"],
+          isEndOfFile: false,
+        },
+      ],
+    },
+    {
+      kind: "update",
+      path: "src/b.txt",
+      chunks: [
+        { changeContext: undefined, oldLines: ["a", "", "b", "c"], newLines: ["a", "", "b2", "c"], isEndOfFile: false },
+        { changeContext: "tail", oldLines: ["old tail"], newLines: ["new tail"], isEndOfFile: false },
+      ],
+    },
+    {
+      kind: "update",
+      path: "src/legacy.ts",
+      chunks: [chunk(["a", "ctx"], ["b", "ctx"])],
+    },
+    { kind: "update", path: "src/rename.ts", moveTo: "src/renamed.ts", chunks: [] },
+  ]);
+  assert.deepEqual(plan.mustNotExistOnDisk, [resolve(cwd, "src/renamed.ts")]);
+
+  // Update File 既无 Move to 也无任何 hunk：拒绝（避免产生无意义的 M 回执）
+  assert.throws(
+    () => parseApplyPatchPlan("*** Begin Patch\n*** Update File: src/none.ts\n*** End Patch", cwd),
+    /未包含任何 hunk/,
+  );
+  // 纯 @@ 头（无内容行）不产生空 chunk
+  const emptyHunk = parseApplyPatchPlan(
+    "*** Begin Patch\n*** Update File: src/ok.ts\n@@\n@@\n-a\n+b\n*** End Patch",
+    cwd,
+  );
+  assert.deepEqual(emptyHunk.operations[0].chunks, [chunk(["a"], ["b"])]);
+});
+
+test("normalizeUnicodePunctuation & seekSequence: 四级回退（exact → trimEnd → trim → Unicode 标点）、层级优先与 EOF 优先回退", () => {
+  assert.equal(normalizeUnicodePunctuation("“it’s” — x"), '"it\'s" - x');
+  assert.equal(normalizeUnicodePunctuation("a\u00A0b\u2003c"), "a b c");
+
+  const lines = ["one", "  two  ", "three", "x"];
+  assert.equal(seekSequence(lines, ["three"], 0, false), 2, "exact 级");
+  assert.equal(seekSequence(lines, ["  two"], 0, false), 1, "trimEnd 级");
+  assert.equal(seekSequence(lines, ["two"], 0, false), 1, "trim 级");
+  assert.equal(seekSequence(lines, ["three"], 3, false), -1, "startIndex 之后不再匹配");
+  assert.equal(seekSequence(lines, [], 2, false), 2, "空模式返回 startIndex");
+  assert.equal(seekSequence(lines, ["one", "x"], 0, false), -1, "多行模式必须连续匹配");
+  assert.equal(seekSequence(lines, ["one", "  two  "], 0, false), 0);
+  assert.equal(seekSequence(["a", "b", "c"], ["a", "b", "c", "d"], 0, false), -1, "模式长于文件");
+  // 精确匹配优先于更早位置的模糊匹配（层级优先，与 Codex seek_sequence 一致）
+  assert.equal(seekSequence([" foo", "foo"], ["foo"], 0, false), 1);
+
+  // Unicode 标点 / 不间断空格回退
+  const unicode = ["say “hello” — ok", "x"];
+  assert.equal(seekSequence(unicode, ['say "hello" - ok'], 0, false), 0);
+  assert.equal(seekSequence(["a\u00A0b"], ["a b"], 0, false), 0);
+  assert.equal(seekSequence(unicode, ["say hello ok"], 0, false), -1, "文本实质不同不得模糊命中");
+
+  // eof=true：从 lines.length - pattern.length 起优先匹配文件尾，未命中再回退到 startIndex 全量扫描
+  assert.equal(seekSequence(["a", "x", "a"], ["a"], 0, true), 2);
+  assert.equal(seekSequence(["a", "x", "a"], ["a"], 0, false), 0);
+  assert.equal(seekSequence(["a", "b", "c"], ["a", "b"], 0, true), 0, "EOF 起点未命中时回退到 startIndex");
+});
+
+test("applyUpdateChunks: 保留 CRLF/混合 EOL 主风格与无尾随换行，多 hunk 插入/删除/替换顺序不漂移", () => {
+  assert.equal(applyUpdateChunks("a\r\nb\r\nc\r\n", [chunk(["b"], ["B"])], "f"), "a\r\nB\r\nc\r\n");
+  assert.equal(applyUpdateChunks("a\r\nb\nc\r\n", [chunk(["c"], ["C"])], "f"), "a\r\nb\r\nC\r\n", "混合 EOL 以首次出现的风格为主");
+  assert.equal(applyUpdateChunks("a\nb\nc", [chunk(["b"], ["B"])], "f"), "a\nB\nc", "无尾随换行保持不追加");
+  assert.equal(applyUpdateChunks("a\nb\nc\n", [chunk(["a", "b", "c"], [])], "f"), "");
+  assert.equal(applyUpdateChunks("", [chunk([], ["x"])], "f"), "x\n");
+  assert.equal(applyUpdateChunks("a\nb\n", [], "f"), "a\nb\n", "无 hunk 原样返回");
+
+  const base = ["l1", "l2", "l3", "l4", "l5", "l6"].join("\n") + "\n";
+  assert.equal(
+    applyUpdateChunks(
+      base,
+      [
+        chunk(["l1"], ["l1", "l1a", "l1b"]),
+        chunk(["l3", "l4"], ["l4"]),
+        chunk(["l6"], ["l6", "end"], { isEndOfFile: true }),
+      ],
+      "f",
+    ),
+    ["l1", "l1a", "l1b", "l2", "l4", "l5", "l6", "end"].join("\n") + "\n",
+  );
+  // 连续两个无锚点纯插入 hunk 落在文件尾同一 start：保持 [first, second] 原顺序，不得反转
+  assert.equal(
+    applyUpdateChunks(base, [chunk([], ["first"]), chunk([], ["second"])], "f"),
+    [..."l1 l2 l3 l4 l5 l6".split(" "), "first", "second"].join("\n") + "\n",
+  );
+});
+
+test("applyUpdateChunks: @@ 上下文锚点消歧与纯插入定位、裸空行上下文、尾随空行容错及清晰的中文错误", () => {
+  const dup = ["void f() {", "  return 1;", "}", "", "void g() {", "  return 1;", "}"].join("\n") + "\n";
+  // 锚点把匹配起点推进到 void g() 之后，避免误改第一处同文本的 return
+  assert.equal(
+    applyUpdateChunks(dup, [chunk(["  return 1;"], ["  return 2;"], { changeContext: "void g() {" })], "dup.ts"),
+    ["void f() {", "  return 1;", "}", "", "void g() {", "  return 2;", "}"].join("\n") + "\n",
+  );
+  assert.equal(
+    applyUpdateChunks(dup, [chunk(["  return 1;"], ["  return 2;"])], "dup.ts"),
+    ["void f() {", "  return 2;", "}", "", "void g() {", "  return 1;", "}"].join("\n") + "\n",
+    "无锚点时按顺序命中第一处",
+  );
+  // 带锚点的纯插入 hunk 紧跟匹配行之后，而不是跳到文件尾
+  assert.equal(
+    applyUpdateChunks(dup, [chunk([], ["  // guard"], { changeContext: "void g() {" })], "dup.ts"),
+    ["void f() {", "  return 1;", "}", "", "void g() {", "  // guard", "  return 1;", "}"].join("\n") + "\n",
+  );
+  // 无锚点的纯插入追加到文件尾
+  assert.equal(applyUpdateChunks("a\n", [chunk([], ["z"])], "dup.ts"), "a\nz\n");
+
+  // 裸空行作为空上下文行
+  assert.equal(applyUpdateChunks("a\n\nb\n", [chunk(["a", "", "b"], ["a", "", "B"])], "f"), "a\n\nB\n");
+  // 尾随空行容错：oldLines 末尾多出的 ""（补丁末尾裸空行）在文件无对应空行时剥离后重试
+  assert.equal(applyUpdateChunks("x\ny\n", [chunk(["y", ""], ["Y", ""])], "f"), "x\nY\n");
+  assert.equal(
+    applyUpdateChunks("a\nend\n", [chunk(["end", ""], ["END", ""], { isEndOfFile: true })], "f"),
+    "a\nEND\n",
+  );
+
+  assert.throws(
+    () =>
+      applyUpdateChunks(
+        "a\nb\n",
+        [{ changeContext: "missing-anchor", oldLines: [], newLines: ["x"], isEndOfFile: false }],
+        "src/a.ts",
+      ),
+    /无法定位上下文锚点[\s\S]*src\/a\.ts[\s\S]*missing-anchor[\s\S]*请先 read 目标文件核对最新上下文行与缩进/,
+  );
+  assert.throws(
+    () => applyUpdateChunks("a\nb\n", [chunk(["nope", "nada"], ["x"])], "src/a.ts"),
+    /上下文不匹配[\s\S]*src\/a\.ts[\s\S]*-nope[\s\S]*-nada[\s\S]*请先 read 目标文件核对最新上下文行与缩进/,
+  );
 });
 
 // ---- 2. runner.ts: realpath 锁键、软链防死锁与真实二进制集成 ----
