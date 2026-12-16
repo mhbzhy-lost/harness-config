@@ -1170,3 +1170,202 @@ test("real Pi runtime: discoverAndLoadExtensions 在隔离目录加载 apply-pat
     rmSync(isolatedDir, { recursive: true, force: true });
   }
 });
+
+// ---- 4. 验收审查回归测试：EOF 容错、APFS 大小写虚拟别名、软链与实体共享虚拟状态 ----
+
+test("applyUpdateChunks: EOF 尾随空行容错不得误删 hunk 末尾非空新增行", () => {
+  const out = applyUpdateChunks(
+    "foo\n",
+    [{ oldLines: ["foo", ""], newLines: ["bar", "", "added"], isEndOfFile: true }],
+    "demo.txt",
+  );
+  assert.equal(out, "bar\n\nadded\n");
+
+  // 对照：old/new 同以空行结尾时仍同步裁掉尾空行，不凭空多出一行空行
+  const trimmed = applyUpdateChunks(
+    "foo\n",
+    [{ oldLines: ["foo", ""], newLines: ["bar", ""], isEndOfFile: true }],
+    "demo.txt",
+  );
+  assert.equal(trimmed, "bar\n");
+});
+
+test("executeApplyPatch: 大小写不敏感 FS 下双 Add 大小写别名零写入拒绝，Add 后仅大小写重命名保留最终文件", async (t) => {
+  const ws = makeWorkspace();
+  try {
+    writeFileSync(join(ws.dir, "probe.txt"), "p\n", "utf8");
+    const caseInsensitive = existsSync(join(ws.dir, "PROBE.TXT"));
+    rmSync(join(ws.dir, "probe.txt"));
+    if (!caseInsensitive) {
+      t.skip("当前文件系统大小写敏感，跳过大小写不敏感别名回归");
+      return;
+    }
+
+    // 1. 同补丁 Add foo.txt + Add FOO.TXT 必须零写入拒绝
+    await assert.rejects(
+      () =>
+        executeApplyPatch(
+          {
+            patch: [
+              "*** Begin Patch",
+              "*** Add File: foo.txt",
+              "+first",
+              "*** Add File: FOO.TXT",
+              "+second",
+              "*** End Patch",
+            ].join("\n"),
+          },
+          { cwd: ws.dir },
+        ),
+      /冲突|已存在/,
+    );
+    assert.deepEqual(readdirSync(ws.dir), []);
+
+    // 2. 同补丁 Add foo.txt 后 Update + Move to FOO.TXT 不得把新文件删掉，且最终文件名与内容正确
+    const res = await executeApplyPatch(
+      {
+        patch: [
+          "*** Begin Patch",
+          "*** Add File: foo.txt",
+          "+a",
+          "*** Update File: foo.txt",
+          "*** Move to: FOO.TXT",
+          "@@",
+          "-a",
+          "+b",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      { cwd: ws.dir },
+    );
+    assert.equal(res.details.ok, true);
+    assert.deepEqual(readdirSync(ws.dir), ["FOO.TXT"]);
+    assert.equal(readFileSync(join(ws.dir, "FOO.TXT"), "utf8"), "b\n");
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test("executeApplyPatch: 文件级软链与实体目标共享虚拟内容快照，Delete/Move 目标后拒绝经软链复活", async () => {
+  const ws = makeWorkspace();
+  try {
+    writeFileSync(join(ws.dir, "real.txt"), "a\nb\n", "utf8");
+    symlinkSync(join(ws.dir, "real.txt"), join(ws.dir, "link.txt"));
+
+    // 1. 先经 link 改 a->A，再经 real 改 b->B：两者修改叠加，不互相覆盖
+    const combo = await executeApplyPatch(
+      {
+        patch: [
+          "*** Begin Patch",
+          "*** Update File: link.txt",
+          "@@",
+          "-a",
+          "+A",
+          " b",
+          "*** Update File: real.txt",
+          "@@",
+          " A",
+          "-b",
+          "+B",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      { cwd: ws.dir },
+    );
+    assert.equal(combo.details.ok, true);
+    assert.equal(readFileSync(join(ws.dir, "real.txt"), "utf8"), "A\nB\n");
+    assert.ok(lstatSync(join(ws.dir, "link.txt")).isSymbolicLink());
+
+    // 2. 先 real 改 A->A2，再经 link 按旧值 A 改：必须因共享最新虚拟快照而上下文不匹配并零写入拒绝
+    await assert.rejects(
+      () =>
+        executeApplyPatch(
+          {
+            patch: [
+              "*** Begin Patch",
+              "*** Update File: real.txt",
+              "@@",
+              "-A",
+              "+A2",
+              "*** Update File: link.txt",
+              "@@",
+              "-A",
+              "+STALE",
+              "*** End Patch",
+            ].join("\n"),
+          },
+          { cwd: ws.dir },
+        ),
+      /上下文不匹配/,
+    );
+    assert.equal(readFileSync(join(ws.dir, "real.txt"), "utf8"), "A\nB\n");
+
+    // 3. 先 Move real.txt -> moved.txt，再 Update link.txt：拒绝复活已移走目标且零写入
+    await assert.rejects(
+      () =>
+        executeApplyPatch(
+          {
+            patch: [
+              "*** Begin Patch",
+              "*** Update File: real.txt",
+              "*** Move to: moved.txt",
+              "@@",
+              "-A",
+              "+M",
+              "*** Update File: link.txt",
+              "@@",
+              "-A",
+              "+ZOMBIE",
+              "*** End Patch",
+            ].join("\n"),
+          },
+          { cwd: ws.dir },
+        ),
+      /已在本补丁前置步骤中被删除或移走/,
+    );
+    assert.equal(existsSync(join(ws.dir, "moved.txt")), false);
+    assert.equal(readFileSync(join(ws.dir, "real.txt"), "utf8"), "A\nB\n");
+
+    // 4. 先 Delete real.txt，再 Update link.txt：拒绝复活已删目标且零写入
+    await assert.rejects(
+      () =>
+        executeApplyPatch(
+          {
+            patch: [
+              "*** Begin Patch",
+              "*** Delete File: real.txt",
+              "*** Update File: link.txt",
+              "@@",
+              "-A",
+              "+ZOMBIE",
+              "*** End Patch",
+            ].join("\n"),
+          },
+          { cwd: ws.dir },
+        ),
+      /已在本补丁前置步骤中被删除或移走/,
+    );
+    assert.equal(readFileSync(join(ws.dir, "real.txt"), "utf8"), "A\nB\n");
+
+    // 5. 单独 Delete link.txt 不影响 real.txt，随后仍可 Update real.txt
+    const delLink = await executeApplyPatch(
+      {
+        patch: [
+          "*** Begin Patch",
+          "*** Delete File: link.txt",
+          "*** Update File: real.txt",
+          "@@",
+          "-B",
+          "+B2",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      { cwd: ws.dir },
+    );
+    assert.equal(delLink.details.ok, true);
+    assert.equal(lstatSync(join(ws.dir, "link.txt"), { throwIfNoEntry: false }), undefined);
+    assert.equal(readFileSync(join(ws.dir, "real.txt"), "utf8"), "A\nB2\n");
+  } finally {
+    ws.cleanup();
+  }
+});

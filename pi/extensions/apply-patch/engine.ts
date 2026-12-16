@@ -118,9 +118,11 @@ export function applyUpdateChunks(
     let oldPattern = [...chunk.oldLines];
     let replacementLines = [...chunk.newLines];
     let found = seekSequence(lines, oldPattern, lineIndex, chunk.isEndOfFile);
-    if (found === -1 && oldPattern[oldPattern.length - 1] === "") {
+    if (found === -1 && oldPattern.length > 0 && oldPattern[oldPattern.length - 1] === "") {
       oldPattern = oldPattern.slice(0, -1);
-      replacementLines = replacementLines.slice(0, -1);
+      if (replacementLines.length > 0 && replacementLines[replacementLines.length - 1] === "") {
+        replacementLines = replacementLines.slice(0, -1);
+      }
       found = seekSequence(lines, oldPattern, lineIndex, chunk.isEndOfFile);
     }
     if (found === -1) {
