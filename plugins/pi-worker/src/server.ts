@@ -75,7 +75,7 @@ const BASE_TOOLS: ToolDefinition[] = [
         },
         readOnly: {
           type: "boolean",
-          description: "可选：只读模式（默认 false）。设为 true 时自动禁用 write/edit 工具，且不占 cwd 写锁，允许同工作区多路只读任务并发",
+          description: "可选：只读模式（默认 false）。设为 true 时自动禁用 write/edit/apply_patch 工具，且不占 cwd 写锁，允许同工作区多路只读任务并发",
         },
         model: { type: "string", description: "可选：显式指定传给 Pi 的 --model 参数（优先级高于 tier 与默认配置）" },
         provider: { type: "string", description: "可选：传给 Pi 的 --provider 参数（须配合 model；缺省且未显式指定 model 时按 tier/默认配置解析）" },
@@ -87,7 +87,7 @@ const BASE_TOOLS: ToolDefinition[] = [
         excludeTools: {
           type: "array",
           items: { type: "string" },
-          description: "可选：额外禁用的工具名列表（始终自动合并默认禁用列表；readOnly=true 时额外合并 write/edit）",
+          description: "可选：额外禁用的工具名列表（始终自动合并默认禁用列表；readOnly=true 时额外合并 write/edit/apply_patch）",
         },
         waitSeconds: {
           type: "number",

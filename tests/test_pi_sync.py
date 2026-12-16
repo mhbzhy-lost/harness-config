@@ -18,7 +18,7 @@ class PiSyncTest(unittest.TestCase):
         ext_root = ROOT / "pi/extensions"
         self.assertTrue(ext_root.is_dir())
         dirs = sorted(p for p in ext_root.iterdir() if p.is_dir())
-        self.assertGreaterEqual(len(dirs), 14)
+        self.assertGreaterEqual(len(dirs), 15)
         for ext_dir in dirs:
             entry = ext_dir / f"{ext_dir.name}.ts"
             self.assertTrue(
@@ -286,7 +286,8 @@ class PiSyncTest(unittest.TestCase):
             self.assertLess(dcp_idx, subagents_idx)
             self.assertLess(subagents_idx, compact_idx)
             self.assertIn(str(ROOT / "pi/extensions/agent-plugins/agent-plugins.ts"), exts)
-            self.assertEqual(len(exts), 1 + 14)
+            self.assertIn(str(ROOT / "pi/extensions/apply-patch/apply-patch.ts"), exts)
+            self.assertEqual(len(exts), 1 + 15)
             self.assertIn("/custom/local-skills", merged["skills"])
             self.assertIn(str(ROOT / "skills"), merged["skills"])
             self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)

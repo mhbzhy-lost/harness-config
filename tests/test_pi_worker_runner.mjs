@@ -824,6 +824,7 @@ test("test_tier_resolution_reply_switch_and_readonly_concurrency", async () => {
     assert.equal(fastRo.provider, "zai-coding-cn");
     assert.equal(fastRo.model, "glm-5.3-flash");
     assert.equal(fastRo.thinking, "low");
+    assert.deepEqual([...READONLY_EXCLUDE_TOOLS], ["write", "edit", "apply_patch"]);
     for (const tool of READONLY_EXCLUDE_TOOLS) {
       assert.ok(fastRo.excludeTools.includes(tool), `readOnly must exclude ${tool}`);
     }
@@ -1362,6 +1363,7 @@ test("test_build_args_uses_strict_extension_whitelist_and_no_context_files", asy
     assert.ok(dcpSpec, "pi/settings.json 应锁定 pi-dcp 包");
     assert.equal(exts[WORKER_BUILTIN_EXTENSIONS.length], dcpSpec);
     const managed = exts.slice(WORKER_BUILTIN_EXTENSIONS.length + 1, -1);
+    assert.ok(WORKER_MANAGED_EXTENSIONS.includes("apply-patch"), "WORKER_MANAGED_EXTENSIONS 应包含 apply-patch");
     assert.deepEqual(managed, [...WORKER_MANAGED_EXTENSIONS].map((name) =>
       resolve(import.meta.dirname, "../pi/extensions", name, `${name}.ts`)));
     assert.equal(exts.at(-1), WORKER_EXTENSION_PATH);
@@ -1428,7 +1430,8 @@ test("test_resolve_worker_extension_args_with_injected_repo_root_skips_missing",
     assert.ok(!rwArgs.includes(CODEMODE_ONLY_EXTENSION_PATH));
     assert.ok(!rwArgs.includes("builtin:tool-search"));
 
-    // READONLY_APPEND_PROMPT 应说明 codemode only 与 tools.read / tools.bash，且不含 tool_search
+    // READONLY_APPEND_PROMPT 应说明 apply_patch 禁用、codemode only 与 tools.read / tools.bash，且不含 tool_search
+    assert.ok(READONLY_APPEND_PROMPT.includes("apply_patch"));
     assert.ok(READONLY_APPEND_PROMPT.includes("codemode only"));
     assert.ok(READONLY_APPEND_PROMPT.includes("tools.read"));
     assert.ok(READONLY_APPEND_PROMPT.includes("tools.bash"));

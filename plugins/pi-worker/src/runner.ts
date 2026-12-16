@@ -56,15 +56,16 @@ export const DEFAULT_EXCLUDE_TOOLS = [
   "bash_async_status",
   "tool_search",
 ] as const;
-export const READONLY_EXCLUDE_TOOLS = ["write", "edit"] as const;
+export const READONLY_EXCLUDE_TOOLS = ["write", "edit", "apply_patch"] as const;
 export const READONLY_APPEND_PROMPT =
-  "8. 当前为只读模式（readOnly=true）：write 与 edit 工具已禁用，严禁通过 bash 创建、修改或删除项目源码/配置文件（测试或构建命令产生的正常临时产物除外）；且已启用 codemode only 模式（除顶层控制面工具 worker_* / compress 外，读取文件与命令检索均通过 codemode 调用 tools.read / tools.bash 批量执行）。";
+  "8. 当前为只读模式（readOnly=true）：write、edit 与 apply_patch 工具已禁用，严禁通过 bash 创建、修改或删除项目源码/配置文件（测试或构建命令产生的正常临时产物除外）；且已启用 codemode only 模式（除顶层控制面工具 worker_* / compress 外，读取文件与命令检索均通过 codemode 调用 tools.read / tools.bash 批量执行）。";
 
 /** 子进程允许加载的 Pi 内置扩展白名单（不含 llama.cpp 与 tool-search） */
 export const WORKER_BUILTIN_EXTENSIONS = ["builtin:mcp", "builtin:codemode"] as const;
 /** 子进程允许加载的仓内受管扩展白名单（严格排除纯交互/TUI 扩展） */
 export const WORKER_MANAGED_EXTENSIONS = [
   "agent-plugins",
+  "apply-patch",
   "bash-cwd",
   "endpoint-fallback",
   "network-recovery",
