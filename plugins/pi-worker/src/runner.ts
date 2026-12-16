@@ -2,23 +2,14 @@ import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  accessSync,
   chmodSync,
-  constants,
   createWriteStream,
-  existsSync,
   readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
   unlinkSync,
 } from "node:fs";
 import type { WriteStream } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import {
-  PROTOCOL_APPEND_PROMPT,
   appendSteerEntry,
   createLineSplitter,
   extractAssistantMessage,
@@ -47,152 +38,34 @@ import type {
 } from "./store.ts";
 import { appendSteerEvent, createEventFormatter } from "./stream.ts";
 import type { FormattedStreamEvent } from "./stream.ts";
+import {
+  buildWorkerChildEnv,
+  buildWorkerExcludeTools,
+  buildWorkerLaunchArgs,
+  resolvePiBinary,
+  validateWorkerCwd,
+} from "./launch-spec.ts";
 
 export const MAX_WAIT_SECONDS = 30;
-export const DEFAULT_EXCLUDE_TOOLS = [
-  "ask_question",
-  "ask_user_question",
-  "bash_async",
-  "bash_async_status",
-  "tool_search",
-] as const;
-export const READONLY_EXCLUDE_TOOLS = ["write", "edit", "apply_patch"] as const;
-export const READONLY_APPEND_PROMPT =
-  "8. 当前为只读模式（readOnly=true）：write、edit 与 apply_patch 工具已禁用，严禁通过 bash 创建、修改或删除项目源码/配置文件（测试或构建命令产生的正常临时产物除外）；且已启用 codemode only 模式（除顶层控制面工具 worker_* / compress 外，读取文件与命令检索均通过 codemode 调用 tools.read / tools.bash 批量执行）。";
-
-/** 子进程允许加载的 Pi 内置扩展白名单（不含 llama.cpp 与 tool-search） */
-export const WORKER_BUILTIN_EXTENSIONS = ["builtin:mcp", "builtin:codemode"] as const;
-/** 子进程允许加载的仓内受管扩展白名单（严格排除纯交互/TUI 扩展） */
-export const WORKER_MANAGED_EXTENSIONS = [
-  "agent-plugins",
-  "apply-patch",
-  "bash-cwd",
-  "endpoint-fallback",
-  "network-recovery",
-  "cliproxyapi",
-  "security-gates",
-  "tool-timing",
-] as const;
-const WORKER_DCP_PACKAGE_NAME = "pi-dcp";
-
-export const WORKER_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "worker-ext.ts");
-export const CODEMODE_ON_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "codemode-on-ext.ts");
-export const CODEMODE_ONLY_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "codemode-only-ext.ts");
-
-/** 从 `pi/settings.json` 的 `packages` 中查找 pi-dcp 锁版条目（单一事实源） */
-function findDcpPackageSpec(repoRoot: string): string | undefined {
-  let settings: unknown;
-  try {
-    settings = JSON.parse(readFileSync(join(repoRoot, "pi", "settings.json"), "utf8"));
-  } catch {
-    return undefined;
-  }
-  const packages = (settings as { packages?: unknown } | null)?.packages;
-  if (!Array.isArray(packages)) return undefined;
-  return packages.find((p): p is string => typeof p === "string" && p.includes(WORKER_DCP_PACKAGE_NAME));
-}
-
-/**
- * 构造子进程扩展参数：`--no-extensions` 关闭自动发现，再按白名单显式 `-e` 注入，
- * 避免本机 settings.json / 交互式包（pi-subagents 等）与纯交互扩展泄漏到无头 worker。
- * 支持通过本机 `config.json` 的 `workerModeExtensions` 声明在 worker 模式下也会被加载的本机扩展名单。
- */
-export function resolveWorkerExtensionArgs(
-  repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../.."),
-  workerModeExtensions: readonly string[] = [],
-  options: { readOnly?: boolean } = {},
-): string[] {
-  const args: string[] = ["--no-extensions"];
-  const added = new Set<string>();
-  const addExt = (spec: string): void => {
-    if (added.has(spec)) return;
-    added.add(spec);
-    args.push("-e", spec);
-  };
-  for (const builtin of WORKER_BUILTIN_EXTENSIONS) {
-    if (builtin === "builtin:codemode") {
-      addExt(options.readOnly === true ? CODEMODE_ONLY_EXTENSION_PATH : CODEMODE_ON_EXTENSION_PATH);
-      continue;
-    }
-    addExt(builtin);
-  }
-  const dcpSpec = findDcpPackageSpec(repoRoot);
-  if (dcpSpec) addExt(dcpSpec);
-  for (const name of WORKER_MANAGED_EXTENSIONS) {
-    const extPath = join(repoRoot, "pi", "extensions", name, `${name}.ts`);
-    if (existsSync(extPath)) addExt(extPath);
-  }
-  for (const rawSpec of workerModeExtensions) {
-    const spec = rawSpec.trim();
-    if (!spec) continue;
-    if (isAbsolute(spec) && !existsSync(spec)) continue;
-    addExt(spec);
-  }
-  addExt(WORKER_EXTENSION_PATH);
-  return args;
-}
-
-/**
- * 发现目标项目自身的上下文文件（`AGENTS.md` 优先，其次 `CLAUDE.md`）：
- * 在 git 仓库内从项目根向下收集到 `cwd`；不在 git 仓库中时仅检查 `cwd` 自身，不向上爬。
- * 明确排除 `agentDir` 下的文件（即 `~/.pi/agent/AGENTS.md` = `pi/GLOBAL.md`），保证全局偏好不泄漏进 worker。
- */
-export function discoverProjectContextFiles(
-  cwd: string,
-  options: { agentDir?: string } = {},
-): string[] {
-  const resolvedCwd = realpathSync(resolve(cwd));
-  const agentDirSource = resolve(
-    options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"),
-  );
-  const agentDir = existsSync(agentDirSource) ? realpathSync(agentDirSource) : agentDirSource;
-  const CONTEXT_FILE_NAMES = ["AGENTS.md", "CLAUDE.md"];
-  const contextFileInDir = (dir: string): string | undefined => {
-    for (const name of CONTEXT_FILE_NAMES) {
-      const candidate = join(dir, name);
-      if (existsSync(candidate)) return candidate;
-    }
-    return undefined;
-  };
-
-  let projectRoot: string | undefined;
-  for (let dir = resolvedCwd; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, ".git"))) {
-      projectRoot = dir;
-      break;
-    }
-    if (dirname(dir) === dir) break;
-  }
-
-  // 从 cwd 向上走到项目根后逆序，得到根 → cwd 的目录序列；不在 git 仓库中时仅 cwd 自身
-  const dirs: string[] = [];
-  if (projectRoot) {
-    for (let dir = resolvedCwd; ; dir = dirname(dir)) {
-      dirs.push(dir);
-      if (dir === projectRoot) break;
-    }
-    dirs.reverse();
-  } else {
-    dirs.push(resolvedCwd);
-  }
-
-  const files: string[] = [];
-  const seenReal = new Set<string>();
-  for (const dir of dirs) {
-    const file = contextFileInDir(dir);
-    if (!file) continue;
-    let realFile: string;
-    try {
-      realFile = realpathSync(file);
-    } catch {
-      continue;
-    }
-    if (dirname(realFile) === agentDir || seenReal.has(realFile)) continue;
-    seenReal.add(realFile);
-    files.push(file);
-  }
-  return files;
-}
+// 启动规格单一事实源（launch-spec.ts）：真实 PiWorkerRunner 与离线 prompt 捕获共用同一套构造器；此处 re-export 保持既有导入兼容
+export {
+  CODEMODE_ON_EXTENSION_PATH,
+  CODEMODE_ONLY_EXTENSION_PATH,
+  DEFAULT_EXCLUDE_TOOLS,
+  READONLY_APPEND_PROMPT,
+  READONLY_EXCLUDE_TOOLS,
+  WORKER_BUILTIN_EXTENSIONS,
+  WORKER_EXTENSION_PATH,
+  WORKER_MANAGED_EXTENSIONS,
+  buildWorkerAppendSystemPrompt,
+  buildWorkerChildEnv,
+  buildWorkerExcludeTools,
+  buildWorkerLaunchArgs,
+  discoverProjectContextFiles,
+  resolvePiBinary,
+  resolveWorkerExtensionArgs,
+  validateWorkerCwd,
+} from "./launch-spec.ts";
 
 /** 任务/会话标题统一截断长度 */
 export const MAX_TITLE_CHARS = 48;
@@ -340,96 +213,12 @@ export function isNestedWorkerEnv(env: NodeJS.ProcessEnv = process.env): boolean
   return (Number.isFinite(depth) && depth >= 1) || env.PI_SUBAGENT_CHILD === "1";
 }
 
-function isLauncherZsh(pathStr: string): boolean {
-  const normalized = pathStr.replace(/\\/g, "/");
-  if (normalized.endsWith("/pi/launcher.zsh")) return true;
-  try {
-    const resolved = realpathSync(pathStr).replace(/\\/g, "/");
-    return resolved.endsWith("/pi/launcher.zsh");
-  } catch {
-    return false;
-  }
-}
-
-function isUsableExecutable(candidate: string): boolean {
-  try {
-    if (isLauncherZsh(candidate)) return false;
-    const info = statSync(candidate);
-    if (!info.isFile()) return false;
-    accessSync(candidate, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function resolvePiBinary(env: NodeJS.ProcessEnv = process.env): string {
-  const candidates: string[] = [];
-  const workerBin = env.PI_WORKER_BIN?.trim();
-  if (workerBin) candidates.push(workerBin);
-  const realBin = env.PI_REAL_BIN?.trim();
-  if (realBin) candidates.push(realBin);
-
-  const pathVar = env.PATH ?? "";
-  for (const dir of pathVar.split(delimiter)) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    candidates.push(join(trimmed, "pi"));
-  }
-
-  const home = env.HOME?.trim() || homedir();
-  candidates.push(
-    "/opt/homebrew/bin/pi",
-    "/usr/local/bin/pi",
-    join(home, ".local", "share", "pitty", "node_modules", ".bin", "pi"),
-  );
-
-  for (const candidate of candidates) {
-    if (isUsableExecutable(candidate)) return candidate;
-  }
-  throw new Error(
-    "未找到可用的 pi 可执行文件（已跳过 pi/launcher.zsh）；请安装 @earendil-works/pi-coding-agent 或设置 PI_WORKER_BIN",
-  );
-}
-
-function validateCwd(cwd: string): string {
-  if (typeof cwd !== "string" || !cwd.trim()) {
-    throw new Error("cwd 不能为空");
-  }
-  if (!isAbsolute(cwd)) {
-    throw new Error(`cwd 必须是绝对路径: ${cwd}`);
-  }
-  let canonical: string;
-  try {
-    canonical = realpathSync(cwd);
-    if (!statSync(canonical).isDirectory()) {
-      throw new Error("不是目录");
-    }
-  } catch {
-    throw new Error(`cwd 不存在或不是目录: ${cwd}`);
-  }
-  return canonical;
-}
-
 function validateWaitSeconds(value: number | undefined): number {
   if (value === undefined) return 0;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_WAIT_SECONDS) {
     throw new Error(`waitSeconds 必须是 0–${MAX_WAIT_SECONDS} 之间的数字`);
   }
   return value;
-}
-
-function mergeExcludeTools(extra?: string[], readOnly = false): string[] {
-  const merged = new Set<string>(DEFAULT_EXCLUDE_TOOLS);
-  if (readOnly) {
-    for (const tool of READONLY_EXCLUDE_TOOLS) merged.add(tool);
-  }
-  if (Array.isArray(extra)) {
-    for (const item of extra) {
-      if (typeof item === "string" && item.trim()) merged.add(item.trim());
-    }
-  }
-  return [...merged];
 }
 
 function collectGitChanges(cwd: string): Promise<string[]> {
@@ -552,90 +341,6 @@ function endStreamWithTimeout(stream: WriteStream, timeoutMs: number): Promise<v
   });
 }
 
-function stripDiagnosticNodeOptions(raw: string | undefined): string | undefined {
-  if (!raw || !raw.trim()) return undefined;
-  const tokens: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (escaped) {
-      current += ch;
-      inToken = true;
-      escaped = false;
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      inToken = true;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else {
-        current += ch;
-      }
-      inToken = true;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      inToken = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inToken = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) {
-        tokens.push(current);
-        current = "";
-        inToken = false;
-      }
-      continue;
-    }
-    current += ch;
-    inToken = true;
-  }
-  if (escaped) current += "\\";
-  if (inToken) tokens.push(current);
-
-  const kept: string[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (
-      tok === "--heapsnapshot-near-heap-limit"
-      || tok === "--diagnostic-dir"
-    ) {
-      // 空格分隔参数形式（如 --diagnostic-dir /tmp/dir）一并跳过其值
-      if (i + 1 < tokens.length && !tokens[i + 1].startsWith("-")) {
-        i += 1;
-      }
-      continue;
-    }
-    if (
-      tok.startsWith("--heapsnapshot-near-heap-limit=")
-      || tok.startsWith("--diagnostic-dir=")
-    ) {
-      continue;
-    }
-    kept.push(/[\s"'\\]/.test(tok) ? `"${tok.replace(/([\\"])/g, "\\$1")}"` : tok);
-  }
-  return kept.length > 0 ? kept.join(" ") : undefined;
-}
-
 export class PiWorkerRunner {
   readonly store: TaskStore;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -669,51 +374,27 @@ export class PiWorkerRunner {
     return resolvePiBinary(this.baseEnv);
   }
 
+  /** 完整 CLI 参数只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源） */
   private buildArgs(record: TaskRecord): string[] {
-    const appendPrompt = record.readOnly
-      ? `${PROTOCOL_APPEND_PROMPT}\n${READONLY_APPEND_PROMPT}`
-      : PROTOCOL_APPEND_PROMPT;
-    const workerModeExtensions = this.store.loadConfig(this.baseEnv).workerModeExtensions;
-    const args: string[] = [
-      "--mode", "json",
-      "--print",
-      "--session-dir", record.sessionDir,
-      "--session-id", record.taskId,
-      ...resolveWorkerExtensionArgs(this.repoRoot, workerModeExtensions, { readOnly: record.readOnly }),
-      "--tools", "+codemode",
-      "--exclude-tools", record.excludeTools.join(","),
-      "--no-prompt-templates",
-      "--no-context-files",
-    ];
-    for (const contextFile of discoverProjectContextFiles(record.cwd)) {
-      args.push("--append-system-prompt", contextFile);
-    }
-    args.push("--append-system-prompt", appendPrompt);
-    if (record.provider) args.push("--provider", record.provider);
-    if (record.model) args.push("--model", record.model);
-    if (record.thinking) args.push("--thinking", record.thinking);
-    return args;
+    return buildWorkerLaunchArgs({
+      cwd: record.cwd,
+      readOnly: record.readOnly,
+      sessionDir: record.sessionDir,
+      sessionId: record.taskId,
+      excludeTools: record.excludeTools,
+      workerModeExtensions: this.store.loadConfig(this.baseEnv).workerModeExtensions,
+      provider: record.provider,
+      model: record.model,
+      thinking: record.thinking,
+    }, { repoRoot: this.repoRoot });
   }
 
+  /** 子进程环境变量只由 launch-spec 的共享构造器产出（与离线 prompt 捕获同一事实源） */
   private buildChildEnv(record: TaskRecord): NodeJS.ProcessEnv {
-    const currentDepth = Number(this.baseEnv.PI_WORKER_DEPTH ?? "0");
-    const nextDepth = Number.isFinite(currentDepth) && currentDepth >= 0 ? currentDepth + 1 : 1;
-    const childEnv: NodeJS.ProcessEnv = {
-      ...this.baseEnv,
-      PI_SUBAGENT_CHILD: "1",
-      PI_WORKER_DEPTH: String(nextDepth),
-      PI_WORKER_OUTCOME_FILE: record.outcomePath,
-      PI_WORKER_STEER_FILE: record.steerPath,
-    };
-    delete childEnv.PI_SESSION_OWNER_ID;
-    delete childEnv.PI_WORKER_AGY;
-    const sanitizedNodeOpts = stripDiagnosticNodeOptions(childEnv.NODE_OPTIONS);
-    if (sanitizedNodeOpts) {
-      childEnv.NODE_OPTIONS = sanitizedNodeOpts;
-    } else {
-      delete childEnv.NODE_OPTIONS;
-    }
-    return childEnv;
+    return buildWorkerChildEnv(this.baseEnv, {
+      outcomeFile: record.outcomePath,
+      steerFile: record.steerPath,
+    });
   }
 
   private launchRound(
@@ -1326,7 +1007,7 @@ export class PiWorkerRunner {
 
   async start(input: StartTaskInput): Promise<TaskRecord> {
     this.assertNotNested();
-    const canonicalCwd = validateCwd(input.cwd);
+    const canonicalCwd = validateWorkerCwd(input.cwd);
     if (typeof input.prompt !== "string" || !input.prompt.trim()) {
       throw new Error("prompt 不能为空");
     }
@@ -1362,7 +1043,7 @@ export class PiWorkerRunner {
     }
     const primaryProfile = modelCandidates[0] ?? {};
     const waitSeconds = validateWaitSeconds(input.waitSeconds);
-    const excludeTools = mergeExcludeTools(input.excludeTools, readOnly);
+    const excludeTools = buildWorkerExcludeTools({ readOnly, extraExcludeTools: input.excludeTools });
 
     const taskId = randomUUID();
     const paths = this.store.allocateTaskPaths(taskId);
@@ -1697,7 +1378,7 @@ export class PiWorkerRunner {
   list(input: ListTasksInput = {}): TaskSummary[] {
     let canonicalCwd: string | undefined;
     if (input.cwd) {
-      canonicalCwd = validateCwd(input.cwd);
+      canonicalCwd = validateWorkerCwd(input.cwd);
     }
     const parentSessionId = input.parentSessionId?.trim() || undefined;
     const limit = input.limit === undefined ? 20 : Math.min(100, Math.max(1, Math.trunc(input.limit)));
