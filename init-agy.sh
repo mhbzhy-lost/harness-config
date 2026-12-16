@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # init-agy.sh — 将仓库中的跨运行时插件、独立 skills 与 AGY 专属配置同步到本机：
 #   1. agy/settings.json 深度合并进 ~/.gemini/antigravity-cli/settings.json（保留本机状态）
-#   2. plugins/* 逐插件软链接进 ~/.gemini/config/plugins/（复用 lib-plugins.sh）
+#   2. plugins/* 逐插件软链接进 ~/.gemini/config/plugins/（复用 lib-plugins.sh）；home-connect / playwright 已下沉
+#      由 pi-worker 的 home-media / browser 角色承载，AGY 默认仅链接核心插件（pi-worker / code-review / deepseek-search），
+#      并幂等移除旧的受管软链
 #   3. 确保 ~/.gemini/config/skills.json 的 entries 含 <仓库根>/skills（保留已有条目）
 #   4. agy/rules/*.md 逐文件软链接进 ~/.gemini/config/rules/（全局规则）
 #   5. agy/agents/*.md 逐文件软链接进 ~/.gemini/config/agents/（自定义 subagent）
@@ -138,8 +140,10 @@ print(f"同步的顶层键: {', '.join(changed) or '（无变更）'}")
 PY
 
 # --- 2. 插件软链接 ---
+# home-connect / playwright 已下沉到 pi-worker（home-media / browser 角色按白名单加载对应技能与 MCP），
+# AGY 主会话默认不链接；link_plugins 会幂等移除指向本仓的旧受管软链，不触碰非受管真实目录或其他软链。
 source "$SCRIPT_DIR/lib-plugins.sh"
-link_plugins "$PLUGINS_SRC" "$PLUGINS_DIR" "$DRY_RUN"
+link_plugins "$PLUGINS_SRC" "$PLUGINS_DIR" "$DRY_RUN" "home-connect" "playwright"
 
 # --- 3. 注册独立 skills 到 ~/.gemini/config/skills.json ---
 AGY_SYNC_DRY_RUN="$DRY_RUN" python3 - "$SKILLS_JSON" "$SKILLS_SRC" <<'PY'
