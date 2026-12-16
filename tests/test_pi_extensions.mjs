@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,6 +84,136 @@ test("security-gates: 拦截 ~/.pi/agent/auth.json 与真实 PI_CODING_AGENT_DIR
       }),
       undefined,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("security-gates: 拦截 apply_patch 敏感路径（含空白变体/Move to/symlink/fail-closed）与 bash 直接调用 apply_patch", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sg-ap-")));
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(root, ".env"), "SECRET=1\n", "utf8");
+  symlinkSync(join(root, ".env"), join(workspace, "safe-link.txt"));
+  try {
+    // 1. 敏感 .env、尾随空白/CR、前导空白、Move to 目标、../ 越界、symlink 穿透、auth.json
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\r\n*** Update File: .env   \r\n@@\r\n-A=1\r\n+A=2\r\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: safe.ts\n  *** Update File: .env\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: safe.txt\n*** Move to: .env.local\n@@\n-a\n+b\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: ../.env\n@@\n-A=1\n+A=2\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: safe-link.txt\n@@\n-A=1\n+A=2\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_ENV_FILE",
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: ~/.pi/agent/auth.json\n@@\n-a\n+b\n*** End Patch" },
+        cwd: workspace,
+      })?.code,
+      "SENSITIVE_AUTH_FILE",
+    );
+
+    // 2. 放行 .env.example 与普通源码文件
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Update File: .env.example\n@@\n-A=1\n+A=2\n*** End Patch" },
+        cwd: workspace,
+      }),
+      undefined,
+    );
+    assert.equal(
+      checkSensitivePath({
+        toolName: "apply_patch",
+        input: { patch: "*** Begin Patch\n*** Add File: src/demo.ts\n+export const x = 1;\n*** End Patch" },
+        cwd: workspace,
+      }),
+      undefined,
+    );
+
+    // 3. fail-closed：非字符串、空字符串、无文件头、空路径头
+    for (const badInput of [
+      {},
+      { patch: 123 },
+      { patch: "   " },
+      { patch: "*** Begin Patch\n*** End Patch" },
+      { patch: "*** Begin Patch\n*** Update File:   \n*** End Patch" },
+    ]) {
+      assert.equal(
+        checkSensitivePath({ toolName: "apply_patch", input: badInput, cwd: workspace })?.code,
+        "SENSITIVE_PATH_UNCERTAIN",
+      );
+    }
+
+    // 4. bash 中直接调用 apply_patch 拦截（覆盖 heredoc / 绝对路径 / 管道 / env / sh -c）
+    for (const cmd of [
+      "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF",
+      "~/.pi/agent/bin/apply_patch",
+      "/Users/demo/.pi/agent/bin/apply_patch",
+      "echo ok | apply_patch",
+      "env apply_patch",
+      'sh -c "apply_patch"',
+    ]) {
+      assert.equal(
+        checkShellPolicy({ command: cmd, cwd: workspace, workspaceRoot: workspace })?.code,
+        "SHELL_APPLY_PATCH_FORBIDDEN",
+        `应拦截 bash 直接调用 apply_patch: ${cmd}`,
+      );
+    }
+
+    // 5. 不误伤普通查询/日志命令
+    for (const safeCmd of [
+      "rg apply_patch pi/",
+      "git log --grep apply_patch -n 3",
+      "echo apply_patch",
+    ]) {
+      assert.equal(
+        checkShellPolicy({ command: safeCmd, cwd: workspace, workspaceRoot: workspace }),
+        undefined,
+        `不应误拦截: ${safeCmd}`,
+      );
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

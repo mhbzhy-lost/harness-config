@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { extractApplyPatchPaths } from "../apply-patch/patch.ts";
 
 const COMMIT_TYPES = new Set(["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]);
 const WRAPPERS = new Set(["sudo", "command", "env"]);
@@ -8,6 +9,15 @@ const MAX_WRAPPER_DEPTH = 8;
 
 function isGitExecutable(value: string | undefined): boolean {
   return value === "git" || value === "git1" || Boolean(value?.endsWith("/git")) || Boolean(value?.endsWith("/git1"));
+}
+
+function isApplyPatchExecutable(value: string | undefined): boolean {
+  return value === "apply_patch" || Boolean(value?.endsWith("/apply_patch"));
+}
+
+function checkApplyPatchCommand(tokens: string[]) {
+  if (!isApplyPatchExecutable(tokens[0])) return undefined;
+  return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
 }
 
 function violation(code: string, reason: string) {
@@ -308,6 +318,8 @@ function checkCommands(command: string, cwd: string, workspaceRoot: string, env:
   }
   const commands = commandContext(command, cwd);
   for (const { tokens, cwd: commandCwd } of commands) {
+    const applyPatchViolation = checkApplyPatchCommand(tokens);
+    if (applyPatchViolation) return applyPatchViolation;
     const rmViolation = checkRm(tokens, commandCwd, workspaceRoot, env);
     if (rmViolation) return rmViolation;
     const gitViolation = checkDestructiveGit(tokens);
@@ -325,14 +337,7 @@ function checkCommands(command: string, cwd: string, workspaceRoot: string, env:
 const SAFE_ENV_SUFFIX = /\.env\.(?:example|sample|template)$/i;
 const SENSITIVE_BASENAME = /^(?:auth|mcp-auth)\.json$/i;
 
-export function checkSensitivePath({ toolName, input, cwd }: { toolName: string; input: any; cwd: string }) {
-  if (!["read", "write", "edit"].includes(toolName)) return undefined;
-  const pathFields = [input?.path, input?.filePath, input?.file_path, input?.filename];
-  if (pathFields.some((value) => value !== undefined && value !== null && typeof value !== "string")) {
-    return violation("SENSITIVE_PATH_UNCERTAIN", "敏感文件工具调用路径参数非法");
-  }
-  const raw = pathFields.find((value): value is string => typeof value === "string" && value.trim() !== "");
-  if (!raw) return violation("SENSITIVE_PATH_UNCERTAIN", "敏感文件工具调用缺少可信路径");
+function checkSingleSensitivePath(raw: string, cwd: string) {
   const expanded = expandTilde(raw);
   const path = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
   const candidate = canonicalCandidate(path);
@@ -346,6 +351,31 @@ export function checkSensitivePath({ toolName, input, cwd }: { toolName: string;
     return violation("SENSITIVE_AUTH_FILE", "禁止 Agent 访问认证凭据文件");
   }
   return undefined;
+}
+
+export function checkSensitivePath({ toolName, input, cwd }: { toolName: string; input: any; cwd: string }) {
+  if (toolName === "apply_patch") {
+    if (typeof input?.patch !== "string" || input.patch.trim() === "") {
+      return violation("SENSITIVE_PATH_UNCERTAIN", "apply_patch 缺少有效的补丁文本");
+    }
+    const { paths, hasEmptyPath } = extractApplyPatchPaths(input.patch);
+    if (hasEmptyPath || paths.length === 0) {
+      return violation("SENSITIVE_PATH_UNCERTAIN", "apply_patch 补丁包含空路径或缺少可信目标路径");
+    }
+    for (const raw of paths) {
+      const hit = checkSingleSensitivePath(raw, cwd);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (!["read", "write", "edit"].includes(toolName)) return undefined;
+  const pathFields = [input?.path, input?.filePath, input?.file_path, input?.filename];
+  if (pathFields.some((value) => value !== undefined && value !== null && typeof value !== "string")) {
+    return violation("SENSITIVE_PATH_UNCERTAIN", "敏感文件工具调用路径参数非法");
+  }
+  const raw = pathFields.find((value): value is string => typeof value === "string" && value.trim() !== "");
+  if (!raw) return violation("SENSITIVE_PATH_UNCERTAIN", "敏感文件工具调用缺少可信路径");
+  return checkSingleSensitivePath(raw, cwd);
 }
 
 export function checkShellPolicy({ command, cwd, workspaceRoot, env = {} }: { command: string; cwd: string; workspaceRoot: string; env?: Record<string, string | undefined> }) {
