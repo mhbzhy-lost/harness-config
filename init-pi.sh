@@ -9,7 +9,7 @@
 #   4. plugins/* 逐插件软链接进 ~/.agents/plugins/（复用 lib-plugins.sh）
 #   5. pi/shell.zsh 注册 source 进 ~/.zshrc（标记块，幂等；接入 session-owner launcher）
 #   6. 探测本机 @earendil-works/pi-coding-agent 包路径，软链接 docs/examples/schemas/README.md 到 .agents/skills/pi-docs/
-#   7. 复制 pi/bin/apply_patch 到 ~/.pi/agent/bin/apply_patch（fd/rg 由 Pi 原生管理）
+#   7. 幂等清理旧版遗留的 ~/.pi/agent/bin/apply_patch（apply_patch 已改为纯 TS 扩展，fd/rg 由 Pi 原生管理）
 # 模型/提供商/认证/密钥均为 per-machine 配置，不在同步范围。
 set -euo pipefail
 
@@ -18,7 +18,6 @@ TEMPLATE="$SCRIPT_DIR/pi/settings.json"
 KEYBINDINGS_SRC="$SCRIPT_DIR/pi/keybindings.json"
 GLOBAL_MD_SRC="$SCRIPT_DIR/pi/GLOBAL.md"
 SHELL_SNIPPET="$SCRIPT_DIR/pi/shell.zsh"
-APPLY_PATCH_SRC="$SCRIPT_DIR/pi/bin/apply_patch"
 EXTENSIONS_SRC="$SCRIPT_DIR/pi/extensions"
 SKILLS_SRC="$SCRIPT_DIR/skills"
 PLUGINS_SRC="$SCRIPT_DIR/plugins"
@@ -78,7 +77,6 @@ command -v python3 >/dev/null 2>&1 || die "需要 python3"
 [[ -f "$KEYBINDINGS_SRC" ]] || die "找不到 Pi 快捷键模板: $KEYBINDINGS_SRC"
 [[ -f "$GLOBAL_MD_SRC" ]] || die "找不到 Pi 全局指令文件: $GLOBAL_MD_SRC"
 [[ -f "$SHELL_SNIPPET" ]] || die "找不到 Pi shell 片段: $SHELL_SNIPPET"
-[[ -f "$APPLY_PATCH_SRC" ]] || die "找不到 apply_patch 工具: $APPLY_PATCH_SRC"
 [[ -f "$VERSION_LOCK_SRC" ]] || die "找不到 Pi 版本锁定文件: $VERSION_LOCK_SRC"
 [[ -f "$DETECT_PI_PKG" ]] || die "找不到 Pi 包探测脚本: $DETECT_PI_PKG"
 
@@ -544,18 +542,17 @@ else
   echo "提示: 未找到本机 @earendil-works/pi-coding-agent 包，跳过 ${PI_DOCS_SKILL_TARGET} 文档软链（安装 pi 后重跑 ./init-pi.sh 或传 PI_PACKAGE_DIR=<包目录> 即可）"
 fi
 
-# --- 7. 复制 pi/bin/apply_patch → ~/.pi/agent/bin/apply_patch ---
-if [[ -f "$APPLY_PATCH_TARGET" && ! -L "$APPLY_PATCH_TARGET" ]] && cmp -s "$APPLY_PATCH_SRC" "$APPLY_PATCH_TARGET" && [[ -x "$APPLY_PATCH_TARGET" ]]; then
-  echo "Pi 工具 apply_patch：已是最新，无需复制"
-elif [[ "$DRY_RUN" == 1 ]]; then
-  echo "[dry-run] Pi 工具 apply_patch：复制到 $APPLY_PATCH_TARGET"
-else
-  mkdir -p "$(dirname "$APPLY_PATCH_TARGET")"
-  tmp_bin="${APPLY_PATCH_TARGET}.tmp.$$"
-  cp "$APPLY_PATCH_SRC" "$tmp_bin"
-  chmod 0755 "$tmp_bin"
-  mv -f "$tmp_bin" "$APPLY_PATCH_TARGET"
-  echo "Pi 工具 apply_patch：已复制到 $APPLY_PATCH_TARGET"
+# --- 7. 幂等清理旧版遗留的 ~/.pi/agent/bin/apply_patch（仅清理普通文件，保留用户自定义软链/目录） ---
+# apply_patch 已由 pi/extensions/apply-patch 以纯 TS 实现，不再依赖任何二进制。
+if [[ -L "$APPLY_PATCH_TARGET" || -d "$APPLY_PATCH_TARGET" ]]; then
+  echo "警告: $APPLY_PATCH_TARGET 不是受管遗留普通文件，跳过清理（请手动处理）" >&2
+elif [[ -f "$APPLY_PATCH_TARGET" ]]; then
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry-run] 清理遗留 Pi 工具 apply_patch：$APPLY_PATCH_TARGET"
+  else
+    rm -f "$APPLY_PATCH_TARGET"
+    echo "已清理遗留 Pi 工具 apply_patch：$APPLY_PATCH_TARGET"
+  fi
 fi
 
 if [[ "$DRY_RUN" == 1 ]]; then

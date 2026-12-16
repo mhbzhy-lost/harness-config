@@ -37,7 +37,7 @@ function checkApplyPatchCommand(tokens: string[]) {
       continue;
     }
     if (isApplyPatchExecutable(raw)) {
-      return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+      return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch，请改用一等 apply_patch 工具");
     }
     const base = raw.replace(/^[({]+/, "").split("/").pop();
     if (!base || !APPLY_PATCH_WRAPPERS.has(base)) break;
@@ -57,7 +57,7 @@ function checkApplyPatchCommand(tokens: string[]) {
     }
   }
   if (index < tokens.length && isApplyPatchExecutable(tokens[index])) {
-    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch，请改用一等 apply_patch 工具");
   }
   return undefined;
 }
@@ -390,7 +390,7 @@ function checkCommands(command: string, cwd: string, workspaceRoot: string, env:
     return violation("SHELL_WRAPPER_DEPTH_EXCEEDED", "嵌套 shell 包装层数超过安全上限");
   }
   if (APPLY_PATCH_SUBSHELL_RE.test(command)) {
-    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch 二进制，请改用一等 apply_patch 工具");
+    return violation("SHELL_APPLY_PATCH_FORBIDDEN", "禁止在 bash 中直接调用 apply_patch，请改用一等 apply_patch 工具");
   }
   const commands = commandContext(command, cwd);
   for (const { tokens, cwd: commandCwd } of commands) {

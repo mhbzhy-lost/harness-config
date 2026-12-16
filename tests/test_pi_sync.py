@@ -26,10 +26,11 @@ class PiSyncTest(unittest.TestCase):
                 msg=f"扩展 {ext_dir.name} 缺少与扩展名一致的入口文件: {entry}",
             )
 
-    def test_pi_bin_tools_exist_and_are_executable(self) -> None:
-        path = ROOT / "pi/bin/apply_patch"
-        self.assertTrue(path.is_file(), msg=f"缺少 bin 工具: {path}")
-        self.assertTrue(os.access(path, os.X_OK), msg=f"bin 工具缺少执行权限: {path}")
+    def test_pi_bin_no_longer_ships_managed_binaries(self) -> None:
+        self.assertFalse(
+            (ROOT / "pi/bin/apply_patch").exists(),
+            msg="apply_patch 已改为纯 TS 扩展实现，仓内不再维护二进制",
+        )
         for removed in ("fd", "rg"):
             self.assertFalse((ROOT / "pi/bin" / removed).exists(), msg=f"仓内不再维护 {removed}，由 Pi 原生管理")
 
@@ -218,6 +219,11 @@ class PiSyncTest(unittest.TestCase):
             plugins_dir.mkdir(parents=True)
             # 预置遗留 pi-worker 受管软链，验证 init-pi.sh 会幂等清理
             (plugins_dir / "pi-worker").symlink_to(ROOT / "plugins/pi-worker")
+            # 预置旧版复制出的遗留 apply_patch 普通文件，验证 init-pi.sh 会 dry-run 预览并幂等清理
+            legacy_bin = agent_dir / "bin/apply_patch"
+            legacy_bin.parent.mkdir(parents=True, exist_ok=True)
+            legacy_bin.write_text("#!/bin/sh\necho legacy\n", encoding="utf-8")
+            legacy_bin.chmod(0o755)
             shell_rc = Path(tmp) / ".zshrc"
             shell_rc.write_text("# existing zshrc\n", encoding="utf-8")
 
@@ -246,6 +252,13 @@ class PiSyncTest(unittest.TestCase):
             env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
             env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
             env["PI_SKIP_INSTALL"] = "1"
+
+            # 0. --dry-run 仅预览清理，不删除遗留二进制
+            dry = self._run_init_pi(env, "--dry-run")
+            self.assertEqual(dry.returncode, 0, msg=f"stdout:\n{dry.stdout}\nstderr:\n{dry.stderr}")
+            self.assertIn("[dry-run] 清理遗留 Pi 工具 apply_patch：", dry.stdout)
+            self.assertNotIn("已清理遗留 Pi 工具 apply_patch", dry.stdout)
+            self.assertTrue(legacy_bin.is_file(), msg="--dry-run 不得删除遗留二进制")
 
             first = subprocess.run(
                 ["bash", str(ROOT / "init-pi.sh")],
@@ -302,12 +315,9 @@ class PiSyncTest(unittest.TestCase):
             self.assertTrue(global_md_link.is_symlink())
             self.assertEqual(global_md_link.resolve(), (ROOT / "pi/GLOBAL.md").resolve())
 
-            # 2.5 apply_patch 复制到 $PI_AGENT_DIR/bin/apply_patch 且可执行
-            copied_bin = agent_dir / "bin/apply_patch"
-            self.assertTrue(copied_bin.is_file())
-            self.assertFalse(copied_bin.is_symlink())
-            self.assertTrue(os.access(copied_bin, os.X_OK))
-            self.assertEqual(copied_bin.read_bytes(), (ROOT / "pi/bin/apply_patch").read_bytes())
+            # 2.5 apply_patch 已改为纯 TS 扩展：不再复制二进制，仅幂等清理旧版遗留副本
+            self.assertIn("已清理遗留 Pi 工具 apply_patch：", first.stdout)
+            self.assertFalse(legacy_bin.exists(), msg="遗留 apply_patch 二进制应被清理")
 
             # 3. 插件软链（排除 pi-worker 且清理遗留受管软链）
             for name in ("code-review", "deepseek-search", "home-connect", "playwright"):
@@ -338,7 +348,48 @@ class PiSyncTest(unittest.TestCase):
             self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8")), merged)
             self.assertEqual(len(list(agent_dir.glob("settings.json.bak.*"))), 1)
             self.assertEqual(shell_rc.read_text(encoding="utf-8"), rc_text)
-            self.assertIn("apply_patch：已是最新，无需复制", second.stdout)
+            self.assertNotIn("清理遗留 Pi 工具 apply_patch", second.stdout, msg="二次运行不得重复清理")
+            self.assertFalse(legacy_bin.exists())
+
+    def test_init_pi_keeps_user_managed_apply_patch_symlink_and_directory(self) -> None:
+        """遗留清理只针对受管普通文件：用户自建的软链 / 目录仅告警并保留。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp) / "pi-agent"
+            target = agent_dir / "bin/apply_patch"
+            target.parent.mkdir(parents=True)
+            user_script = Path(tmp) / "user-apply_patch"
+            user_script.write_text("#!/bin/sh\necho user\n", encoding="utf-8")
+            target.symlink_to(user_script)
+
+            env = os.environ.copy()
+            env["PI_AGENT_DIR"] = str(agent_dir)
+            env["PI_PLUGINS_DIR"] = str(Path(tmp) / "plugins")
+            env["PI_SHELL_RC"] = str(Path(tmp) / ".zshrc")
+            env["PI_DOCS_SKILL_DIR"] = str(Path(tmp) / "pi-docs")
+            env["PI_PACKAGE_DIR"] = str(Path(tmp) / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
+
+            # 1. 用户软链：保留并告警
+            res = self._run_init_pi(env)
+            self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            self.assertTrue(target.is_symlink(), msg="用户自建软链不得被删除")
+            self.assertEqual(target.resolve(), user_script.resolve())
+            self.assertIn("不是受管遗留普通文件，跳过清理", res.stderr)
+            self.assertNotIn("已清理遗留 Pi 工具 apply_patch", res.stdout)
+
+            # 2. 用户目录：保留并告警（--dry-run 与实际运行均不触碰）
+            target.unlink()
+            target.mkdir()
+            (target / "keep.txt").write_text("keep\n", encoding="utf-8")
+            dry = self._run_init_pi(env, "--dry-run")
+            self.assertEqual(dry.returncode, 0, msg=f"stdout:\n{dry.stdout}\nstderr:\n{dry.stderr}")
+            self.assertIn("不是受管遗留普通文件，跳过清理", dry.stderr)
+            self.assertTrue((target / "keep.txt").is_file())
+            res2 = self._run_init_pi(env)
+            self.assertEqual(res2.returncode, 0, msg=f"stdout:\n{res2.stdout}\nstderr:\n{res2.stderr}")
+            self.assertTrue(target.is_dir(), msg="用户自建目录不得被删除")
+            self.assertTrue((target / "keep.txt").is_file())
+            self.assertIn("不是受管遗留普通文件，跳过清理", res2.stderr)
 
     def test_init_pi_skips_regular_keybindings_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
