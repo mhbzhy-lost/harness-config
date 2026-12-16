@@ -22,12 +22,11 @@ import {
   PROMPT_CAPTURE_OUT_ENV,
   buildPromptCaptureOverrideArgs,
   buildWorkerChildEnv,
-  buildWorkerLaunchPlan,
+  buildWorkerLaunchArgs,
   resolvePiBinary,
   validateWorkerCwd,
 } from "./launch-spec.ts";
 import type { PromptCaptureRecord, PromptCaptureSystemMessage } from "./prompt-capture-ext.ts";
-import { resolveWorkerProfile } from "./profiles.ts";
 import { TaskStore, resolveStateDir } from "./store.ts";
 
 export type CapturePiPromptMode = "worker" | "worker-readonly" | "interactive";
@@ -60,10 +59,6 @@ export interface CapturePiPromptOptions {
   env?: NodeJS.ProcessEnv;
   /** 覆盖仓根路径（仅测试注入） */
   repoRoot?: string;
-  /** 角色 profile 名（仅 worker / worker-readonly；缺省 coding，经本机 config.json 解析） */
-  profile?: string;
-  /** 逃生口：在角色技能面之后按名或路径追加的技能（仅 worker / worker-readonly） */
-  extraSkills?: readonly string[];
 }
 
 export interface CapturedPiPromptSection {
@@ -95,14 +90,10 @@ export interface CapturedPiPromptStats {
   totalToolSchemaBytes: number;
   /** 按 name + description + parameters 序列化后估算 */
   estimatedToolsTokens: number;
-  /** 经 `--skill` 显式传入的技能数（角色技能面 + extraSkills，realpath 去重后；原生发现模式下仅 extraSkills） */
-  skillCount: number;
 }
 
 export interface CapturedPiPrompt {
   mode: CapturePiPromptMode;
-  /** 本次捕获实际使用的角色（worker 形态缺省 coding；interactive 为 ""） */
-  profile: string;
   cwd: string;
   durationMs: number;
   /** 实际传给 pi 的完整参数（共享 worker 启动参数 + 捕获覆盖参数） */
@@ -115,8 +106,6 @@ export interface CapturedPiPrompt {
   systemMessages: PromptCaptureSystemMessage[];
   /** 顶层可见工具（发往模型的最终工具清单） */
   tools: CapturedPiPromptTool[];
-  /** 解析不到的技能（角色白名单 / extraSkills 条目）；interactive 恒为空，历史结果可能缺省 */
-  missingSkills?: string[];
   stats: CapturedPiPromptStats;
 }
 
@@ -129,15 +118,11 @@ export interface CaptureTempPaths {
 
 export interface CaptureLaunchPlan {
   mode: CapturePiPromptMode;
-  /** 已解析的角色名（interactive 为 ""） */
-  profile: string;
   cwd: string;
   piBinary: string;
   args: string[];
   env: NodeJS.ProcessEnv;
   paths: CaptureTempPaths;
-  /** 本次解析不到的技能（worker / worker-readonly 与 runner 同源；interactive 恒为空） */
-  missingSkills: string[];
 }
 
 /** 估算 token 数：与 Pi 内置 estimateTokens 相同的启发式（字符数 / 4 向上取整） */
@@ -213,15 +198,9 @@ export function buildCaptureLaunchPlan(
   const piBinary = options.piBinary ?? resolvePiBinary(baseEnv);
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const overrideArgs = buildPromptCaptureOverrideArgs({ userPrompt });
-  // profile / 非空 extraSkills 仅适用于 worker 形态；空数组是 CLI 未传 --extra-skill 时的缺省，不视为显式指定
-  if (mode === "interactive" && (options.profile !== undefined || (options.extraSkills?.length ?? 0) > 0)) {
-    throw new Error("profile / extraSkills 仅适用于 worker / worker-readonly 模式");
-  }
 
   let args: string[];
   let env: NodeJS.ProcessEnv;
-  let profile = "";
-  let missingSkills: string[] = [];
   if (mode === "interactive") {
     // 对齐 pi/launcher.zsh：--print + 交互式锁版包 -e 注入；--no-mcp 关闭内置 MCP
     args = [
@@ -232,50 +211,19 @@ export function buildCaptureLaunchPlan(
     ];
     env = { ...baseEnv };
   } else {
-    // 角色经本机 config.json 解析（与 PiWorkerRunner 同源）；worker-readonly 显式叠加只读，否则取角色 defaultReadOnly
-    const { profiles, workerModeExtensions } = new TaskStore(resolveStateDir(baseEnv)).loadConfig(baseEnv);
-    const resolvedProfile = resolveWorkerProfile(options.profile, profiles);
-    profile = resolvedProfile.name;
-    const readOnly = mode === "worker-readonly" || resolvedProfile.defaultReadOnly === true;
-    const launch = buildWorkerLaunchPlan(
-      {
-        cwd, readOnly, noSession: true, includeMcp, workerModeExtensions, excludeTools: options.extraExcludeTools,
-        profile: resolvedProfile, extraSkills: normalizeExtraSkills(options.extraSkills),
-      },
-      { repoRoot, env: baseEnv },
-    );
-    args = [...launch.args, ...overrideArgs];
-    missingSkills = [...launch.skillPlan.missingSkills];
-    env = buildWorkerChildEnv(baseEnv, {
-      outcomeFile: paths.outcomeFile,
-      steerFile: paths.steerFile,
-      profile: resolvedProfile,
-    });
+    const readOnly = mode === "worker-readonly";
+    const workerModeExtensions = new TaskStore(resolveStateDir(baseEnv)).loadConfig(baseEnv).workerModeExtensions;
+    args = [
+      ...buildWorkerLaunchArgs(
+        { cwd, readOnly, noSession: true, includeMcp, workerModeExtensions, excludeTools: options.extraExcludeTools },
+        { repoRoot },
+      ),
+      ...overrideArgs,
+    ];
+    env = buildWorkerChildEnv(baseEnv, { outcomeFile: paths.outcomeFile, steerFile: paths.steerFile });
   }
   env[PROMPT_CAPTURE_OUT_ENV] = paths.captureOutFile;
-  return { mode, profile, cwd, piBinary, args, env, paths, missingSkills };
-}
-
-/** 校验并规范化 extraSkills（允许 undefined / 空数组；元素必须是非空字符串，去重保序） */
-function normalizeExtraSkills(value: unknown): string[] {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new Error("extraSkills 必须是字符串数组");
-  const result: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string" || !item.trim()) throw new Error("extraSkills 必须是字符串数组");
-    const trimmed = item.trim();
-    if (!result.includes(trimmed)) result.push(trimmed);
-  }
-  return result;
-}
-
-/** 统计 argv 中某个可重复选项的出现次数（如 --skill） */
-function countOptionValues(argv: readonly string[], flag: string): number {
-  let count = 0;
-  for (let index = 0; index < argv.length; index += 1) {
-    if (argv[index] === flag) count += 1;
-  }
-  return count;
+  return { mode, cwd, piBinary, args, env, paths };
 }
 
 function createCollector(): { push: (chunk: string) => void; text: () => string } {
@@ -508,7 +456,6 @@ function buildCapturedPiPrompt(
   const systemPrompt = record.systemPrompt;
   return {
     mode: plan.mode,
-    profile: plan.profile,
     cwd: plan.cwd,
     durationMs,
     args: plan.args,
@@ -518,7 +465,6 @@ function buildCapturedPiPrompt(
     sections: deriveCapturedSections(record),
     systemMessages: Array.isArray(record.systemMessages) ? record.systemMessages : [],
     tools,
-    missingSkills: [...plan.missingSkills],
     stats: {
       systemPromptChars: systemPrompt.length,
       systemPromptBytes: Buffer.byteLength(systemPrompt, "utf8"),
@@ -530,7 +476,6 @@ function buildCapturedPiPrompt(
         (sum, tool) => sum + estimateTokens(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters })),
         0,
       ),
-      skillCount: countOptionValues(plan.args, "--skill"),
     },
   };
 }

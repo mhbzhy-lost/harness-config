@@ -48,21 +48,5 @@
         "thinking": "high"
       }
     ]
-  },
-  "profiles": {
-    "coding": {
-      "excludeSkills": ["example-noisy-skill"]
-    },
-    "example-specialist": {
-      "description": "示例自定义角色：仅加载指定技能与 MCP，按本机需要改名与调整（机器专属技能建议放在 ~/.agents/role-skills）",
-      "skills": ["example-skill-a", "example-skill-b"],
-      "skillRoots": ["~/.agents/role-skills"],
-      "excludeSkills": [],
-      "includeProjectSkills": true,
-      "mcpServers": ["example-plugin__example-server"],
-      "defaultTier": "heavy",
-      "defaultReadOnly": true,
-      "appendPrompt": "示例：只处理某一领域的任务，输出结论前先核对证据，不改动其他代码。"
-    }
   }
 }

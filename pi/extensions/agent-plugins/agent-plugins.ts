@@ -3,8 +3,7 @@
  *
  * 发现与校验在 `manifest.ts`，`mcp.json` 解析在 `mcp-config.ts`。
  * MCP server 通过 `pi.registerMcpServer()` 在内存注册，不写任何投影文件；
- * 技能通过 `resources_discover` 提供给 Host（`AGENT_PLUGINS_DISABLE_SKILLS=1` 时关闭广播，
- * 供 pi-worker 这类显式管理技能的宿主使用）。插件按机器安装在
+ * 技能通过 `resources_discover` 提供给 Host。插件按机器安装在
  * `~/.agents/plugins/<plugin>/`（可用 `AGENT_PLUGINS_HOME` 覆盖），不入库。
  */
 
@@ -15,7 +14,7 @@ import { join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { attachDiagnosticReporter, registerPluginMcpServers, shouldRegisterPluginSkills } from "./exposure-policy.ts";
+import { attachDiagnosticReporter, registerPluginMcpServers } from "./exposure-policy.ts";
 import { discoverPlugins } from "./manifest.ts";
 
 export default async function agentPlugins(pi: ExtensionAPI): Promise<void> {
@@ -34,7 +33,7 @@ export default async function agentPlugins(pi: ExtensionAPI): Promise<void> {
 	registerPluginMcpServers(pi, plugins, diagnostics, { env: process.env });
 
 	const skillPaths = plugins.flatMap((plugin) => plugin.skills);
-	if (shouldRegisterPluginSkills(process.env) && skillPaths.length > 0) {
+	if (skillPaths.length > 0) {
 		pi.on("resources_discover", () => ({ skillPaths }));
 	}
 

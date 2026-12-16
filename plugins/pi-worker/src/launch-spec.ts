@@ -20,8 +20,6 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_APPEND_PROMPT } from "./protocol.ts";
-import { resolveProfileSkillPlan } from "./profiles.ts";
-import type { ProfileSkillPlan, ResolvedWorkerProfile } from "./profiles.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 /** 仓根路径（由本文件位置推导；测试可经 repoRoot 选项覆盖） */
@@ -162,24 +160,11 @@ export function buildWorkerExcludeTools(
   return [...merged];
 }
 
-/** 最后一条 `--append-system-prompt`：worker 协议 prompt，只读模式再追加只读约束，最后追加角色 appendPrompt */
-export function buildWorkerAppendSystemPrompt(
-  options: { readOnly?: boolean; appendPrompt?: string } = {},
-): string {
-  const parts = [PROTOCOL_APPEND_PROMPT];
-  if (options.readOnly) parts.push(READONLY_APPEND_PROMPT);
-  const appendPrompt = options.appendPrompt?.trim();
-  if (appendPrompt) parts.push(appendPrompt);
-  return parts.join("\n");
-}
-
-/**
- * 是否关闭 agent-plugins 的技能广播（`AGENT_PLUGINS_DISABLE_SKILLS=1`）：
- * 仅当角色关闭原生发现（白名单或 denylist）时才需要，此时技能全部经 `--skill` 显式传入。
- */
-export function shouldDisablePluginSkills(profile: ResolvedWorkerProfile | undefined): boolean {
-  if (!profile) return false;
-  return profile.skills !== "all" || profile.excludeSkills.length > 0;
+/** 最后一条 `--append-system-prompt`：worker 协议 prompt，只读模式再追加只读约束 */
+export function buildWorkerAppendSystemPrompt(options: { readOnly?: boolean } = {}): string {
+  return options.readOnly
+    ? `${PROTOCOL_APPEND_PROMPT}\n${READONLY_APPEND_PROMPT}`
+    : PROTOCOL_APPEND_PROMPT;
 }
 
 /** 从 `pi/settings.json` 的 `packages` 中查找 pi-dcp 锁版条目（单一事实源） */
@@ -324,14 +309,8 @@ export interface WorkerLaunchSpec {
   provider?: string;
   model?: string;
   thinking?: string;
-  /** 是否加载 `builtin:mcp`（默认 true，完整态）；false 便于纯本地快速调试。角色 `mcpServers: []` 时强制为 false */
+  /** 是否加载 `builtin:mcp`（默认 true，完整态）；false 便于纯本地快速调试 */
   includeMcp?: boolean;
-  /** 已解析的角色（调用方经 resolveWorkerProfile 得到）；未传时不过滤技能，保持 Pi 原生发现 */
-  profile?: ResolvedWorkerProfile;
-  /** 逃生口：在角色技能面之后按名或路径追加的技能（full 等原生发现模式下仅追加这些） */
-  extraSkills?: readonly string[];
-  /** 调用方已解析的角色技能面（如 runner 在锁前经 resolveWorkerSkillPlan 得到）；传入则不再重复扫盘 */
-  skillPlan?: ProfileSkillPlan;
 }
 
 export interface WorkerLaunchOptions {
@@ -339,67 +318,13 @@ export interface WorkerLaunchOptions {
   repoRoot?: string;
   /** 覆盖 agent 目录（仅测试注入；默认 PI_CODING_AGENT_DIR 或 ~/.pi/agent） */
   agentDir?: string;
-  /** 覆盖 HOME（仅测试注入；默认取子进程基础环境的 HOME） */
-  homeDir?: string;
-  /** 覆盖插件目录（仅测试注入；默认取子进程基础环境的 AGENT_PLUGINS_HOME） */
-  pluginsHome?: string;
-  /** 覆盖 settings.json 路径（仅测试注入；默认 <agentDir>/settings.json） */
-  settingsPath?: string;
-  /**
-   * 子进程基础环境（仅测试注入 / 调用方显式传入）：角色的 HOME / PI_CODING_AGENT_DIR / AGENT_PLUGINS_HOME
-   * 等路径锚点以它为准，缺省读 process.env。
-   */
-  env?: NodeJS.ProcessEnv;
-}
-
-/** 完整启动计划：CLI 参数 + 本次解析得到的角色技能面（missingSkills 供调用方透出，避免静默丢弃） */
-export interface WorkerLaunchPlan {
-  args: string[];
-  skillPlan: ProfileSkillPlan;
-}
-
-/** 未传 profile（不过滤）时的空技能面（每次返回新对象，避免共享可变状态） */
-function emptySkillPlan(): ProfileSkillPlan {
-  return { disableDiscovery: false, skillPaths: [], missingSkills: [] };
-}
-
-/**
- * 解析启动规格对应的角色技能面（runner 与离线捕获共用的唯一入口）：未传 profile 时不过滤（空技能面，保持 Pi 原生发现）；
- * spec.skillPlan 已给出时直接复用，保证同一任务只扫盘一次。
- */
-export function resolveWorkerSkillPlan(
-  spec: Pick<WorkerLaunchSpec, "cwd" | "profile" | "extraSkills" | "skillPlan">,
-  options: WorkerLaunchOptions = {},
-): ProfileSkillPlan {
-  if (!spec.profile) return emptySkillPlan();
-  if (spec.skillPlan) return spec.skillPlan;
-  return resolveProfileSkillPlan(spec.profile, spec.cwd, {
-    extraSkills: spec.extraSkills ?? [],
-    repoRoot: options.repoRoot,
-    homeDir: options.homeDir,
-    agentDir: options.agentDir,
-    pluginsHome: options.pluginsHome,
-    settingsPath: options.settingsPath,
-    env: options.env,
-  });
 }
 
 /**
  * 产出 worker 子进程的完整 CLI 参数（参数顺序即协议：最后一个 `-e` 为 worker-ext.ts，
  * 最后一条 `--append-system-prompt` 为 worker 协议 prompt）。
- * 角色技能面经 `--no-skills` + 逐个 `--skill <SKILL.md>` 传入，是 runner 与离线捕获的唯一事实源。
  */
 export function buildWorkerLaunchArgs(spec: WorkerLaunchSpec, options: WorkerLaunchOptions = {}): string[] {
-  return buildWorkerLaunchPlan(spec, options).args;
-}
-
-/**
- * 与 buildWorkerLaunchArgs 同源，额外返回本次解析的技能面（missingSkills 等供调用方透出），
- * 需要 args 与 skillPlan 两者的调用方应使用本函数以避免重复扫盘。
- * 角色 `mcpServers` 为空数组时同时跳过 `builtin:mcp` 并传 `--no-mcp`，彻底阻止内置 MCP 读取用户 / 项目 mcp.json。
- */
-export function buildWorkerLaunchPlan(spec: WorkerLaunchSpec, options: WorkerLaunchOptions = {}): WorkerLaunchPlan {
-  const skillPlan = resolveWorkerSkillPlan(spec, options);
   const args: string[] = ["--mode", "json", "--print"];
   if (spec.noSession) {
     args.push("--no-session");
@@ -409,14 +334,9 @@ export function buildWorkerLaunchPlan(spec: WorkerLaunchSpec, options: WorkerLau
     }
     args.push("--session-dir", spec.sessionDir, "--session-id", spec.sessionId);
   }
-  // 角色 mcpServers 白名单：空数组表示不挂载任何 MCP（含 builtin:mcp）；非数组（"all"）保持调用方语义
-  const mcpAllowlist = spec.profile && Array.isArray(spec.profile.mcpServers) ? spec.profile.mcpServers : undefined;
-  const mcpDisabledByProfile = mcpAllowlist !== undefined && mcpAllowlist.length === 0;
-  const includeMcp = mcpDisabledByProfile ? false : spec.includeMcp;
-  if (mcpDisabledByProfile) args.push("--no-mcp");
   args.push(...resolveWorkerExtensionArgs(options.repoRoot, spec.workerModeExtensions, {
     readOnly: spec.readOnly,
-    includeMcp,
+    includeMcp: spec.includeMcp,
   }));
   args.push(
     "--tools", "+codemode",
@@ -427,21 +347,14 @@ export function buildWorkerLaunchPlan(spec: WorkerLaunchSpec, options: WorkerLau
     "--no-prompt-templates",
     "--no-context-files",
   );
-  if (spec.profile) {
-    if (skillPlan.disableDiscovery) args.push("--no-skills");
-    for (const skillPath of skillPlan.skillPaths) args.push("--skill", skillPath);
-  }
   for (const contextFile of discoverProjectContextFiles(spec.cwd, { agentDir: options.agentDir })) {
     args.push("--append-system-prompt", contextFile);
   }
-  args.push("--append-system-prompt", buildWorkerAppendSystemPrompt({
-    readOnly: spec.readOnly,
-    appendPrompt: spec.profile?.appendPrompt,
-  }));
+  args.push("--append-system-prompt", buildWorkerAppendSystemPrompt({ readOnly: spec.readOnly }));
   if (spec.provider) args.push("--provider", spec.provider);
   if (spec.model) args.push("--model", spec.model);
   if (spec.thinking) args.push("--thinking", spec.thinking);
-  return { args, skillPlan };
+  return args;
 }
 
 /**
@@ -470,58 +383,6 @@ export interface WorkerChildEnvOptions {
    * 避免嵌套调用场景把上层 worker 的真实队列泄漏给子进程。
    */
   steerFile?: string;
-  /** 已解析的角色：决定 AGENT_PLUGINS_MCP_ALLOWLIST（数组白名单才写入）与技能广播开关；未传视为不过滤 */
-  profile?: ResolvedWorkerProfile;
-  /** 显式关闭 agent-plugins 技能广播；缺省按 profile 推导（白名单或 denylist 角色才关闭） */
-  disablePluginSkills?: boolean;
-}
-
-/**
- * 产出 worker 子进程环境变量：在基础环境上标记嵌套层级（PI_SUBAGENT_CHILD=1、PI_WORKER_DEPTH+1）、
- * 指定 outcome / steer 文件，剥离会话归属与 AGY 标记，并剔除 NODE_OPTIONS 中的堆诊断参数
- * （避免经 NODE_OPTIONS 泄漏给下游子进程）。
- *
- * 角色过滤变量按 profile 写入；不过滤时一律删除从宿主继承的 AGENT_PLUGINS_DISABLE_SKILLS /
- * AGENT_PLUGINS_MCP_ALLOWLIST，避免 full 等无过滤角色被宿主（可能本身是受限 worker）污染。
- */
-export function buildWorkerChildEnv(
-  baseEnv: NodeJS.ProcessEnv,
-  options: WorkerChildEnvOptions,
-): NodeJS.ProcessEnv {
-  const currentDepth = Number(baseEnv.PI_WORKER_DEPTH ?? "0");
-  const nextDepth = Number.isFinite(currentDepth) && currentDepth >= 0 ? currentDepth + 1 : 1;
-  const childEnv: NodeJS.ProcessEnv = {
-    ...baseEnv,
-    PI_SUBAGENT_CHILD: "1",
-    PI_WORKER_DEPTH: String(nextDepth),
-    PI_WORKER_OUTCOME_FILE: options.outcomeFile,
-  };
-  if (options.steerFile) {
-    childEnv.PI_WORKER_STEER_FILE = options.steerFile;
-  } else {
-    delete childEnv.PI_WORKER_STEER_FILE;
-  }
-  delete childEnv.PI_SESSION_OWNER_ID;
-  delete childEnv.PI_WORKER_AGY;
-  // 角色过滤：仅在需要时写入，否则删除继承值（绝不把宿主过滤泄漏给无过滤角色）
-  const mcpAllowlist = options.profile && Array.isArray(options.profile.mcpServers) ? options.profile.mcpServers : undefined;
-  if (mcpAllowlist) {
-    childEnv.AGENT_PLUGINS_MCP_ALLOWLIST = JSON.stringify(mcpAllowlist);
-  } else {
-    delete childEnv.AGENT_PLUGINS_MCP_ALLOWLIST;
-  }
-  if (options.disablePluginSkills ?? shouldDisablePluginSkills(options.profile)) {
-    childEnv.AGENT_PLUGINS_DISABLE_SKILLS = "1";
-  } else {
-    delete childEnv.AGENT_PLUGINS_DISABLE_SKILLS;
-  }
-  const sanitizedNodeOpts = stripDiagnosticNodeOptions(childEnv.NODE_OPTIONS);
-  if (sanitizedNodeOpts) {
-    childEnv.NODE_OPTIONS = sanitizedNodeOpts;
-  } else {
-    delete childEnv.NODE_OPTIONS;
-  }
-  return childEnv;
 }
 
 function stripDiagnosticNodeOptions(raw: string | undefined): string | undefined {
@@ -606,4 +467,37 @@ function stripDiagnosticNodeOptions(raw: string | undefined): string | undefined
     kept.push(/[\s"'\\]/.test(tok) ? `"${tok.replace(/([\\"])/g, "\\$1")}"` : tok);
   }
   return kept.length > 0 ? kept.join(" ") : undefined;
+}
+
+/**
+ * 产出 worker 子进程环境变量：在基础环境上标记嵌套层级（PI_SUBAGENT_CHILD=1、PI_WORKER_DEPTH+1）、
+ * 指定 outcome / steer 文件，剥离会话归属与 AGY 标记，并剔除 NODE_OPTIONS 中的堆诊断参数
+ * （避免经 NODE_OPTIONS 泄漏给下游子进程）。
+ */
+export function buildWorkerChildEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: WorkerChildEnvOptions,
+): NodeJS.ProcessEnv {
+  const currentDepth = Number(baseEnv.PI_WORKER_DEPTH ?? "0");
+  const nextDepth = Number.isFinite(currentDepth) && currentDepth >= 0 ? currentDepth + 1 : 1;
+  const childEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    PI_SUBAGENT_CHILD: "1",
+    PI_WORKER_DEPTH: String(nextDepth),
+    PI_WORKER_OUTCOME_FILE: options.outcomeFile,
+  };
+  if (options.steerFile) {
+    childEnv.PI_WORKER_STEER_FILE = options.steerFile;
+  } else {
+    delete childEnv.PI_WORKER_STEER_FILE;
+  }
+  delete childEnv.PI_SESSION_OWNER_ID;
+  delete childEnv.PI_WORKER_AGY;
+  const sanitizedNodeOpts = stripDiagnosticNodeOptions(childEnv.NODE_OPTIONS);
+  if (sanitizedNodeOpts) {
+    childEnv.NODE_OPTIONS = sanitizedNodeOpts;
+  } else {
+    delete childEnv.NODE_OPTIONS;
+  }
+  return childEnv;
 }

@@ -17,7 +17,6 @@ import { dirname, join, resolve } from "node:path";
 import type { StreamEventSummary } from "./protocol.ts";
 import { dedupeModelProfiles } from "./fallback.ts";
 import type { FallbackAttemptRecord, WorkerModelProfile } from "./fallback.ts";
-import { parseConfigProfiles, type WorkerProfileOverride } from "./profiles.ts";
 
 export type { FallbackAttemptRecord, WorkerModelProfile } from "./fallback.ts";
 export type ModelSelectionSource = "explicit" | "tier";
@@ -57,12 +56,6 @@ export interface TaskRecord {
   pidSignature?: string;
   tier?: WorkerTier;
   readOnly?: boolean;
-  /** 启动任务时解析得到的角色名（缺省 coding；历史任务无此字段） */
-  profile?: string;
-  /** 调用方显式追加的技能（名称或路径），参与角色技能面解析 */
-  extraSkills?: string[];
-  /** 启动时解析不到的技能（白名单 / extraSkills 条目）；仅非空时写入，历史记录缺省兼容 */
-  missingSkills?: string[];
   model?: string;
   provider?: string;
   thinking?: string;
@@ -168,8 +161,6 @@ export interface WorkerConfig {
   /** 各已配置档位完整候选链 */
   tierModels: Partial<Record<WorkerTier, WorkerModelProfile[]>>;
   workerModeExtensions: string[];
-  /** config.json `profiles` 字段（角色名 → 覆写字段）；旧版配置缺省为 `{}`，由内置角色兜底 */
-  profiles: Record<string, WorkerProfileOverride>;
 }
 
 const VALID_TIER_SET = new Set<string>(WORKER_TIERS);
@@ -346,7 +337,6 @@ export function loadWorkerConfig(
   let fileDefaultList: WorkerModelProfile[] = [];
   const fileTierLists: Partial<Record<WorkerTier, WorkerModelProfile[]>> = {};
   let fileWorkerModeExtensions: string[] = [];
-  let fileProfiles: Record<string, WorkerProfileOverride> = {};
 
   let raw: string | null = null;
   try {
@@ -398,7 +388,6 @@ export function loadWorkerConfig(
       obj.workerModeExtensions,
       `默认配置文件 (${configPath})`,
     );
-    fileProfiles = parseConfigProfiles(obj.profiles, `默认配置文件 (${configPath}) profiles`, { env });
   }
 
   let resolvedDefaultList = overlayEnvProfileList(fileDefaultList, env, "PI_WORKER_DEFAULT");
@@ -424,7 +413,6 @@ export function loadWorkerConfig(
     tiers: resolvedTiers,
     tierModels: resolvedTierModels,
     workerModeExtensions: fileWorkerModeExtensions,
-    profiles: fileProfiles,
   };
 }
 
@@ -523,10 +511,6 @@ function validateTaskId(taskId: string): string {
     throw new Error(`非法 taskId: ${String(taskId)}`);
   }
   return taskId;
-}
-
-function isNonEmptyStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string" && item.length > 0);
 }
 
 function writeAtomicPrivateJson(targetPath: string, payload: unknown): void {
@@ -929,10 +913,6 @@ export class TaskStore {
       }
       if (!Array.isArray(parsed.executedCommands)) {
         parsed.executedCommands = [];
-      }
-      if (parsed.missingSkills !== undefined && !isNonEmptyStringArray(parsed.missingSkills)) {
-        // 仅非空才保留：历史记录 / 空数组 / 非法形态一律视为缺省
-        delete parsed.missingSkills;
       }
       return parsed;
     } catch {

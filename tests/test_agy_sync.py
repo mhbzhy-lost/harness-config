@@ -966,17 +966,11 @@ class AgySyncTest(unittest.TestCase):
             settings_backups_first = list(settings_path.parent.glob("settings.json.bak.*"))
             self.assertEqual(len(settings_backups_first), 1)
 
-            # 1. 插件链接：AGY 仅链接核心插件；home-connect / playwright 已下沉由 pi-worker 的
-            #    home-media / browser 角色承载，默认不链接
-            for name in ("code-review", "deepseek-search", "pi-worker"):
+            # 1. 插件链接
+            for name in ("code-review", "deepseek-search", "home-connect", "pi-worker", "playwright"):
                 link = config_dir / "plugins" / name
                 self.assertTrue(link.is_symlink(), msg=f"缺少插件软链: {link}")
                 self.assertEqual(link.resolve(), (ROOT / "plugins" / name).resolve())
-            for name in ("home-connect", "playwright"):
-                self.assertFalse(
-                    os.path.lexists(config_dir / "plugins" / name),
-                    msg=f"AGY 不应链接已下沉到 pi-worker 的领域插件: {name}",
-                )
 
             # 2. skills.json 保留旧配置并追加仓内 skills/
             merged = json.loads(skills_json.read_text(encoding="utf-8"))
@@ -1067,80 +1061,6 @@ class AgySyncTest(unittest.TestCase):
             self.assertEqual(len(list(config_dir.glob("hooks.json.bak.*"))), 1)
             self.assertEqual(shell_rc.read_text(encoding="utf-8"), rc_after_first)
             self.assertEqual(len(list(shell_rc.parent.glob(".zshrc.bak.*"))), 1)
-
-    def test_init_agy_excludes_sunken_plugins_and_prunes_stale_managed_links(self) -> None:
-        """AGY 默认不链接已下沉到 pi-worker 的 home-connect / playwright：--dry-run 只报告不移除；
-        正式同步幂等移除指向本仓的旧受管软链，且不触碰非受管的真实目录与其他软链。"""
-        with tempfile.TemporaryDirectory() as tmp:
-            config_dir = Path(tmp) / "agy-config"
-            plugins_dir = config_dir / "plugins"
-            plugins_dir.mkdir(parents=True)
-            settings_path = Path(tmp) / "antigravity-cli" / "settings.json"
-            shell_rc = Path(tmp) / ".zshrc"
-
-            # 旧版 init-agy.sh 遗留的受管软链：home-connect 指向本仓 plugins/（应被移除）
-            os.symlink(ROOT / "plugins" / "home-connect", plugins_dir / "home-connect")
-            # 非受管同名软链：playwright 指向别处（不得被移除）
-            other_target = Path(tmp) / "elsewhere" / "playwright"
-            other_target.mkdir(parents=True)
-            os.symlink(other_target, plugins_dir / "playwright")
-
-            env = os.environ.copy()
-            env["AGY_CONFIG_DIR"] = str(config_dir)
-            env["AGY_SETTINGS_PATH"] = str(settings_path)
-            env["AGY_SHELL_RC"] = str(shell_rc)
-
-            def run_init(*args: str) -> subprocess.CompletedProcess:
-                result = subprocess.run(
-                    ["bash", str(ROOT / "init-agy.sh"), *args],
-                    cwd=ROOT,
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                self.assertEqual(
-                    result.returncode,
-                    0,
-                    msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
-                )
-                return result
-
-            # 1. --dry-run：仅报告将移除的受管软链，不落盘；非受管软链不在报告之列
-            dry = run_init("--dry-run")
-            self.assertIn("[dry-run] 插件 home-connect：移除已排除的受管链接", dry.stdout)
-            self.assertNotIn("插件 playwright：移除已排除的受管链接", dry.stdout)
-            self.assertEqual(
-                os.readlink(plugins_dir / "home-connect"), str(ROOT / "plugins" / "home-connect")
-            )
-            self.assertEqual(os.readlink(plugins_dir / "playwright"), str(other_target))
-
-            # 2. 正式同步：受管软链被移除；指向别处的同名软链保留；核心插件正常链接
-            first = run_init()
-            self.assertIn("插件 home-connect：已移除排除的受管链接", first.stdout)
-            self.assertNotIn("插件 playwright：已移除排除的受管链接", first.stdout)
-            self.assertFalse(os.path.lexists(plugins_dir / "home-connect"))
-            self.assertTrue((plugins_dir / "playwright").is_symlink())
-            self.assertEqual(os.readlink(plugins_dir / "playwright"), str(other_target))
-            for name in ("code-review", "deepseek-search", "pi-worker"):
-                link = plugins_dir / name
-                self.assertTrue(link.is_symlink(), msg=f"缺少核心插件软链: {link}")
-                self.assertEqual(link.resolve(), (ROOT / "plugins" / name).resolve())
-            self.assertEqual(
-                sorted(p.name for p in plugins_dir.iterdir()),
-                ["code-review", "deepseek-search", "pi-worker", "playwright"],
-            )
-
-            # 3. 非受管真实目录不被动：同名真实目录原样保留，且不再报告移除（幂等）
-            user_dir = plugins_dir / "home-connect"
-            user_dir.mkdir()
-            (user_dir / "keep.txt").write_text("keep", encoding="utf-8")
-            second = run_init()
-            self.assertNotIn("已移除排除的受管链接", second.stdout)
-            self.assertNotIn("[dry-run]", second.stdout)
-            self.assertTrue(user_dir.is_dir())
-            self.assertEqual((user_dir / "keep.txt").read_text(encoding="utf-8"), "keep")
-            self.assertEqual(os.readlink(plugins_dir / "playwright"), str(other_target))
 
     def test_init_agy_removes_retired_managed_hooks_idempotently(self) -> None:
         """已退役受管 hook 的幂等清理：--dry-run 只报告不写入，正式同步移除旧 key 且不触碰其他条目。"""
