@@ -26,6 +26,11 @@ test("test_protocol_prompt_is_static_and_mentions_worker_tools", () => {
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("bash_async"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("codemode"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("Promise.allSettled"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("fd"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("rg"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("apply_patch"));
+  assert.ok(!PROTOCOL_APPEND_PROMPT.includes("经 stdin 提交"));
+  assert.match(PROTOCOL_APPEND_PROMPT, /`?apply_patch`? 工具/);
 });
 
 test("test_outcome_file_roundtrip_permissions_and_corrupt_handling", () => {

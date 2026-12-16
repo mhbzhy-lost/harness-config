@@ -12,8 +12,8 @@ disable-slash-command: true
 
 worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只显式注入白名单资源，与本机交互式 Pi 配置解耦：
 
-- **扩展**：仅 `-e` 注入内置 `builtin:mcp` 与显式锁定双态的 `codemode`（默认读写注入 `codemode-on-ext.ts` 锁定 `mode: "on"`、`inlineBudget: 0`；`readOnly: true` 注入 `codemode-only-ext.ts` 锁定 `mode: "only"`、`inlineBudget: 0`，对齐 Pi 1.9.0+ 默认值；`only` 模式下被隐藏的原 direct 工具由 Pi 1.9.0+ 内联豁免，预算 0 不影响其声明完整列出），且显式传入 `--tools +codemode` 强制激活、`--exclude-tools` 纳入 `tool_search`、不再加载 `builtin:tool-search`；其余注入 `pi/settings.json` 锁版的 `pi-dcp` 包、仓内受管扩展（`agent-plugins`、`bash-cwd`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`、`security-gates`、`tool-timing`）与 `worker-ext.ts`；`builtin:llama.cpp`、`builtin:tool-search`、`ask-user-question`、`bash-async`、`compact-tools`、`session-owner`、`tui-lite`、`pi-core-ask`、`pi-subagents` 等交互式/TUI/子代理扩展一律不加载（`--exclude-tools` 作为纵深防御继续屏蔽 `ask_question` / `bash_async` / `tool_search` 等）。
-- **上下文文件**：跳过 Pi 原生 `AGENTS.md` / `CLAUDE.md` 发现，由 `discoverProjectContextFiles` 仅收集目标项目自身的上下文文件（git 根 → `cwd` 每层，`AGENTS.md` 优先于 `CLAUDE.md`；非 git 目录仅 `cwd` 自身），再以 `--append-system-prompt <path>` 按序注入；`~/.pi/agent/AGENTS.md`（即 `pi/GLOBAL.md`）**绝不加载**，worker 适用的通用偏好（`fd`/`rg`/`apply_patch`、`codemode` 批处理优先、中文回复、不改无关代码）已内置于 `PROTOCOL_APPEND_PROMPT`。
+- **扩展**：仅 `-e` 注入内置 `builtin:mcp` 与显式锁定双态的 `codemode`（默认读写注入 `codemode-on-ext.ts` 锁定 `mode: "on"`、`inlineBudget: 0`；`readOnly: true` 注入 `codemode-only-ext.ts` 锁定 `mode: "only"`、`inlineBudget: 0`，对齐 Pi 1.9.0+ 默认值；`only` 模式下被隐藏的原 direct 工具由 Pi 1.9.0+ 内联豁免，预算 0 不影响其声明完整列出），且显式传入 `--tools +codemode` 强制激活、`--exclude-tools` 纳入 `tool_search`、不再加载 `builtin:tool-search`；其余注入 `pi/settings.json` 锁版的 `pi-dcp` 包、仓内受管扩展（`agent-plugins`、`apply-patch`、`bash-cwd`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`、`security-gates`、`tool-timing`）与 `worker-ext.ts`；`builtin:llama.cpp`、`builtin:tool-search`、`ask-user-question`、`bash-async`、`compact-tools`、`session-owner`、`tui-lite`、`pi-core-ask`、`pi-subagents` 等交互式/TUI/子代理扩展一律不加载（`--exclude-tools` 作为纵深防御继续屏蔽 `ask_question` / `bash_async` / `tool_search` 等）。
+- **上下文文件**：跳过 Pi 原生 `AGENTS.md` / `CLAUDE.md` 发现，由 `discoverProjectContextFiles` 仅收集目标项目自身的上下文文件（git 根 → `cwd` 每层，`AGENTS.md` 优先于 `CLAUDE.md`；非 git 目录仅 `cwd` 自身），再以 `--append-system-prompt <path>` 按序注入；`~/.pi/agent/AGENTS.md`（即 `pi/GLOBAL.md`）**绝不加载**，worker 适用的通用偏好（`fd`/`rg`、`apply_patch` 一等工具、`codemode` 批处理优先、中文回复、不改无关代码）已内置于 `PROTOCOL_APPEND_PROMPT`。
 
 ## 何时使用 vs 何时不要使用
 
@@ -38,7 +38,7 @@ worker 子进程始终以 `--no-extensions` + `--no-context-files` 启动，只�
   - `parentSessionId`：父会话标识（如宿主的对话/会话 ID；缺省时回退 `PI_WORKER_PARENT_SESSION_ID` 环境变量），用于公有核心层的父会话分组与作用域过滤。凡宿主上下文提供会话 ID 时，派单与打开监控均应透传，避免多项目/多会话任务混杂。
   - `title` / `parentSessionTitle`：任务与父会话的简短可读标题（清洗并截断到 48 字），供监控面板下拉与分组展示。建议派单时传入简短 `title`；未传时自动从 `prompt` 首条有意义文本行提取。AGY 下 `parentSessionTitle` 由 PreToolUse hook 自动注入（ConversationService 优先，降级取最近用户输入），显式传入则原样保留。
   - `tier`：抽象模型档位 `fast` / `default` / `heavy`（缺省为 `default`），按本机独立配置文件映射到实际模型。
-  - `readOnly`：设为 `true` 时机械禁用 `write` / `edit` 工具并追加只读约束，且不占 `cwd` 写锁，允许同工作区多路只读任务并发；默认 `false`（同 `cwd` 独占写锁）。
+  - `readOnly`：设为 `true` 时机械禁用 `write` / `edit` / `apply_patch` 工具并追加只读约束，且不占 `cwd` 写锁，允许同工作区多路只读任务并发；默认 `false`（同 `cwd` 独占写锁）。
   - 在 Antigravity 下自动作为后台任务执行并在本轮结束时唤醒主会话；其他 Harness 下立即返回 `taskId`。
 - `pi_worker_status(taskId, waitSeconds?)`：查看实时进度（`turnCount`/`lastTool`/`lastActivityAt`/`recentEvents`）、挂起问题或最终摘要与 `gitChanges`；非 Antigravity 环境下可传 `waitSeconds: 0–30` 短等。
 - `pi_worker_reply(taskId, reply, tier?, model?, provider?, thinking?, waitSeconds?)`：向非运行中的任务（`needs_input`/`done`/`blocked`/`failed`/`cancelled`）发送回复沿原隔离 Session 续跑，支持按需切换 `tier` 或覆盖模型与思考档位；在 Antigravity 下同样作为后台任务异步唤醒。
