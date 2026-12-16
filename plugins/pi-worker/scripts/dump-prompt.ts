@@ -4,7 +4,8 @@
  *
  * 用法：
  *   node plugins/pi-worker/scripts/dump-prompt.ts [--mode worker|worker-readonly|interactive] [--read-only]
- *       [--cwd <dir>] [--format text|json|prompt|tools|sections] [--no-mcp] [--save <path>] [-h]
+ *       [--profile <name>] [--extra-skill <name-or-path>] [--cwd <dir>]
+ *       [--format text|json|prompt|tools|sections] [--no-mcp] [--save <path>] [-h]
  *
  * 全程离线：真实 pi 进程在发往 LLM 前被本地捕获 provider 截获，不发起任何 LLM 请求、不消耗 token、
  * 不写 session；参数与环境变量和真实 pi-worker 完全同源（src/launch-spec.ts）。

@@ -35,7 +35,17 @@ trigger: always_on
 | `heavy` + `readOnly: true` | 独立代码审查、高难度分析等需深度判断的只读工作 | 不修改文件 |
 | `default`（读写） | 跨多文件（>3 个文件）、大文件重构、批量迁移、多轮改测闭环的实现 | 不得因已拿到 `file:line` 锚点就由主 Agent 包揽写入 |
 
-- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③代码验收 Reviewer（无论用户选 `pi-worker heavy`、`swarm carbon` 还是 `swarm claude opus 5.5`）均由主 Agent 先调 `code-review` 插件 `code_review_inventory` 建账切片，再指令独立只读子代理经该插件 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主 Agent `render_report` 收口并核验关键 `file:line`；若只读子代理（如 AGY Swarm `carbon` / `opus`）未挂载外部 MCP，则通过薄 CLI `node ~/.gemini/config/plugins/code-review/src/cli.ts` 直调同一 `reviewId` 台账（与 MCP 共享 Schema 校验与排他锁），保持 Detector / Verifier 独立上下文，不改由主 Agent 中继；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
+- **代码审查统一走 `code-review` 插件**：日常独立代码审查与计划流阶段③代码验收 Reviewer（无论用户选 `pi-worker heavy`（走 `profile: "reviewer"`）、`swarm carbon` 还是 `swarm claude opus 5.5`）均由主 Agent 先调 `code-review` 插件 `code_review_inventory` 建账切片，再指令独立只读子代理经该插件 `code_review_*` MCP 工具执审、三透镜投票并写回同一 `reviewId` 台账，最后由主 Agent `render_report` 收口并核验关键 `file:line`；若只读子代理（如 AGY Swarm `carbon` / `opus`）未挂载外部 MCP，则通过薄 CLI `node ~/.gemini/config/plugins/code-review/src/cli.ts` 直调同一 `reviewId` 台账（与 MCP 共享 Schema 校验与排他锁），保持 Detector / Verifier 独立上下文，不改由主 Agent 中继；阶段①计划评审仅审文档，不走代码切片。执行细则见 `code-review` skill。
+
+#### 角色 `profile` 路由
+
+`pi_worker_start` 的 `profile` 决定子代理的技能面与插件 MCP 白名单，可选角色目录（含本机 `config.json` 自定义角色）实时出现在该工具描述中；显式 `tier` / `readOnly` / `model` 始终覆盖角色默认值。
+
+- **缺省 `profile: "coding"`**：宽容编码与探索，保留全部常规技能与插件 MCP，仅剔除无头 worker 禁用的纯主会话编排技能，日常派单无需显式传参；
+- **代码审查 → `profile: "reviewer"`**：日常独立代码审查与计划流阶段③验收审查优先传此角色（默认 `heavy` + `readOnly: true`，仅挂载 `code-review` 技能与 MCP，只产出审查结论不改代码）；
+- **隔离领域按需**：浏览器交互传 `profile: "browser"`，家中机器 / 多媒体任务传 `profile: "home-media"`，各自仅挂载对应技能与 MCP；
+- **本机自定义角色**：本机 `~/.pi/agent/pi-worker/config.json` 的 `profiles` 自定义专职角色会动态出现在 `pi_worker_start` 工具描述中，命中其职责时优先选用；
+- **逃生口**：仅缺 1–2 个技能时用 `extraSkills` 按名或路径追加；窄角色无法覆盖、需完全无过滤时传 `profile: "full"`。
 
 ### 3. 计划流路由（`writing-plans` 三阶段显式询问）
 
@@ -43,7 +53,7 @@ trigger: always_on
 
 | 阶段 | 可选方式 | 说明 |
 | --- | --- | --- |
-| **① 计划写完后 Reviewer**（只读） | `pi-worker heavy` / `swarm carbon` / `swarm claude opus 5.5` | `pi-worker` 用 `tier: "heavy"` + `readOnly: true`；`swarm carbon` 用 `gemini-4-carbon-high`；`swarm claude opus 5.5` 用 `claude-opus-5-5-high`；均仅限只读审查计划 |
+| **① 计划写完后 Reviewer**（只读） | `pi-worker heavy` / `swarm carbon` / `swarm claude opus 5.5` | `pi-worker` 用 `profile: "reviewer"`（默认 `tier: "heavy"` + `readOnly: true`）；`swarm carbon` 用 `gemini-4-carbon-high`；`swarm claude opus 5.5` 用 `claude-opus-5-5-high`；均仅限只读审查计划 |
 | **② 计划实施执行** | `pi-worker default`（串行/并行） / `native`（当前会话串行） / `swarm hydrogen`（串行/并行） | 仅选 `native 当前会话串行` 时由主 Agent 直接实施；选 `pi-worker` 或 `swarm` 时主 Agent 转为答疑拍板、工作区编排、集成与验收 |
 | **③ 执行完毕后验收 Reviewer**（只读） | `pi-worker heavy` / `swarm carbon` / `swarm claude opus 5.5` | 全部任务合并并完成集成验证后再次显式询问，三档同计划后 Reviewer，对整分支做独立审查 |
 
