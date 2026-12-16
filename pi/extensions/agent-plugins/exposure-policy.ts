@@ -3,6 +3,11 @@
  *
  * 保持 zero runtime dependency on `@earendil-works/pi-coding-agent`（仅使用 `import type`），
  * 使策略计算与单元测试可在无 Pi 全局包的环境下直接运行。
+ *
+ * 两个可选环境开关（供 pi-worker 等显式管理资源的宿主使用）：
+ * - `AGENT_PLUGINS_MCP_ALLOWLIST`：JSON 字符串数组，仅注册白名单内的插件 MCP server；
+ *   非空但非法时 fail-closed（记录 warning 并注册零个），只有未设置/纯空白才不过滤。
+ * - `AGENT_PLUGINS_DISABLE_SKILLS=1`：关闭 `resources_discover` 技能广播。
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -65,6 +70,46 @@ export function parseExposureOverrides(
 	return overrides;
 }
 
+/**
+ * 解析 `AGENT_PLUGINS_MCP_ALLOWLIST`（JSON 字符串数组）。
+ *
+ * - 未设置或纯空白 → `null`：不过滤，注册全部插件 MCP server；
+ * - 合法数组 → 名称集合（`[]` 即空集合，不注册任何 server）；
+ * - 非法 JSON / 非数组 / 含非字符串或空白元素 → 记录 warning 并返回空集合（fail-closed：
+ *   宁可一个插件 MCP 都不拉起，也绝不 fail-open 放开全部）。
+ */
+export function parseMcpAllowlist(raw: string | undefined, diagnostics: Diagnostic[] = []): Set<string> | null {
+	if (!raw || raw.trim() === "") return null;
+	const failClosed = (message: string): Set<string> => {
+		diagnostics.push({ severity: "warning", message });
+		return new Set<string>();
+	};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		return failClosed(
+			`AGENT_PLUGINS_MCP_ALLOWLIST 解析失败（${(error as Error).message}），已按 fail-closed 不注册任何插件 MCP server`,
+		);
+	}
+	if (!Array.isArray(parsed)) {
+		return failClosed("AGENT_PLUGINS_MCP_ALLOWLIST 必须是 JSON 字符串数组，已按 fail-closed 不注册任何插件 MCP server");
+	}
+	const allowlist = new Set<string>();
+	for (const item of parsed) {
+		if (typeof item !== "string" || item.trim() === "") {
+			return failClosed("AGENT_PLUGINS_MCP_ALLOWLIST 含非字符串或空白元素，已按 fail-closed 不注册任何插件 MCP server");
+		}
+		allowlist.add(item);
+	}
+	return allowlist;
+}
+
+/** 是否向 Host 广播插件技能：仅 `AGENT_PLUGINS_DISABLE_SKILLS=1` 时关闭（宿主经 `--no-skills --skill ...` 显式管理技能时使用）。 */
+export function shouldRegisterPluginSkills(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.AGENT_PLUGINS_DISABLE_SKILLS !== "1";
+}
+
 /** 计算单个 MCP server 的最终 exposure：环境变量覆写 > Worker 统一 codemode > 主会话策略 > codemode。 */
 export function resolveServerExposure(
 	serverName: string,
@@ -95,7 +140,10 @@ export function registerPluginMcpServers(
 ): void {
 	const env = options.env ?? process.env;
 	const overrides = parseExposureOverrides(env.AGENT_PLUGINS_MCP_EXPOSURE, diagnostics);
+	const allowlist = parseMcpAllowlist(env.AGENT_PLUGINS_MCP_ALLOWLIST, diagnostics);
 	for (const server of plugins.flatMap((plugin) => plugin.servers)) {
+		// null = 不过滤；非 null 且不在白名单内 → 跳过（空集合即全部跳过）
+		if (allowlist !== null && !allowlist.has(server.name)) continue;
 		const exposure = resolveServerExposure(server.name, { env, overrides });
 		const config: ServerConfig = { ...server.config, exposure };
 		try {
