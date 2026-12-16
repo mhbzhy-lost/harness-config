@@ -12,8 +12,8 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 | `pi/version.json` | Pi 主版本精确锁定（`@earendil-works/pi-coding-agent@1.10.0`，仅 `package`/`version` 两键），`init-pi.sh` 默认自动 `npm install -g` 对齐：已锁定则幂等跳过，`--skip-install` / `PI_SKIP_INSTALL=1` 仅同步配置，`PI_NPM_REGISTRY` 可选覆盖 registry（默认用本机 npm 配置） |
 | `pi/GLOBAL.md` | Pi 全局指令（Commit 规范、Pi bin 工具与 `bash_async` 约定），软链接为 `~/.pi/agent/AGENTS.md`（仓内不命名为 `AGENTS.md` 避免目录扫描误加载） |
 | `pi/keybindings.json` | Pi 快捷键配置（`alt+p` / `shift+alt+p` 切换模型），软链接为 `~/.pi/agent/keybindings.json` |
-| `pi/bin/` | Pi 辅助工具 `apply_patch`（由 `init-pi.sh` 复制到 `~/.pi/agent/bin/apply_patch`，与 Pi 原生管理的 `fd` / `rg` 一同自动进入 Pi bash 子进程 `PATH`） |
-| `pi/extensions/` | Pi 专属扩展（每个扩展 `<name>/<name>.ts`）：`agent-plugins`（Agent Plugins 1.0.0 加载 `~/.agents/plugins/`）、`ask-user-question`、`dcp`、`subagents`（pi-subagents 工具渲染器）、`compact-tools`、`bash-cwd`、`bash-async`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`（懒加载 CLIProxyAPI 代理，与 Qwen 共用）、`security-gates`、`session-owner`、`tool-timing`、`tui-lite` |
+| `pi/bin/` | `apply_patch` 底层二进制（Mach-O arm64，由 `init-pi.sh` 复制到 `~/.pi/agent/bin/apply_patch` 供 `pi/extensions/apply-patch` 一等扩展调用；模型侧使用 `apply_patch` 工具，禁止经 `bash` 直接调用） |
+| `pi/extensions/` | Pi 专属扩展（每个扩展 `<name>/<name>.ts`）：`agent-plugins`（Agent Plugins 1.0.0 加载 `~/.agents/plugins/`）、`ask-user-question`、`dcp`、`subagents`（pi-subagents 工具渲染器）、`compact-tools`、`apply-patch`（跨多文件结构化补丁一等工具）、`bash-cwd`、`bash-async`、`endpoint-fallback`、`network-recovery`、`cliproxyapi`（懒加载 CLIProxyAPI 代理，与 Qwen 共用）、`security-gates`、`session-owner`、`tool-timing`、`tui-lite` |
 | `pi/shell.zsh` + `pi/launcher.zsh` | Pi shell 包装与 `session-owner` 启动预检器（`pi/scripts/pi-session-owner.ts`），防止多窗口 `pi -c` 写坏同一会话 |
 | `pi/interactive-packages.json` | 仅交互式 Pi 的锁版包清单（如 `npm:pi-subagents@0.90.0`），由 `launcher.zsh` 在 `pass`/`pin-session` 分支以 `-e <pkg>` 注入；不写入 `pi/settings.json`，因此 `pi-worker` 子代理与非交互 `bypass` 模式不加载 |
 | `init-agy.sh` | 同步到 Antigravity（AGY）：合并 `agy/settings.json` + 链接插件到 `~/.gemini/config/plugins` + 注册 `skills/` 到 `skills.json` + 链接 `agy/rules/*.md` 到全局 rules + 链接 `agy/agents/*.md` 到全局 agents + 注入 `agy/hooks/` 到 `hooks.json` |
