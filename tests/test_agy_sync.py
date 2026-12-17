@@ -9,6 +9,54 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+EVALUATOR_REPORT_SECTIONS = (
+    "执行与数据可用性",
+    "确定性指标",
+    "归因与整改建议",
+    "边界与未决",
+)
+
+
+def symlinks_into(root: Path, needle: str) -> list[str]:
+    """列出 root 下任意深度软链目标路径中含有 needle 路径分量的软链（按路径段精确匹配，不跟随软链递归）。"""
+    offenders: list[str] = []
+    if not root.exists():
+        return offenders
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            full = Path(dirpath) / name
+            if not full.is_symlink():
+                continue
+            target = os.readlink(full)
+            if any(needle in c.split(os.sep) for c in (target, os.path.realpath(full))):
+                offenders.append(f"{full} -> {target}")
+    return offenders
+
+
+def parse_agent_frontmatter(path: Path) -> tuple[str, str, list[str]]:
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        raise AssertionError(f"{path} 缺少 YAML frontmatter")
+    _, frontmatter, body = text.split("---", 2)
+    tools: list[str] = []
+    in_tools = False
+    for line in frontmatter.splitlines():
+        if line == "tools:":
+            in_tools = True
+            continue
+        if in_tools and line.startswith("  - "):
+            tools.append(line[4:].strip())
+        elif in_tools and line and not line.startswith(" "):
+            in_tools = False
+    return frontmatter, body, tools
+
+
+def frontmatter_scalar(frontmatter: str, key: str) -> str:
+    for line in frontmatter.splitlines():
+        if line.startswith(f"{key}:"):
+            return line[len(key) + 1:].strip()
+    raise AssertionError(f"frontmatter 缺少 {key}")
+
 
 class AgySyncTest(unittest.TestCase):
     def test_plugin_mcp_configs_match_mcp_json(self) -> None:
@@ -145,6 +193,87 @@ class AgySyncTest(unittest.TestCase):
         self.assertEqual(set(tools), {"read_file", "run_command", "manage_task"})
         self.assertNotIn("write_file", tools)
         self.assertNotIn("edit_file", tools)
+
+    def test_agy_harness_evaluator_readonly_and_isolated(self) -> None:
+        agent_path = ROOT / "agy/agents/harness-evaluator.md"
+        self.assertTrue(agent_path.is_file(), msg=f"缺少 AGY 只读评测角色: {agent_path}")
+        frontmatter, body, tools = parse_agent_frontmatter(agent_path)
+        self.assertIn("\nname: harness-evaluator\n", frontmatter)
+        self.assertIn("\nsubagent: true\n", frontmatter)
+        # AGY 侧省略 model 字段以默认继承父模型（静态解析器不识别显式 inherit 字符串）
+        self.assertNotIn("\nmodel:", frontmatter)
+        self.assertEqual(tools, ["read_file", "run_command", "manage_task"])
+        self.assertLessEqual(len(frontmatter_scalar(frontmatter, "description")), 300, msg="description 须 ≤ 300 字符")
+
+        # 正文遵循 Spec §5：先经 shell 解析并校验 EVAL_ROOT，再按需读规程、跑脚本，输出 4 节报告
+        self.assertIn('EVAL_ROOT="${HARNESS_CONFIG_ROOT:-$HOME/harness-config}/harness-eval"', body)
+        self.assertIn('test -d "$EVAL_ROOT', body)
+        self.assertIn('"$EVAL_ROOT/guides/', body)
+        self.assertIn('node "$EVAL_ROOT/scripts/', body)
+        self.assertIn("--json", body)
+        for title in EVALUATOR_REPORT_SECTIONS:
+            self.assertIn(title, body, msg=f"报告模板缺少第 {EVALUATOR_REPORT_SECTIONS.index(title) + 1} 节: {title}")
+        self.assertIn("只读", body)
+        self.assertIn("密钥", body)
+
+        eval_root = ROOT / "harness-eval"
+        self.assertFalse((eval_root / "skills").exists(), msg="harness-eval/ 严禁出现 skills/ 子目录")
+        self.assertEqual(
+            [p for p in eval_root.rglob("SKILL.md")], [], msg="harness-eval/ 严禁出现 SKILL.md"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "agy-config"
+            settings_path = Path(tmp) / "antigravity-cli" / "settings.json"
+            shell_rc = Path(tmp) / ".zshrc"
+            env = os.environ.copy()
+            for key in ("AGY_AGENTS_DIR", "AGY_RULES_DIR", "AGY_HOOKS_JSON", "AGY_PLUGINS_DIR", "AGY_SKILLS_JSON"):
+                env.pop(key, None)
+            env["AGY_CONFIG_DIR"] = str(config_dir)
+            env["AGY_SETTINGS_PATH"] = str(settings_path)
+            env["AGY_SHELL_RC"] = str(shell_rc)
+
+            def run_init(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    ["bash", str(ROOT / "init-agy.sh"), *args],
+                    cwd=ROOT,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+
+            # --dry-run 仅预览 harness-evaluator 链接，零写入
+            dry = run_init("--dry-run")
+            self.assertEqual(dry.returncode, 0, msg=f"stdout:\n{dry.stdout}\nstderr:\n{dry.stderr}")
+            self.assertIn("[dry-run] AGY agent harness-evaluator.md：新建链接", dry.stdout)
+            self.assertFalse(config_dir.exists())
+
+            first = run_init()
+            self.assertEqual(first.returncode, 0, msg=f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}")
+            agent_link = config_dir / "agents" / "harness-evaluator.md"
+            self.assertTrue(agent_link.is_symlink(), msg=f"缺少 AGY agent 软链: {agent_link}")
+            self.assertEqual(
+                os.readlink(agent_link), str(ROOT / "agy/agents/harness-evaluator.md")
+            )
+            self.assertIn("AGY agent harness-evaluator.md：已链接", first.stdout)
+
+            # 二次运行幂等
+            second = run_init()
+            self.assertEqual(second.returncode, 0, msg=f"stdout:\n{second.stdout}\nstderr:\n{second.stderr}")
+            self.assertIn("AGY agent harness-evaluator.md：链接已正确", second.stdout)
+            self.assertEqual(
+                os.readlink(agent_link), str(ROOT / "agy/agents/harness-evaluator.md")
+            )
+
+            # 全局 skills 登记严格只含仓内 skills/，绝不含 harness-eval；配置目录内无指向 harness-eval 的软链
+            skills_json = json.loads((config_dir / "skills.json").read_text(encoding="utf-8"))
+            self.assertEqual(skills_json["entries"], [{"path": str(ROOT / "skills")}])
+            self.assertNotIn("harness-eval", json.dumps(skills_json, ensure_ascii=False))
+            self.assertEqual(symlinks_into(config_dir, "harness-eval"), [], msg="AGY 配置目录不得有指向 harness-eval 的软链")
+            for skills_root in (ROOT / "skills", ROOT / ".agents/skills", *[p for p in sorted((ROOT / "plugins").glob("*/skills")) if p.is_dir()]):
+                self.assertFalse((skills_root / "harness-eval").exists() or (skills_root / "harness-eval").is_symlink(), msg=f"全局技能目录不得注册 harness-eval: {skills_root}")
+                self.assertEqual(symlinks_into(skills_root, "harness-eval"), [], msg=f"{skills_root} 下不得有指向 harness-eval 的软链")
 
     def test_git_commit_guard_hook_behavior(self) -> None:
         hook_path = ROOT / "agy/hooks/git-commit-guard.py"

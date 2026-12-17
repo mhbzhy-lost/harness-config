@@ -9,6 +9,50 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+EVALUATOR_REPORT_SECTIONS = (
+    "执行与数据可用性",
+    "确定性指标",
+    "归因与整改建议",
+    "边界与未决",
+)
+
+
+def parse_tools(frontmatter: str) -> list[str]:
+    tools: list[str] = []
+    in_tools = False
+    for line in frontmatter.splitlines():
+        if line == "tools:":
+            in_tools = True
+            continue
+        if in_tools and line.startswith("  - "):
+            tools.append(line[4:].strip())
+        elif in_tools and line and not line.startswith(" "):
+            in_tools = False
+    return tools
+
+
+def frontmatter_scalar(frontmatter: str, key: str) -> str:
+    for line in frontmatter.splitlines():
+        if line.startswith(f"{key}:"):
+            return line[len(key) + 1:].strip()
+    raise AssertionError(f"frontmatter 缺少 {key}")
+
+
+def symlinks_into(root: Path, needle: str) -> list[str]:
+    """列出 root 下任意深度软链目标路径中含有 needle 路径分量的软链（按路径段精确匹配，不跟随软链递归）。"""
+    offenders: list[str] = []
+    if not root.exists():
+        return offenders
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            full = Path(dirpath) / name
+            if not full.is_symlink():
+                continue
+            target = os.readlink(full)
+            if any(needle in c.split(os.sep) for c in (target, os.path.realpath(full))):
+                offenders.append(f"{full} -> {target}")
+    return offenders
+
 
 def read_agent(path: Path) -> tuple[str, str]:
     text = path.read_text(encoding="utf-8")
@@ -57,6 +101,80 @@ class QwenRoutingConfigTest(unittest.TestCase):
         )
         self.assertNotIn("write_file", tools)
         self.assertNotIn("edit", tools)
+
+    def test_qwen_harness_evaluator_readonly_and_isolated(self) -> None:
+        """harness-evaluator 在 Qwen Code 侧为只读角色，且经 init-qwen.sh 同步后全局 skills 绝不含 harness-eval。"""
+        agent_path = ROOT / "qwen/agents/harness-evaluator.md"
+        self.assertTrue(agent_path.is_file(), msg=f"缺少 Qwen Code 只读评测角色: {agent_path}")
+        frontmatter, body = read_agent(agent_path)
+        self.assertIn("\nname: harness-evaluator\n", frontmatter)
+        self.assertIn("\nmodel: inherit\n", frontmatter)
+        self.assertLessEqual(len(frontmatter_scalar(frontmatter, "description")), 300, msg="description 须 ≤ 300 字符")
+        tools = parse_tools(frontmatter)
+        self.assertEqual(tools, ["read_file", "grep_search", "glob", "run_shell_command"])
+        self.assertNotIn("write_file", tools)
+        self.assertNotIn("edit", tools)
+
+        # 正文遵循 Spec §5：先经 shell 解析并校验 EVAL_ROOT，再按需读规程、跑脚本，输出 4 节报告
+        self.assertIn('EVAL_ROOT="${HARNESS_CONFIG_ROOT:-$HOME/harness-config}/harness-eval"', body)
+        self.assertIn('test -d "$EVAL_ROOT', body)
+        self.assertIn('"$EVAL_ROOT/guides/', body)
+        self.assertIn('node "$EVAL_ROOT/scripts/', body)
+        self.assertIn("--json", body)
+        for title in EVALUATOR_REPORT_SECTIONS:
+            self.assertIn(title, body, msg=f"报告模板缺少第 {EVALUATOR_REPORT_SECTIONS.index(title) + 1} 节: {title}")
+        self.assertIn("只读", body)
+        self.assertIn("密钥", body)
+
+        # 设置模板保持纯净：不登记 harness-eval
+        self.assertNotIn("harness-eval", (ROOT / "qwen/settings.json").read_text(encoding="utf-8"))
+        eval_root = ROOT / "harness-eval"
+        self.assertFalse((eval_root / "skills").exists(), msg="harness-eval/ 严禁出现 skills/ 子目录")
+        self.assertEqual([p for p in eval_root.rglob("SKILL.md")], [], msg="harness-eval/ 严禁出现 SKILL.md")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            settings_path = tmp_path / "settings.json"
+            settings_path.write_text("{}", encoding="utf-8")
+            ext_dir = tmp_path / "extensions"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "QWEN_SETTINGS_PATH": str(settings_path),
+                    "QWEN_EXTENSIONS_DIR": str(ext_dir),
+                    "QWEN_SHELL_RC": str(tmp_path / ".zshrc"),
+                    "QWEN_GLOBAL_MD": str(tmp_path / "QWEN.md"),
+                    "QWEN_AGENTS_DIR": str(tmp_path / "agents"),
+                    "QWEN_SKIP_UPDATE": "1",
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(ROOT / "init-qwen.sh")],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+            agent_link = tmp_path / "agents/harness-evaluator.md"
+            self.assertTrue(agent_link.is_symlink(), msg=f"缺少 Qwen agent 软链: {agent_link}")
+            self.assertEqual(os.readlink(agent_link), str(ROOT / "qwen/agents/harness-evaluator.md"))
+            self.assertEqual(agent_link.resolve(), (ROOT / "qwen/agents/harness-evaluator.md").resolve())
+
+            # 全局 skills.directories 严格只含仓内 skills/，绝不含 harness-eval；临时目录内无指向 harness-eval 的软链
+            merged = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["skills"]["directories"], [str(ROOT / "skills")])
+            self.assertNotIn("harness-eval", json.dumps(merged, ensure_ascii=False))
+            self.assertEqual(symlinks_into(tmp_path, "harness-eval"), [], msg="Qwen 配置目录不得有指向 harness-eval 的软链")
+            for skills_root in (ROOT / "skills", ROOT / ".agents/skills", *[p for p in sorted((ROOT / "plugins").glob("*/skills")) if p.is_dir()]):
+                self.assertFalse((skills_root / "harness-eval").exists() or (skills_root / "harness-eval").is_symlink(), msg=f"全局技能目录不得注册 harness-eval: {skills_root}")
+                self.assertEqual(symlinks_into(skills_root, "harness-eval"), [], msg=f"{skills_root} 下不得有指向 harness-eval 的软链")
 
     def test_init_preserves_machine_models_and_links_test_runner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

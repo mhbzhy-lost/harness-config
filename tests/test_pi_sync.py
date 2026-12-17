@@ -12,6 +12,83 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+GLOBAL_SKILLS_ROOTS = [
+    ROOT / "skills",
+    ROOT / ".agents/skills",
+    *[p for p in sorted((ROOT / "plugins").glob("*/skills")) if p.is_dir()],
+]
+
+
+def split_agent_frontmatter(path: Path) -> tuple[str, str]:
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        raise AssertionError(f"{path} 缺少 YAML frontmatter")
+    parts = text.split("---", 2)
+    if len(parts) != 3:
+        raise AssertionError(f"{path} frontmatter 格式错误")
+    return parts[1], parts[2]
+
+
+def frontmatter_scalar(frontmatter: str, key: str) -> str:
+    for line in frontmatter.splitlines():
+        if line.startswith(f"{key}:"):
+            return line[len(key) + 1:].strip()
+    raise AssertionError(f"frontmatter 缺少 {key}")
+
+
+def frontmatter_list(frontmatter: str, key: str) -> list[str]:
+    """兼容逗号分隔与 `- item` 块列表两种写法。"""
+    lines = frontmatter.splitlines()
+    for idx, line in enumerate(lines):
+        if line == f"{key}:":
+            items: list[str] = []
+            for follow in lines[idx + 1:]:
+                if follow.startswith("  - "):
+                    items.append(follow[4:].strip())
+                else:
+                    break
+            return items
+        if line.startswith(f"{key}: ") and line[len(key) + 2:].strip():
+            return [item.strip() for item in line[len(key) + 2:].split(",") if item.strip()]
+    return []
+
+
+EVALUATOR_REPORT_SECTIONS = (
+    "执行与数据可用性",
+    "确定性指标",
+    "归因与整改建议",
+    "边界与未决",
+)
+
+
+def assert_harness_evaluator_body(testcase: unittest.TestCase, body: str) -> None:
+    """三端角色正文共同遵循 Spec §5：先经 shell 解析并校验 EVAL_ROOT，再按需读规程、跑脚本，输出 4 节报告。"""
+    testcase.assertIn('EVAL_ROOT="${HARNESS_CONFIG_ROOT:-$HOME/harness-config}/harness-eval"', body)
+    testcase.assertIn('test -d "$EVAL_ROOT', body)
+    testcase.assertIn('"$EVAL_ROOT/guides/', body)
+    testcase.assertIn('node "$EVAL_ROOT/scripts/', body)
+    testcase.assertIn("--json", body)
+    for title in EVALUATOR_REPORT_SECTIONS:
+        testcase.assertIn(title, body, msg=f"报告模板缺少第 {EVALUATOR_REPORT_SECTIONS.index(title) + 1} 节: {title}")
+    testcase.assertIn("只读", body)
+    testcase.assertIn("密钥", body)
+
+
+def symlinks_into(root: Path, needle: str) -> list[str]:
+    """列出 root 下任意深度软链目标路径中含有 needle 路径分量的软链（按路径段精确匹配，不跟随软链递归）。"""
+    offenders: list[str] = []
+    if not root.exists():
+        return offenders
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            full = Path(dirpath) / name
+            if not full.is_symlink():
+                continue
+            target = os.readlink(full)
+            if any(needle in c.split(os.sep) for c in (target, os.path.realpath(full))):
+                offenders.append(f"{full} -> {target}")
+    return offenders
+
 
 class PiSyncTest(unittest.TestCase):
     def test_every_pi_extension_entry_matches_directory_name(self) -> None:
@@ -77,6 +154,7 @@ class PiSyncTest(unittest.TestCase):
             plugins_dir = Path(tmp) / "plugins"
             shell_rc = Path(tmp) / ".zshrc"
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(plugins_dir)
             env["PI_SHELL_RC"] = str(shell_rc)
@@ -115,6 +193,7 @@ class PiSyncTest(unittest.TestCase):
                 ],
             }), encoding="utf-8")
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(plugins_dir)
             env["PI_SHELL_RC"] = str(shell_rc)
@@ -160,6 +239,7 @@ class PiSyncTest(unittest.TestCase):
                 "defaultTools": ["+custom_tool", "+tool_search", "+codemode"],
             }), encoding="utf-8")
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(plugins_dir)
             env["PI_SHELL_RC"] = str(shell_rc)
@@ -199,6 +279,7 @@ class PiSyncTest(unittest.TestCase):
                 settings_path = agent_dir / "settings.json"
                 settings_path.write_text(json.dumps({"packages": [existing_entry]}), encoding="utf-8")
                 env = os.environ.copy()
+                env.pop("PI_AGENTS_DIR", None)
                 env["PI_AGENT_DIR"] = str(agent_dir)
                 env["PI_PLUGINS_DIR"] = str(plugins_dir)
                 env["PI_SHELL_RC"] = str(shell_rc)
@@ -246,6 +327,7 @@ class PiSyncTest(unittest.TestCase):
             settings_path.write_text(json.dumps(existing_settings), encoding="utf-8")
 
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(plugins_dir)
             env["PI_SHELL_RC"] = str(shell_rc)
@@ -362,6 +444,7 @@ class PiSyncTest(unittest.TestCase):
             target.symlink_to(user_script)
 
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(Path(tmp) / "plugins")
             env["PI_SHELL_RC"] = str(Path(tmp) / ".zshrc")
@@ -399,6 +482,7 @@ class PiSyncTest(unittest.TestCase):
             kb_path.write_text('{"custom": "ctrl+x"}\n', encoding="utf-8")
 
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(agent_dir)
             env["PI_PLUGINS_DIR"] = str(Path(tmp) / "plugins")
             env["PI_SHELL_RC"] = str(Path(tmp) / ".zshrc")
@@ -676,6 +760,7 @@ class PiSyncTest(unittest.TestCase):
 
             docs_target = tmp_path / "pi-docs"
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(tmp_path / "agent")
             env["PI_PLUGINS_DIR"] = str(tmp_path / "plugins")
             env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
@@ -742,6 +827,7 @@ class PiSyncTest(unittest.TestCase):
             tmp_path = Path(tmp).resolve()
             docs_target = tmp_path / "pi-docs"
             env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
             env["PI_AGENT_DIR"] = str(tmp_path / "agent")
             env["PI_PLUGINS_DIR"] = str(tmp_path / "plugins")
             env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
@@ -761,6 +847,133 @@ class PiSyncTest(unittest.TestCase):
             self.assertIn("未找到本机 @earendil-works/pi-coding-agent 包", res.stdout)
             self.assertFalse(docs_target.exists())
 
+
+    # ---------- harness-evaluator 只读角色与 harness-eval 结构隔离 ----------
+
+    def test_pi_harness_evaluator_agent_and_structural_isolation(self) -> None:
+        agent_path = ROOT / "pi/agents/harness-evaluator.md"
+        self.assertTrue(agent_path.is_file(), msg=f"缺少 Pi 只读评测角色: {agent_path}")
+        frontmatter, body = split_agent_frontmatter(agent_path)
+        self.assertIn("\nname: harness-evaluator\n", frontmatter)
+        self.assertIn("\nmodel: inherit\n", frontmatter)
+        self.assertIn("\ninheritSkills: false\n", frontmatter)
+        self.assertIn("\ndefaultContext: fresh\n", frontmatter)
+        self.assertIn("\nacceptanceRole: read-only\n", frontmatter)
+        self.assertLessEqual(len(frontmatter_scalar(frontmatter, "description")), 300, msg="description 须 ≤ 300 字符")
+
+        tools = frontmatter_list(frontmatter, "tools")
+        exclude_tools = frontmatter_list(frontmatter, "excludeTools")
+        self.assertEqual(tools, ["read", "grep", "find", "ls", "bash"])
+        self.assertTrue({"write", "edit", "apply_patch"} <= set(exclude_tools), msg=f"excludeTools 须含 write/edit/apply_patch: {exclude_tools}")
+        for forbidden in ("write", "edit", "apply_patch", "applypatch"):
+            self.assertNotIn(forbidden, tools, msg=f"tools 不得含写入工具: {forbidden}")
+
+        # 正文遵循 Spec §5：先经 shell 解析并校验 EVAL_ROOT，再以绝对路径按需读规程、跑脚本，且只输出 4 节报告
+        assert_harness_evaluator_body(self, body)
+
+        # 结构隔离：harness-eval/ 不是技能目录，规程无 frontmatter，全局技能目录无指向它的条目或软链
+        eval_root = ROOT / "harness-eval"
+        self.assertTrue((eval_root / "scripts").is_dir(), msg="harness-eval/scripts 应已由 Task 1 落地")
+        self.assertTrue((eval_root / "README.md").is_file(), msg="缺少 harness-eval/README.md")
+        for path in eval_root.rglob("*"):
+            self.assertNotEqual(path.name, "SKILL.md", msg=f"harness-eval/ 严禁出现 SKILL.md: {path}")
+            self.assertNotEqual(path.name, "skills", msg=f"harness-eval/ 严禁出现 skills/ 子目录: {path}")
+        for forbidden in ("package.json", "node_modules"):
+            self.assertFalse((eval_root / forbidden).exists(), msg=f"harness-eval/ 不得含 {forbidden}")
+        guides_dir = eval_root / "guides"
+        guides = sorted(guides_dir.glob("*.md")) if guides_dir.is_dir() else []
+        for guide in guides:
+            self.assertFalse(
+                guide.read_text(encoding="utf-8").startswith("---"),
+                msg=f"规程不得带 YAML frontmatter（避免被识别为技能）: {guide}",
+            )
+        self.assertNotIn("harness-eval", (ROOT / "pi/settings.json").read_text(encoding="utf-8"))
+        for skills_root in GLOBAL_SKILLS_ROOTS:
+            self.assertFalse((skills_root / "harness-eval").exists() or (skills_root / "harness-eval").is_symlink(), msg=f"全局技能目录不得注册 harness-eval: {skills_root}")
+            self.assertEqual(symlinks_into(skills_root, "harness-eval"), [], msg=f"{skills_root} 下不得有指向 harness-eval 的软链")
+
+    def test_init_pi_syncs_agents_idempotently_and_respects_real_files(self) -> None:
+        """pi/agents/*.md 逐文件软链：dry-run 零写入、首链、错链重指、真实文件跳过、二次幂等，且不触碰 pi/settings.json。"""
+        source = ROOT / "pi/agents/harness-evaluator.md"
+        template = ROOT / "pi/settings.json"
+        template_before = template.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            agent_dir = tmp_path / "pi-agent"
+            agent_dir.mkdir(parents=True)
+            agents_dir = agent_dir / "agents"
+            settings_path = agent_dir / "settings.json"
+            settings_path.write_text(json.dumps({"extensions": ["/custom/keep-me/index.mjs"]}), encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("PI_AGENTS_DIR", None)
+            env["PI_AGENT_DIR"] = str(agent_dir)
+            env["PI_PLUGINS_DIR"] = str(tmp_path / "plugins")
+            env["PI_SHELL_RC"] = str(tmp_path / ".zshrc")
+            env["PI_DOCS_SKILL_DIR"] = str(tmp_path / "pi-docs")
+            env["PI_PACKAGE_DIR"] = str(tmp_path / "missing-pkg")
+            env["PI_SKIP_INSTALL"] = "1"
+
+            # usage() 与头部注释须登记 PI_AGENTS_DIR 覆盖项
+            usage = subprocess.run(["bash", str(ROOT / "init-pi.sh"), "--help"], cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+            self.assertEqual(usage.returncode, 0, msg=usage.stderr)
+            self.assertIn("PI_AGENTS_DIR", usage.stdout)
+            script_text = (ROOT / "init-pi.sh").read_text(encoding="utf-8")
+            self.assertNotIn("shopt -s nullglob", script_text, msg="不得用 shopt -s nullglob 改变全局 shell 状态")
+
+            # 0. --dry-run 零写入：预览但不创建 $AGENT_DIR/agents
+            dry = self._run_init_pi(env, "--dry-run")
+            self.assertEqual(dry.returncode, 0, msg=f"stdout:\n{dry.stdout}\nstderr:\n{dry.stderr}")
+            self.assertIn(f"[dry-run] Pi agent harness-evaluator.md：新建链接 → {source}", dry.stdout)
+            self.assertFalse(agents_dir.exists(), msg="--dry-run 不得创建 $AGENT_DIR/agents")
+
+            # 1. 首次同步创建软链
+            first = self._run_init_pi(env)
+            self.assertEqual(first.returncode, 0, msg=f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}")
+            link = agents_dir / "harness-evaluator.md"
+            self.assertTrue(link.is_symlink(), msg=f"缺少 Pi agent 软链: {link}")
+            self.assertEqual(os.readlink(link), str(source))
+            self.assertEqual(link.resolve(), source.resolve())
+            self.assertIn(f"Pi agent harness-evaluator.md：已链接 → {source}", first.stdout)
+
+            # 2. 二次运行幂等
+            second = self._run_init_pi(env)
+            self.assertEqual(second.returncode, 0, msg=f"stdout:\n{second.stdout}\nstderr:\n{second.stderr}")
+            self.assertIn("Pi agent harness-evaluator.md：链接已正确", second.stdout)
+            self.assertEqual(os.readlink(link), str(source))
+
+            # 3. 错链自动重指
+            link.unlink()
+            link.symlink_to(tmp_path / "wrong-target.md")
+            third = self._run_init_pi(env)
+            self.assertEqual(third.returncode, 0, msg=f"stdout:\n{third.stdout}\nstderr:\n{third.stderr}")
+            self.assertIn(f"Pi agent harness-evaluator.md：链接已重指 → {source}", third.stdout)
+            self.assertEqual(os.readlink(link), str(source))
+
+            # 4. 同名真实文件告警跳过，不覆盖
+            link.unlink()
+            link.write_text("# local custom\n", encoding="utf-8")
+            fourth = self._run_init_pi(env)
+            self.assertEqual(fourth.returncode, 0, msg=f"stdout:\n{fourth.stdout}\nstderr:\n{fourth.stderr}")
+            self.assertIn(f"警告: {link} 已存在且不是软链接", fourth.stderr)
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_text(encoding="utf-8"), "# local custom\n")
+
+            # 5. PI_AGENTS_DIR 可覆盖落点，默认目录不再新建软链
+            custom_agents = tmp_path / "custom-agents"
+            env["PI_AGENTS_DIR"] = str(custom_agents)
+            fifth = self._run_init_pi(env)
+            self.assertEqual(fifth.returncode, 0, msg=f"stdout:\n{fifth.stdout}\nstderr:\n{fifth.stderr}")
+            custom_link = custom_agents / "harness-evaluator.md"
+            self.assertTrue(custom_link.is_symlink(), msg=f"PI_AGENTS_DIR 覆盖未生效: {custom_link}")
+            self.assertEqual(os.readlink(custom_link), str(source))
+            self.assertEqual(link.read_text(encoding="utf-8"), "# local custom\n", msg="切换 PI_AGENTS_DIR 后不得再改动默认目录")
+
+            # 6. 不碰 pi/settings.json 模板；全局 skills 严格只含仓内 skills/，绝不含 harness-eval
+            self.assertEqual(template.read_bytes(), template_before, msg="角色同步不得改动 pi/settings.json")
+            merged = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["skills"], [str(ROOT / "skills")])
+            self.assertEqual(len(merged["extensions"]), 1 + 15, msg="受管扩展数不变（1 个自定义 + 15 个受管）")
+            self.assertEqual(symlinks_into(agent_dir, "harness-eval"), [], msg="~/.pi/agent 下不得有指向 harness-eval 的软链")
 
     # ---------- Pi 主版本锁定（pi/version.json + init-pi.sh 版本对齐，全部离线） ----------
 
@@ -805,6 +1018,7 @@ class PiSyncTest(unittest.TestCase):
         )
         fake_npm.chmod(0o755)
         env = os.environ.copy()
+        env.pop("PI_AGENTS_DIR", None)
         env.pop("PI_NPM_REGISTRY", None)
         env.pop("PI_SKIP_INSTALL", None)
         env["PATH"] = f"{bin_dir}:{env['PATH']}"

@@ -6,6 +6,7 @@
 #      并对共用状态目录 ~/.qwen/cliproxyapi/config.yaml 增量补齐 Antigravity 防风控基线（manager.py sync-config）
 #   2. pi/keybindings.json 软链接为 ~/.pi/agent/keybindings.json
 #   3. pi/GLOBAL.md 软链接为 ~/.pi/agent/AGENTS.md（全局指令，跨机同步）
+#   3b. pi/agents/*.md 逐文件软链接进 ~/.pi/agent/agents/（自定义 subagent 角色，如只读 harness-evaluator）
 #   4. plugins/* 逐插件软链接进 ~/.agents/plugins/（复用 lib-plugins.sh）
 #   5. pi/shell.zsh 注册 source 进 ~/.zshrc（标记块，幂等；接入 session-owner launcher）
 #   6. 探测本机 @earendil-works/pi-coding-agent 包路径，软链接 docs/examples/schemas/README.md 到 .agents/skills/pi-docs/
@@ -19,6 +20,7 @@ KEYBINDINGS_SRC="$SCRIPT_DIR/pi/keybindings.json"
 GLOBAL_MD_SRC="$SCRIPT_DIR/pi/GLOBAL.md"
 SHELL_SNIPPET="$SCRIPT_DIR/pi/shell.zsh"
 EXTENSIONS_SRC="$SCRIPT_DIR/pi/extensions"
+AGENTS_SRC="$SCRIPT_DIR/pi/agents"
 SKILLS_SRC="$SCRIPT_DIR/skills"
 PLUGINS_SRC="$SCRIPT_DIR/plugins"
 
@@ -26,6 +28,7 @@ AGENT_DIR="${PI_AGENT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}"
 SETTINGS_TARGET="${PI_SETTINGS_PATH:-$AGENT_DIR/settings.json}"
 KEYBINDINGS_TARGET="${PI_KEYBINDINGS_PATH:-$AGENT_DIR/keybindings.json}"
 GLOBAL_MD_TARGET="${PI_GLOBAL_MD:-$AGENT_DIR/AGENTS.md}"
+AGENTS_DIR="${PI_AGENTS_DIR:-$AGENT_DIR/agents}"
 APPLY_PATCH_TARGET="$AGENT_DIR/bin/apply_patch"
 PI_PLUGINS_TARGET="${PI_PLUGINS_DIR:-$HOME/.agents/plugins}"
 SHELL_RC="${PI_SHELL_RC:-$HOME/.zshrc}"
@@ -39,7 +42,7 @@ usage() {
   cat <<EOF
 用法: ./init-pi.sh [--dry-run] [--skip-install]
 
-将仓库中的 Pi 设置模板、全局指令、扩展、快捷键、shell 包装与跨运行时插件同步到本机，
+将仓库中的 Pi 设置模板、全局指令、扩展、快捷键、subagent 角色、shell 包装与跨运行时插件同步到本机，
 并按 pi/version.json 自动对齐本机 Pi 主版本（精确锁版）。
   --dry-run       只预览将发生的变更，不写入
   --skip-install  跳过 Pi 本体版本对齐（仅同步配置，不调用 npm）
@@ -50,6 +53,7 @@ usage() {
   PI_SETTINGS_PATH    覆盖 settings.json 路径（默认 \$PI_AGENT_DIR/settings.json）
   PI_KEYBINDINGS_PATH 覆盖 keybindings.json 路径（默认 \$PI_AGENT_DIR/keybindings.json）
   PI_GLOBAL_MD        覆盖全局 AGENTS.md 链接目标（默认 \$PI_AGENT_DIR/AGENTS.md）
+  PI_AGENTS_DIR       覆盖 subagent 角色定义链接目录（默认 \$PI_AGENT_DIR/agents）
   PI_PLUGINS_DIR      覆盖跨运行时插件链接目录（默认 ~/.agents/plugins）
   PI_SHELL_RC         覆盖 shell 注册目标（默认 ~/.zshrc）
   PI_PACKAGE_DIR      指定本机 @earendil-works/pi-coding-agent 包目录（默认自动探测）
@@ -431,6 +435,37 @@ else
   echo "Pi 全局指令：已链接 → $GLOBAL_MD_SRC"
 fi
 
+# --- 3b. pi/agents/*.md 逐文件软链接 → ~/.pi/agent/agents/（自定义 subagent 角色；pi-subagents 原生跟随软链扫描 *.md） ---
+# 严格沿用 init-agy.sh 的逐文件写法：不启用 nullglob（避免改变全局 shell 状态），目录为空时跳过；
+# --dry-run 零写入（不创建目录）；同名真实文件告警跳过不覆盖；不触碰 pi/settings.json。
+if [[ -d "$AGENTS_SRC" ]]; then
+  [[ "$DRY_RUN" == 1 ]] || mkdir -p "$AGENTS_DIR"
+  for agent_file in "$AGENTS_SRC"/*.md; do
+    [[ -f "$agent_file" ]] || continue
+    name="$(basename "$agent_file")"
+    link="$AGENTS_DIR/$name"
+    if [[ -L "$link" ]]; then
+      if [[ "$(readlink "$link")" == "$agent_file" ]]; then
+        echo "Pi agent ${name}：链接已正确"
+      elif [[ "$DRY_RUN" == 1 ]]; then
+        echo "[dry-run] Pi agent ${name}：重指链接 → $agent_file"
+      else
+        ln -sfn "$agent_file" "$link"
+        echo "Pi agent ${name}：链接已重指 → $agent_file"
+      fi
+    elif [[ -e "$link" ]]; then
+      echo "警告: $link 已存在且不是软链接，跳过（请手动处理）" >&2
+    elif [[ "$DRY_RUN" == 1 ]]; then
+      echo "[dry-run] Pi agent ${name}：新建链接 → $agent_file"
+    else
+      ln -s "$agent_file" "$link"
+      echo "Pi agent ${name}：已链接 → $agent_file"
+    fi
+  done
+else
+  echo "（无 pi/agents/ 目录，跳过 Pi agent 链接）"
+fi
+
 # --- 4. 跨运行时插件软链接（~/.agents/plugins，排除 pi-worker） ---
 # 遗留整目录软链接：指向本仓 plugins/ → 升级为逐插件链接；指向别处 → 不动
 if [[ -L "$PI_PLUGINS_TARGET" ]]; then
@@ -558,5 +593,5 @@ fi
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "预览完成，未做任何写入。"
 else
-  echo "完成。新开终端（或 source ${SHELL_RC}）使 Pi shell 包装生效，重启 pi 加载设置、全局指令、扩展、快捷键与插件。"
+  echo "完成。新开终端（或 source ${SHELL_RC}）使 Pi shell 包装生效，重启 pi 加载设置、全局指令、扩展、subagent 角色、快捷键与插件。"
 fi
