@@ -467,21 +467,22 @@ function parseJsonLine(line, lineNo, label, onRecord, records, warnings) {
     const obj = JSON.parse(trimmed);
     if (onRecord) onRecord(obj, lineNo);
     else records.push(obj);
-  } catch (e) {
-    warnings.push(`${label}: line ${lineNo} 不是合法 JSON（${e.message}），已跳过`);
+  } catch {
+    // 固定安全文案：绝不拼入 e.message（V8 会附带坏行开头的正文片段，redactDeep 无法剥离）
+    warnings.push(`${label}: line ${lineNo} 不是合法 JSON，已跳过`);
   }
 }
 
 /**
  * 流式读取 JSONL（不一次性载入）；坏行记入 warnings。
  * @param {string} path
- * @param {{onRecord?: (obj: any, lineNo: number) => void}} [opts]
+ * @param {{onRecord?: (obj: any, lineNo: number) => void, label?: string}} [opts] `label` 用于警告中显示的名字（默认 basename(path)）
  * @returns {{records: any[], warnings: string[]}}
  */
 export function readJsonlSafe(path, opts = {}) {
   const records = [];
   const warnings = [];
-  const label = basename(path);
+  const label = typeof opts.label === 'string' && opts.label ? opts.label : basename(path);
   if (isSecretPath(path)) return { records, warnings: [`${label}: 私密路径，拒绝读取`] };
   let fd;
   try {
@@ -534,8 +535,10 @@ export function findExecutable(name) {
 }
 
 /**
- * 经 `zstd -dc` 解压后流式解析 JSONL（stdout 上限 MAX_BUFFER_BYTES）。
- * zstd 不可用、解压失败或文件缺失时返回确定性 warning，绝不抛错。
+ * 经 `zstd -dc` 解压后流式解析 JSONL。
+ * stdout 直接重定向到临时文件（不经 spawnSync 缓冲区，避免 >64MiB 触发 ENOBUFS 整文件降级），
+ * 再用 readJsonlSafe 流式解析；finally 清理临时目录。
+ * zstd 不可用、解压失败或文件缺失时返回确定性 warning（仅含文件名与退出码/错误码，绝不拼入 stderr 原文），绝不抛错。
  * @param {string} path
  * @param {{bin?: string, onRecord?: (obj: any, lineNo: number) => void}} [opts]
  * @returns {{records: any[], warnings: string[]}}
@@ -549,15 +552,21 @@ export function readZstdJsonlSafe(path, opts = {}) {
   const bin = opts.bin || 'zstd';
   const resolved = findExecutable(bin);
   if (!resolved) return { records, warnings: [`${label}: zstd 不可用（${bin}），已跳过`] };
-  const r = spawnSync(resolved, ['-dc', path], { encoding: 'utf8', maxBuffer: MAX_BUFFER_BYTES });
-  if (r.error) return { records, warnings: [`${label}: zstd 执行失败（${r.error.message}），已跳过`] };
-  if (r.status !== 0) {
-    const detail = String(r.stderr || '').trim().split('\n')[0];
-    return { records, warnings: [`${label}: zstd 解压失败（exit code ${r.status}${detail ? `: ${detail}` : ''}），已跳过`] };
+  const tmpDir = mkdtempSync(join(tmpdir(), 'harness-eval-zst-'));
+  const tmpPath = join(tmpDir, 'decompressed.jsonl');
+  let fd;
+  try {
+    fd = openSync(tmpPath, 'w');
+    const r = spawnSync(resolved, ['-dc', path], { stdio: ['ignore', fd, 'pipe'], maxBuffer: MAX_BUFFER_BYTES });
+    closeSync(fd);
+    fd = undefined;
+    if (r.error) return { records, warnings: [`${label}: zstd 执行失败（${r.error.code ?? 'unknown'}），已跳过`] };
+    if (r.status !== 0) return { records, warnings: [`${label}: zstd 解压失败（exit code ${r.status}），已跳过`] };
+    return readJsonlSafe(tmpPath, { onRecord: opts.onRecord, label });
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* 已关闭 */ } }
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 忽略清理失败 */ }
   }
-  const lines = String(r.stdout || '').split('\n');
-  lines.forEach((line, i) => parseJsonLine(line, i + 1, label, opts.onRecord, records, warnings));
-  return { records, warnings };
 }
 
 // ---------------------------------------------------------------------------

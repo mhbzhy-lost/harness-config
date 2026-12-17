@@ -29,7 +29,8 @@ export function charsToEstimatedTokens(chars) {
 }
 
 const turnsOf = (session) => (session && Array.isArray(session.turns) ? session.turns : []);
-const isMainSession = (s) => s.parentSessionId === null || s.parentSessionId === undefined;
+/** 主会话：无父会话且非子代理角色（纵深防御：parentSessionId 为 null 但 agentRole 为 subagent 时仍归为子会话）。 */
+const isMainSession = (s) => (s.parentSessionId === null || s.parentSessionId === undefined) && s.agentRole !== 'subagent';
 const isFiniteNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 const fmt = (v, digits = 2) => (v === null || v === undefined ? 'n/a' : typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(digits)) : String(v));
 

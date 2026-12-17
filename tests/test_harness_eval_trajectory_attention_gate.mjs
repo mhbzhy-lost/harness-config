@@ -2,7 +2,7 @@
 // 仅依赖 Node.js 内置模块；fixture 全部为内存 IR 对象或 OS 临时目录，不触碰真实 ~/. 配置。
 import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -18,6 +18,7 @@ import {
 import {
   evaluateChangeGate, auditResilienceChecklist,
 } from '../harness-eval/scripts/change-gate-eval.mjs';
+import { loadHarnessSessions } from '../harness-eval/scripts/lib/adapters/index.mjs';
 
 const EVAL_ROOT = join(process.cwd(), 'harness-eval');
 const SCRIPTS = Object.freeze({
@@ -251,6 +252,39 @@ describe('维度 3 trajectory-efficiency-audit', () => {
     assert.equal(r.compaction.avgTokensBefore, null);
     assert.equal(r.resilience.hasOnDemandRecall, null);
     assert.equal(r.alerts.filter((a) => a.severity === 'high').length, 0);
+  });
+
+  test('F-d0fd4bed2fc9：Pi 适配器多步只读工具循环端到端 → N=4 且检出只读链', () => {
+    const home = mkTmp('pi-chain-e2e');
+    const iso = (ms) => new Date(ms).toISOString();
+    const rows = [
+      { type: 'session', version: 3, id: 'pi-chain-e2e', timestamp: iso(T0), cwd: '/proj/x' },
+      { type: 'message', id: 'm0', timestamp: iso(T0), message: { role: 'user', content: [{ type: 'text', text: 'audit the repo' }] } },
+    ];
+    ['read', 'grep', 'read', 'read'].forEach((name, i) => {
+      const at = T0 + 1000 * (i + 1);
+      rows.push({ type: 'message', id: `a${i}`, timestamp: iso(at), message: { role: 'assistant', content: [{ type: 'text', text: `step ${i}` }, { type: 'toolCall', id: `c${i}`, name, arguments: {} }], usage: { input: 100 + i, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 200 }, model: 'glm-5.4' } });
+      rows.push({ type: 'message', id: `t${i}`, timestamp: iso(at + 500), message: { role: 'toolResult', toolCallId: `c${i}`, toolName: name, content: [{ type: 'text', text: 'out' }], isError: false, durationMs: 7 } });
+    });
+    const file = join(home, '.pi', 'agent', 'sessions', 'proj', '2026-12-15T10-00-00_pi-chain-e2e.jsonl');
+    mkdirSync(join(home, '.pi', 'agent', 'sessions', 'proj'), { recursive: true });
+    writeFileSync(file, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    const sessions = loadHarnessSessions('pi', { homeDir: home, sinceMs: T0 - MIN });
+    assert.equal(sessions.length, 1, JSON.stringify(sessions.map((s) => s.sessionId)));
+    const s = sessions[0];
+    assert.equal(s.turns.length, 4);
+    const r = auditTrajectoryEfficiency({
+      sessions,
+      resilience: { ...createEmptyConfigSnapshot('pi').resilience, hasAutoCompaction: true, hasOnDemandRecall: false },
+      minChainLength: 3,
+    });
+    assert.equal(r.requests.N, 4);
+    assert.equal(r.requests.mainSessionN, 4);
+    assert.equal(r.requests.subagentN, 0);
+    assert.ok(r.readOnlyChains.chainCount >= 1, JSON.stringify(r.readOnlyChains));
+    assert.ok(r.readOnlyChains.chains.length >= 1);
+    assert.ok(r.readOnlyChains.savedRequestsDeltaN > 0);
+    assertFiniteNumbers(r);
   });
 });
 
@@ -634,6 +668,81 @@ describe('维度 5 change-gate-eval', () => {
     assert.equal(missing.availability, 'missing');
     assert.ok(missing.items.every((i) => i.status === 'unknown'));
     assert.equal(missing.summary.unknown, 6);
+  });
+
+  test('F-f959abfffdb6：--seed 0 不再被静默替换为 42（API + CLI），iterations 仍要求 >= 1', () => {
+    const baseline = [{ taskId: 'a', score: 1, cost: 10 }, { taskId: 'b', score: 1, cost: 10 }];
+    const candidate = [{ taskId: 'a', score: 2, cost: 10 }, { taskId: 'b', score: 2, cost: 9 }];
+    const zero = evaluateChangeGate(baseline, candidate, { seed: 0, iterations: 200 });
+    assert.equal(zero.seed, 0, 'seed 0 必须被保留');
+    const zero2 = evaluateChangeGate(baseline, candidate, { seed: 0, iterations: 200 });
+    assert.equal(JSON.stringify(zero), JSON.stringify(zero2), '同 seed 字节一致');
+    assert.equal(evaluateChangeGate(baseline, candidate, { iterations: 200 }).seed, 42, '未提供 seed 时仍为默认 42');
+    assert.equal(evaluateChangeGate(baseline, candidate, { seed: -1 }).seed, 42, '负数 seed 回退默认');
+    assert.equal(evaluateChangeGate(baseline, candidate, { seed: 1.5 }).seed, 42, '非整数 seed 回退默认');
+    assert.equal(evaluateChangeGate(baseline, candidate, { iterations: 0 }).iterations, 2000, 'iterations 仍要求 >= 1');
+    assert.equal(evaluateChangeGate(baseline, candidate, { seed: '' }).seed, 42, '空串视为未提供');
+    assertFiniteNumbers(zero);
+
+    const dir = mkTmp('gate-seed0');
+    const bPath = join(dir, 'baseline.json');
+    const cPath = join(dir, 'candidate.json');
+    writeFileSync(bPath, JSON.stringify(baseline));
+    writeFileSync(cPath, JSON.stringify(candidate));
+    const r = runNode([SCRIPTS.gate, '--baseline', bPath, '--candidate', cPath, '--seed', '0', '--iterations', '200', '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.seed, 0);
+    assert.equal(out.iterations, 200);
+    const r2 = runNode([SCRIPTS.gate, '--baseline', bPath, '--candidate', cPath, '--seed', '0', '--iterations', '200', '--json']);
+    assert.equal(r2.stdout, r.stdout, '同 seed 两次运行字节一致');
+  });
+
+  test('F-88122a4d5c49：极大有限 score/cost 溢出 → 归一化 null + insufficient_data，绝不输出 Infinity/NaN', () => {
+    const baseline = [{ taskId: 'a', score: -1e308, cost: 1e308 }, { taskId: 'b', score: 0, cost: 1e308 }];
+    const candidate = [{ taskId: 'a', score: 1e308, cost: 1e308 }, { taskId: 'b', score: 0, cost: 1e308 }];
+    const g = evaluateChangeGate(baseline, candidate, { seed: 42, iterations: 200 });
+    assert.equal(g.verdict, 'insufficient_data');
+    assert.equal(g.qualityDelta, null);
+    assert.equal(g.ci95, null);
+    assert.equal(g.bootstrap, null);
+    assert.equal(g.decision, null);
+    assert.equal(g.tasks[0].deltaQ, null, '溢出 deltaQ 应归一化为 null');
+    assert.equal(g.totals.baseline.C, null, '溢出成本总和应归一化为 null');
+    assert.equal(g.totals.candidate.C, null);
+    assert.equal(g.gainRatio, null);
+    assert.ok(g.warnings.some((w) => /溢出/.test(w)), JSON.stringify(g.warnings));
+    assertFiniteNumbers(g);
+
+    // 仅成本溢出（质量正常）
+    const g2 = evaluateChangeGate(
+      [{ taskId: 'a', score: 1, cost: 1e308 }, { taskId: 'b', score: 1, cost: 1e308 }],
+      [{ taskId: 'a', score: 2, cost: 1e308 }, { taskId: 'b', score: 2, cost: 1e308 }],
+      { iterations: 100 },
+    );
+    assert.equal(g2.verdict, 'insufficient_data');
+    assert.equal(g2.totals.baseline.C, null);
+    assert.equal(g2.ci95, null);
+    assertFiniteNumbers(g2);
+
+    // 正常输入不受影响
+    const ok = evaluateChangeGate([{ taskId: 'a', score: 1, cost: 10 }], [{ taskId: 'a', score: 2, cost: 10 }], { iterations: 100 });
+    assert.equal(ok.verdict, 'valid_optimization');
+    assertFiniteNumbers(ok);
+
+    const dir = mkTmp('gate-overflow');
+    const bPath = join(dir, 'baseline.json');
+    const cPath = join(dir, 'candidate.json');
+    writeFileSync(bPath, JSON.stringify(baseline));
+    writeFileSync(cPath, JSON.stringify(candidate));
+    const r = runNode([SCRIPTS.gate, '--baseline', bPath, '--candidate', cPath, '--iterations', '200', '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.verdict, 'insufficient_data');
+    assert.equal(out.decision, null);
+    assert.equal(out.ci95, null);
+    assert.equal(out.tasks[0].deltaQ, null);
+    assertFiniteNumbers(out);
   });
 });
 

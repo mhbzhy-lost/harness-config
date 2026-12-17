@@ -294,14 +294,18 @@ function dateOfPath(p) {
 function parseRollout(path, zstdBin) {
   const session = createEmptySession(HARNESS, basename(path).replace(/^rollout-/, '').replace(/\.(jsonl|zst)$/i, ''), { sourcePath: path });
   let current = null;
+  let currentHasToolResult = false;
   let lastAt = null;
   let sawLastTokenUsage = false;
   const newTurn = (at) => {
     current = makeTurn({ at, model: session.model });
     current.__usage = { last: null, record: null, fallbackUserChars: null, countedUser: false };
+    currentHasToolResult = false;
     session.turns.push(current);
     return current;
   };
+  // 多步工具循环：工具结果回填后，下一个 assistant 侧条目（= 新一次模型请求）开启新轮
+  const stepTurn = (at) => (!current || currentHasToolResult ? newTurn(at) : current);
   const hasUsage = (turn) => Boolean(turn.__usage.last || turn.__usage.record);
   const addUsage = (turn, slot, usage) => {
     if (usage.tokenSource !== 'provider') return;
@@ -369,7 +373,7 @@ function parseRollout(path, zstdBin) {
         continue;
       }
       if (kind === 'agent_message') {
-        const turn = current ?? newTurn(at);
+        const turn = stepTurn(at);
         turn.assistantVisibleChars += visibleChars(payload.message);
         continue;
       }
@@ -392,8 +396,13 @@ function parseRollout(path, zstdBin) {
     }
     if (row.type === 'response_item') {
       const itemType = String(payload.type ?? '');
+      if (itemType === 'function_call_output' || itemType === 'custom_tool_call_output' || itemType === 'local_shell_call_output') {
+        // 工具结果：仅标记本轮已完成工具回填，不开启新轮
+        if (current) currentHasToolResult = true;
+        continue;
+      }
       if (itemType === 'function_call' || itemType === 'custom_tool_call' || itemType === 'local_shell_call') {
-        const turn = current ?? newTurn(at);
+        const turn = stepTurn(at);
         const name = asString(payload.name) ?? itemType;
         turn.toolCalls.push(makeToolCall(name));
         if (classifyToolCategory(name) === 'ask') turn.hadApprovalOrAsk = true;
@@ -404,7 +413,7 @@ function parseRollout(path, zstdBin) {
       if (itemType === 'message') {
         const text = (Array.isArray(payload.content) ? payload.content : []).map((c) => (typeof c?.text === 'string' ? c.text : '')).join('');
         if (payload.role === 'assistant') {
-          const turn = current ?? newTurn(at);
+          const turn = stepTurn(at);
           turn.assistantVisibleChars += visibleChars(text);
         } else if (payload.role === 'user' && !/^<(environment_context|user_instructions|system)/.test(text.trim())) {
           // 旧版 rollout 无 event_msg.user_message：暂存为回退计数；若当前轮已计入真实 user_message 则视为重复，忽略

@@ -392,6 +392,50 @@ describe('auditPrefixCache', () => {
     assert.equal(d2.calls[2].invalidatedPrefixTokens, sum(d2.calls[2].messages.map((m) => m.estimatedTokens)), 'messages 裂口：仅裂口及其后失效');
     assert.equal(d2.weightedMissPenaltyTokens, round(0.5 * (d2.calls[0].invalidatedPrefixTokens + d2.calls[1].invalidatedPrefixTokens + d2.calls[2].invalidatedPrefixTokens), 1));
   });
+
+  test('F-cc711466c4d9 / F-6327b70c3bf6：显式 baselineCallId 未命中（不存在 / 拼错 / 前向引用）→ NOT_COMPARABLE，绝不回退上一条', () => {
+    const head = { system: SYS, tools: [{ name: 'read', description: 'Read a file' }], thinking: { type: 'enabled', budget_tokens: 1024 } };
+    const recs = [
+      call('k0', { ...head, messages: [msg('a')] }),
+      call('k1', { ...head, messages: [msg('a'), msg('b')] }),
+      { ...call('k2', { ...head, messages: [msg('a'), msg('b'), msg('c')] }), baselineCallId: 'nope' },
+      { ...call('k3', { ...head, messages: [msg('a'), msg('b'), msg('c')] }), baselineCallId: 'k0' },
+      { ...call('k4', { ...head, messages: [msg('a'), msg('b'), msg('c')] }), baselineCallId: 'k9' },
+      { ...call('k5', { ...head, messages: [msg('a'), msg('b'), msg('c')] }), baselineCallId: 'k0 ' },
+      call('k6', { ...head, messages: [msg('a'), msg('b'), msg('c')] }, { baselineCallId: '' }),
+    ];
+    const d = auditPayloadDrift(recs, { cacheWeight: 0.2 });
+    const by = Object.fromEntries(d.calls.map((c) => [c.callId, c]));
+    assert.equal(by.k0.relation, 'EPOCH_START');
+    assert.deepEqual([by.k1.relation, by.k1.baselineCallId], ['APPEND_ONLY', 'k0']);
+    // 不存在 / 拼错：不回退上一条（否则会是 APPEND_ONLY）
+    assert.equal(by.k2.relation, 'NOT_COMPARABLE');
+    assert.equal(by.k2.baselineCallId, 'nope');
+    assert.equal(by.k2.epochReason, null);
+    assert.equal(by.k2.firstDifferencePointer, null);
+    assert.equal(by.k2.invalidatedPrefixTokens, null);
+    assert.equal(by.k2.weightedMissPenaltyTokens, null);
+    // 显式基线命中：生效
+    assert.deepEqual([by.k3.relation, by.k3.baselineCallId], ['APPEND_ONLY', 'k0']);
+    // 前向引用：同样 NOT_COMPARABLE
+    assert.equal(by.k4.relation, 'NOT_COMPARABLE');
+    assert.equal(by.k4.baselineCallId, 'k9');
+    assert.equal(by.k4.invalidatedPrefixTokens, null);
+    assert.equal(by.k4.weightedMissPenaltyTokens, null);
+    // 带尾随空格的未命中 id
+    assert.equal(by.k5.relation, 'NOT_COMPARABLE');
+    assert.equal(by.k5.baselineCallId, 'k0 ');
+    // 空串视为未提供 → 回退上一条
+    assert.deepEqual([by.k6.relation, by.k6.baselineCallId], ['IDENTICAL', 'k5']);
+    assert.equal(d.relations.NOT_COMPARABLE, 3);
+    assert.equal(d.warnings.length, 3, JSON.stringify(d.warnings));
+    assert.ok(d.warnings.every((w) => /baselineCallId/.test(w)), JSON.stringify(d.warnings));
+    assertNoNaN(d);
+    assertClean(d, 'drift-baseline-miss');
+    // 未命中记录不得计入失效前缀与惩罚
+    assert.equal(d.invalidatedPrefixTokens, by.k0.invalidatedPrefixTokens);
+    assert.equal(d.weightedMissPenaltyTokens, round(0.8 * d.invalidatedPrefixTokens, 1));
+  });
 });
 
 // ===========================================================================
@@ -547,6 +591,44 @@ describe('auditLeverageRoi', () => {
     assertNoNaN(roi);
     // JSON 序列化后无 NaN/Infinity 字面量
     assert.ok(!/NaN|Infinity/.test(JSON.stringify(roi)));
+  });
+
+  test('F-55860eea6e4f：mcpInvocations 与 turn.toolCalls 同源调用只计一次时间戳（halfLifeScore 不翻倍）', () => {
+    const home = mkTmp('pi-mcp-dedupe');
+    const snap = buildSnapshot(home);
+    const turn = makeTurn({
+      index: 0,
+      at: T0,
+      inputTokens: 1000,
+      cacheReadTokens: 500,
+      tokenSource: 'provider',
+      toolCalls: [makeToolCall('mcp__demo__t1')],
+    });
+    const session = createEmptySession('pi', 'p1', {
+      startedAt: T0,
+      turns: [turn],
+      mcpInvocations: [{ server: 'demo', tool: 't1', turnIndex: 0, at: T0 }],
+    });
+    const roi = auditLeverageRoi({ harnesses: ['pi'], configs: { pi: snap }, sessions: { pi: [session] }, nowMs: NOW, contextWindow: 200000 });
+    const mcp = roi.harnesses[0].mcpServers.find((s) => s.name === 'demo');
+    assert.equal(mcp.reuseCount, 1, '按 (session, turn) 去重');
+    const single = round(2 ** (-2 / 30));
+    assert.equal(mcp.halfLifeScore, single, `halfLifeScore 应为单次衰减值 ${single}，实际 ${mcp.halfLifeScore}`);
+    assert.notEqual(mcp.halfLifeScore, round(2 * single), '不得因双来源而翻倍');
+    assert.equal(mcp.lastInvokedAt, new Date(T0).toISOString());
+    assert.equal(mcp.toolCountObserved, 1);
+    // 仅 mcpInvocations 缺 at 时由 turn.at 补全
+    const session2 = createEmptySession('pi', 'p2', {
+      startedAt: T0,
+      turns: [makeTurn({ index: 0, at: T0, inputTokens: 1000, cacheReadTokens: 500, tokenSource: 'provider', toolCalls: [makeToolCall('mcp__demo__t1')] })],
+      mcpInvocations: [{ server: 'demo', tool: 't1', turnIndex: 0, at: null }],
+    });
+    const roi2 = auditLeverageRoi({ harnesses: ['pi'], configs: { pi: snap }, sessions: { pi: [session2] }, nowMs: NOW, contextWindow: 200000 });
+    const mcp2 = roi2.harnesses[0].mcpServers.find((s) => s.name === 'demo');
+    assert.equal(mcp2.reuseCount, 1);
+    assert.equal(mcp2.halfLifeScore, single, 'turn.at 应补全缺失的 inv.at');
+    assertNoNaN(roi);
+    assertNoNaN(roi2);
   });
 
   test('N_P = 0 → 全部 no_traffic；无逐技能遥测时给出 caveat 而非伪造调用数', () => {

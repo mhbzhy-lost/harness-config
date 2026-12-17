@@ -16,11 +16,15 @@ import {
   estimateTokens, summarizeCommand, sanitizeText, redactDeep, assertNoSecrets, isSecretPath,
   classifyToolCategory, parseMcpToolName, isMainModule, readJsonSafe, readJsoncSafe, readJsonlSafe,
   readZstdJsonlSafe, querySqliteReadOnly, createEmptyConfigSnapshot, createEmptySession,
-  parseCommonCliArgs, parseFrontmatter,
+  parseCommonCliArgs, parseFrontmatter, makeTurn,
 } from '../harness-eval/scripts/lib/ir.mjs';
 import {
   SUPPORTED_HARNESSES, detectHarnesses, loadHarnessConfig, loadHarnessSessions,
 } from '../harness-eval/scripts/lib/adapters/index.mjs';
+import { findReadOnlyChains } from '../harness-eval/scripts/trajectory-efficiency-audit.mjs';
+import { auditAttentionRouting } from '../harness-eval/scripts/attention-routing-audit.mjs';
+
+const PREFIX_CLI = join(process.cwd(), 'harness-eval/scripts/prefix-cache-audit.mjs');
 
 const IR_URL = pathToFileURL(join(process.cwd(), 'harness-eval/scripts/lib/ir.mjs')).href;
 const TMP_ROOTS = [];
@@ -1233,3 +1237,208 @@ function restoreEnv(env) {
     if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 }
+
+/** 统计 readZstdJsonlSafe 遗留的临时目录数（必须恒为 0）。 */
+function countZstdTempDirs() {
+  return readdirSync(tmpdir()).filter((n) => n.startsWith('harness-eval-zst-')).length;
+}
+
+/** 写一行 JSONL（对象自动序列化）。 */
+function jsonl(rows) {
+  return `${rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n')}\n`;
+}
+
+// ===========================================================================
+// 整分支审查 r-mxrazyye-31c80c 定向修复回归
+// ===========================================================================
+describe('定向修复回归（r-mxrazyye-31c80c）', () => {
+  test('F-192a475488da：Qwen settings.mcpServers 进入快照，env 与凭据隔离', () => {
+    const home = mkTmp('qwen-mcp');
+    writeFile(join(home, '.qwen', 'settings.json'), {
+      model: 'qwen4-max-preview',
+      env: { OPENAI_API_KEY: 'sk-CANARY_QWEN_ENV' },
+      mcpServers: {
+        demo: { command: 'npx', args: ['--api-key', 'sk-CANARY_QWEN_MCP', '-y', 'server'], env: { API_KEY: 'sk-CANARY_QWEN_MCP_ENV' } },
+        remote: { url: 'https://user:pw@mcp.example.com/x?token=abc', type: 'http', env: { TOKEN: 'sk-CANARY_QWEN_MCP_ENV2' }, headers: { 'X-Api-Key': 'sk-CANARY_QWEN_MCP_HDR' } },
+      },
+    });
+    const snap = loadHarnessConfig('qwen', { homeDir: home });
+    assert.equal(snap.availability, 'present');
+    assert.equal(snap.mcpServers.length, 2, JSON.stringify(snap.mcpServers));
+    assert.deepEqual(snap.mcpServers.map((s) => s.name).sort(), ['demo', 'remote']);
+    const demo = snap.mcpServers.find((s) => s.name === 'demo');
+    assert.equal(demo.transport, 'stdio');
+    assert.equal(demo.commandSummary, 'npx (4 args)');
+    const remote = snap.mcpServers.find((s) => s.name === 'remote');
+    assert.equal(remote.transport, 'http');
+    assert.equal(remote.urlHost, 'mcp.example.com');
+    const text = JSON.stringify(snap);
+    for (const c of ['sk-CANARY_QWEN_ENV', 'sk-CANARY_QWEN_MCP', 'sk-CANARY_QWEN_MCP_ENV', 'sk-CANARY_QWEN_MCP_ENV2', 'sk-CANARY_QWEN_MCP_HDR', 'user:pw', 'token=abc']) {
+      assert.ok(!text.includes(c), `Qwen 快照泄露 ${c}`);
+    }
+    for (const s of snap.mcpServers) assert.ok(!('env' in s) && !('headers' in s), '不得透出 env / headers');
+  });
+
+  test('F-4a9ab39b906e：坏行警告绝不携带原文片段（readJsonlSafe / readZstdJsonlSafe / CLI JSON + Markdown）', () => {
+    const PRIVATE = 'PRIVATE_MEETING_NOTES_ALPHA_999';
+    const dir = mkTmp('badline');
+    const body = `{"a":1}\n${PRIVATE} 这是一段普通私密正文，不是合法 JSON\n{"a":2}\n`;
+    writeFileSync(join(dir, 'notes.jsonl'), body);
+    const r = readJsonlSafe(join(dir, 'notes.jsonl'));
+    assert.deepEqual(r.records.map((x) => x.a), [1, 2]);
+    assert.equal(r.warnings.length, 1);
+    assert.match(r.warnings[0], /line 2/);
+    assert.ok(!r.warnings[0].includes(PRIVATE), `warning 泄露原文: ${r.warnings[0]}`);
+    assert.ok(!JSON.stringify(r).includes(PRIVATE));
+
+    // zstd 路径：成功解压 + 坏行
+    const fakeZstd = join(dir, 'fake-zstd.sh');
+    writeFileSync(fakeZstd, '#!/bin/sh\nexec cat "$2"\n');
+    chmodSync(fakeZstd, 0o755);
+    writeFileSync(join(dir, 'notes.zst'), body);
+    const z = readZstdJsonlSafe(join(dir, 'notes.zst'), { bin: fakeZstd });
+    assert.deepEqual(z.records.map((x) => x.a), [1, 2]);
+    assert.equal(z.warnings.length, 1);
+    assert.match(z.warnings[0], /notes\.zst/, '警告应保留原 .zst 文件名');
+    assert.ok(!z.warnings[0].includes(PRIVATE), `zstd warning 泄露原文: ${z.warnings[0]}`);
+
+    // zstd 失败：stderr 里的私密正文不得进入 warning
+    const leaking = join(dir, 'leaking-zstd.sh');
+    writeFileSync(leaking, `#!/bin/sh\necho "${PRIVATE} stderr detail" >&2\nexit 3\n`);
+    chmodSync(leaking, 0o755);
+    const bad = readZstdJsonlSafe(join(dir, 'notes.zst'), { bin: leaking });
+    assert.deepEqual(bad.records, []);
+    assert.equal(bad.warnings.length, 1);
+    assert.match(bad.warnings[0], /exit code 3/);
+    assert.ok(!bad.warnings[0].includes(PRIVATE), `zstd 失败 warning 泄露 stderr: ${bad.warnings[0]}`);
+
+    // CLI：JSON 与 Markdown 报告均不得出现私密正文
+    const home = mkTmp('badline-home');
+    writeFile(join(home, '.pi', 'agent', 'sessions', 'proj', '2026-12-15T10-00-00_badline.jsonl'), jsonl([
+      { type: 'session', version: 3, id: 'badline', timestamp: iso(T0), cwd: '/proj/x' },
+      { type: 'message', id: 'm1', timestamp: iso(T0), message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } },
+      { type: 'message', id: 'm2', timestamp: iso(T0 + 1000), message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 12 }, model: 'glm-5.4' } },
+      `${PRIVATE} 普通私密正文，不是合法 JSON`,
+    ]));
+    for (const fmt of ['--json', '--markdown']) {
+      const out = spawnSync(process.execPath, [PREFIX_CLI, '--harness', 'pi', '--home', home, '--days', '30', fmt], { encoding: 'utf8' });
+      assert.equal(out.status, 0, out.stderr);
+      assert.ok(!out.stdout.includes(PRIVATE), `${fmt} 输出泄露私密正文`);
+      assert.ok(!out.stderr.includes(PRIVATE), `${fmt} stderr 泄露私密正文`);
+      assert.ok(out.stdout.includes('不是合法 JSON'), `${fmt} 应保留坏行警告`);
+    }
+  });
+
+  test('F-d0fd4bed2fc9：>65MiB 解压输出完整解析（无 ENOBUFS）且无残余临时目录', () => {
+    const dir = mkTmp('zstd-big');
+    const N = 20000;
+    const pad = 'x'.repeat(3400);
+    const parts = [];
+    for (let i = 0; i < N; i += 1) parts.push(JSON.stringify({ i, pad }));
+    const zst = join(dir, 'big.zst');
+    writeFileSync(zst, `${parts.join('\n')}\n`);
+    assert.ok(statSync(zst).size > 65 * 1024 * 1024, `fixture 应 > 65MiB，实际 ${statSync(zst).size}`);
+    const fakeZstd = join(dir, 'fake-zstd.sh');
+    writeFileSync(fakeZstd, '#!/bin/sh\nexec cat "$2"\n');
+    chmodSync(fakeZstd, 0o755);
+    const before = countZstdTempDirs();
+    const t0 = Date.now();
+    const r = readZstdJsonlSafe(zst, { bin: fakeZstd });
+    const elapsed = Date.now() - t0;
+    assert.equal(r.records.length, N, `应完整解析 ${N} 行，实际 ${r.records.length}（warnings=${JSON.stringify(r.warnings)}）`);
+    assert.equal(r.records[0].i, 0);
+    assert.equal(r.records[N - 1].i, N - 1);
+    assert.deepEqual(r.warnings, []);
+    assert.ok(!r.warnings.some((w) => /ENOBUFS/.test(w)));
+    assert.equal(countZstdTempDirs(), before, '不得残留临时目录');
+    assert.ok(elapsed < 2000, `耗时 ${elapsed}ms 应 < 2000ms`);
+  });
+
+  test('F-d0fd4bed2fc9：Pi 单条 user 触发 4 次连续 assistant 只读工具调用 → 4 个 turn', () => {
+    const home = mkTmp('pi-chain');
+    const rows = [
+      { type: 'session', version: 3, id: 'pi-chain', timestamp: iso(T0), cwd: '/proj/x' },
+      { type: 'message', id: 'm0', timestamp: iso(T0), message: { role: 'user', content: [{ type: 'text', text: 'audit the repo' }] } },
+    ];
+    ['read', 'grep', 'read', 'read'].forEach((name, i) => {
+      const at = T0 + 1000 * (i + 1);
+      rows.push({ type: 'message', id: `a${i}`, timestamp: iso(at), message: { role: 'assistant', content: [{ type: 'text', text: `step ${i}` }, { type: 'toolCall', id: `c${i}`, name, arguments: {} }], usage: { input: 100 + i, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 200 }, model: 'glm-5.4' } });
+      rows.push({ type: 'message', id: `t${i}`, timestamp: iso(at + 500), message: { role: 'toolResult', toolCallId: `c${i}`, toolName: name, content: [{ type: 'text', text: 'out' }], isError: false, durationMs: 7 } });
+    });
+    writeFile(join(home, '.pi', 'agent', 'sessions', 'proj', '2026-12-15T10-00-00_pi-chain.jsonl'), jsonl(rows));
+    const sessions = loadHarnessSessions('pi', { homeDir: home, sinceMs: T0 - HOUR });
+    const s = sessions.find((x) => x.sessionId === 'pi-chain');
+    assert.ok(s, JSON.stringify(sessions.map((x) => x.sessionId)));
+    assert.equal(s.turns.length, 4, '每个 assistant 步骤应独立成轮');
+    assert.deepEqual(s.turns.map((t) => t.toolCalls.map((c) => c.name)), [['read'], ['grep'], ['read'], ['read']]);
+    assert.equal(s.turns[0].userWriteChars, 'audit the repo'.length);
+    for (const t of s.turns.slice(1)) {
+      assert.equal(t.userWriteChars, 0, '后续轮不得继承首轮用户输入');
+      assert.equal(t.userVisibleChars, 0);
+    }
+    for (const t of s.turns) assert.equal(t.toolCalls[0].durationMs, 7, 'toolResult 应回填到紧邻的前一个 assistant 轮');
+    const chains = findReadOnlyChains(s.turns, 3);
+    assert.ok(chains.length >= 1, `应检出只读链: ${JSON.stringify(s.turns.map((t) => [t.userWriteChars, t.toolCalls.map((c) => c.name)]))}`);
+    assert.ok(chains.reduce((a, c) => a + c.savedRequests, 0) > 0);
+    assertClean(sessions, 'pi chain');
+  });
+
+  test('F-d0fd4bed2fc9：Claude 同 message.id 流式分块不拆轮，不同 id / 无 id 拆轮', () => {
+    const home = mkTmp('claude-chain');
+    const usage = (i) => ({ input_tokens: 10 + i, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 });
+    const rows = [
+      { type: 'user', sessionId: 'cl-chain', timestamp: iso(T0), isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: 'go' }] } },
+      { type: 'assistant', sessionId: 'cl-chain', timestamp: iso(T0 + 100), isSidechain: false, message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: 'thinking' }], usage: usage(0), model: 'claude-x' } },
+      { type: 'assistant', sessionId: 'cl-chain', timestamp: iso(T0 + 200), isSidechain: false, message: { id: 'msg_1', role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'Read', input: {} }], usage: usage(0), model: 'claude-x' } },
+      { type: 'user', sessionId: 'cl-chain', timestamp: iso(T0 + 300), isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'file' }] } },
+      { type: 'assistant', sessionId: 'cl-chain', timestamp: iso(T0 + 400), isSidechain: false, message: { id: 'msg_2', role: 'assistant', content: [{ type: 'tool_use', id: 'c2', name: 'Grep', input: {} }], usage: usage(1), model: 'claude-x' } },
+      { type: 'user', sessionId: 'cl-chain', timestamp: iso(T0 + 500), isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: 'hits' }] } },
+      { type: 'assistant', sessionId: 'cl-chain', timestamp: iso(T0 + 600), isSidechain: false, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'c3', name: 'Read', input: {} }], usage: usage(2), model: 'claude-x' } },
+    ];
+    writeFile(join(home, '.claude', 'projects', '-proj-x', 'cl-chain.jsonl'), jsonl(rows));
+    const sessions = loadHarnessSessions('claude', { homeDir: home, sinceMs: T0 - HOUR });
+    const s = sessions.find((x) => x.sessionId === 'cl-chain');
+    assert.ok(s, JSON.stringify(sessions.map((x) => x.sessionId)));
+    assert.equal(s.turns.length, 3, 'msg_1 的两块合并为 1 轮；msg_2 与无 id 行各自开新轮');
+    assert.deepEqual(s.turns.map((t) => t.toolCalls.map((c) => c.name)), [['Read'], ['Grep'], ['Read']]);
+    assert.equal(s.turns[0].assistantVisibleChars, 'thinking'.length);
+  });
+
+  test('F-d0fd4bed2fc9：Qwen 多步工具循环按 assistant 行拆轮', () => {
+    const home = mkTmp('qwen-chain');
+    const rows = [{ type: 'user', timestamp: iso(T0), sessionId: 'qw-chain', message: { role: 'user', parts: [{ text: 'go' }] } }];
+    ['read_file', 'grep_search', 'read_file'].forEach((name, i) => {
+      rows.push({ type: 'assistant', timestamp: iso(T0 + 1000 * (i + 1)), sessionId: 'qw-chain', model: 'qwen4-max-preview', message: { role: 'model', parts: [{ functionCall: { id: `c${i}`, name, args: {} } }] }, usageMetadata: { promptTokenCount: 100 + i, candidatesTokenCount: 10, thoughtsTokenCount: 0, totalTokenCount: 200 } });
+      rows.push({ type: 'tool_result', timestamp: iso(T0 + 1000 * (i + 1) + 500), sessionId: 'qw-chain', message: { role: 'user', parts: [{ functionResponse: { id: `c${i}`, name, response: { output: 'x' } } }] } });
+    });
+    writeFile(join(home, '.qwen', 'projects', '-proj-x', 'chats', 'qw-chain.jsonl'), jsonl(rows));
+    const sessions = loadHarnessSessions('qwen', { homeDir: home, sinceMs: T0 - HOUR });
+    const s = sessions.find((x) => x.sessionId === 'qw-chain');
+    assert.ok(s, JSON.stringify(sessions.map((x) => x.sessionId)));
+    assert.equal(s.turns.length, 3, '每个 assistant 行一个轮');
+    assert.deepEqual(s.turns.map((t) => t.toolCalls.map((c) => c.name)), [['read_file'], ['grep_search'], ['read_file']]);
+    for (const t of s.turns.slice(1)) assert.equal(t.userWriteChars, 0);
+  });
+
+  test('F-2d40713d1c73：主目录内 isSidechain 且无 parentSessionId → subagent，attention 归入子会话', () => {
+    const home = mkTmp('claude-side');
+    writeFile(join(home, '.claude', 'projects', '-proj-x', 'main-s1.jsonl'), jsonl([
+      { type: 'user', sessionId: 'main-s1', timestamp: iso(T0), isSidechain: true, message: { role: 'user', content: [{ type: 'text', text: 'sub task' }] } },
+      { type: 'assistant', sessionId: 'main-s1', timestamp: iso(T0 + 100), isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'sub done' }], usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 }, model: 'claude-x' } },
+    ]));
+    const sessions = loadHarnessSessions('claude', { homeDir: home, sinceMs: T0 - HOUR });
+    assert.equal(sessions.length, 1);
+    const s = sessions[0];
+    assert.equal(s.agentRole, 'subagent');
+    assert.equal(s.parentSessionId, 'main-s1');
+    const audit = auditAttentionRouting({ sessions });
+    assert.equal(audit.mainSessionCount, 0, 'sidechain 不得被归为主会话');
+    assert.equal(audit.subagentSessionCount, 1);
+
+    // 纵深防御：parentSessionId 为 null 但 agentRole === subagent 时仍归为子会话
+    const fake = createEmptySession('claude', 'x', { agentRole: 'subagent', turns: [makeTurn({ at: T0, assistantVisibleChars: 8 })] });
+    const a2 = auditAttentionRouting({ sessions: [fake] });
+    assert.equal(a2.mainSessionCount, 0);
+    assert.equal(a2.subagentSessionCount, 1);
+  });
+});

@@ -177,24 +177,37 @@ function collectSkillUse(sessions) {
 function collectMcpUse(sessions) {
   const map = new Map();
   for (const session of sessions) {
+    // 同一调用可能同时出现在 mcpInvocations 与 turn.toolCalls 两个来源：
+    // 按 (server, turnKey) 去重时间戳（优先 mcpInvocations.at，缺失时由 turn.at 补全），避免 halfLifeScore 翻倍
+    const timeByKey = new Map();
+    const noteTime = (serverKey, key, ms) => {
+      if (ms === null) return;
+      const k = `${serverKey}\u0000${key}`;
+      if (!timeByKey.has(k)) timeByKey.set(k, { serverKey, ms });
+    };
     const invs = Array.isArray(session?.mcpInvocations) ? session.mcpInvocations : [];
     invs.forEach((inv, k) => {
       if (!isPlainObject(inv) || typeof inv.server !== 'string' || !inv.server) return;
-      const u = useFor(map, normName(inv.server));
-      u.requests.add(turnKeyOf(session, inv, k));
+      const serverKey = normName(inv.server);
+      const u = useFor(map, serverKey);
+      const key = turnKeyOf(session, inv, k);
+      u.requests.add(key);
       if (typeof inv.tool === 'string' && inv.tool) u.tools.add(inv.tool);
-      pushTime(u, inv, null);
+      noteTime(serverKey, key, toMillis(inv?.at));
     });
     for (const turn of Array.isArray(session?.turns) ? session.turns : []) {
       for (const tc of Array.isArray(turn?.toolCalls) ? turn.toolCalls : []) {
         if (!isPlainObject(tc) || tc.category !== 'mcp' || typeof tc.mcpServer !== 'string' || !tc.mcpServer) continue;
-        const u = useFor(map, normName(tc.mcpServer));
-        u.requests.add(turnKeyOf(session, { turnIndex: turn.index }, 0));
+        const serverKey = normName(tc.mcpServer);
+        const u = useFor(map, serverKey);
+        const key = turnKeyOf(session, { turnIndex: turn.index }, 0);
+        u.requests.add(key);
         const tool = typeof tc.mcpTool === 'string' && tc.mcpTool ? tc.mcpTool : tc.name;
         if (typeof tool === 'string' && tool) u.tools.add(tool);
-        pushTime(u, null, turn);
+        noteTime(serverKey, key, toMillis(turn?.at));
       }
     }
+    for (const { serverKey, ms } of timeByKey.values()) useFor(map, serverKey).timestamps.push(ms);
   }
   return map;
 }

@@ -20,7 +20,8 @@ const READ_ONLY_FILE_TOOLS = new Set(['read', 'readfile', 'readfilecontent', 'vi
 // 基础辅助
 // ---------------------------------------------------------------------------
 const turnsOf = (session) => (session && Array.isArray(session.turns) ? session.turns : []);
-const isMainSession = (s) => s.parentSessionId === null || s.parentSessionId === undefined;
+/** 主会话：无父会话且非子代理角色（纵深防御：parentSessionId 为 null 但 agentRole 为 subagent 时仍归为子会话）。 */
+const isMainSession = (s) => (s.parentSessionId === null || s.parentSessionId === undefined) && s.agentRole !== 'subagent';
 const isSubagentSession = (s) => !isMainSession(s);
 const isFiniteNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 const normalizeName = (name) => (typeof name === 'string' ? name.toLowerCase().replace(/[^a-z0-9]/g, '') : '');

@@ -6,7 +6,7 @@ import { join, basename } from 'node:path';
 
 import {
   createEmptyConfigSnapshot, createEmptySession, makeTurn, makeToolCall, resolveRootDir, statSafe, listDirSafe,
-  readJsonSafe, describeInstruction, describeSkill, describeAgentFile, collectHooks, readJsonlSafe,
+  readJsonSafe, describeInstruction, describeSkill, describeAgentFile, describeMcpServer, collectHooks, readJsonlSafe,
   toCount, toMillis, visibleChars, estimateTokens, classifyToolCategory, parseMcpToolName, expandHome, normalizeWindow,
   sliceSessions, inWindow, finalizeSession,
 } from '../ir.mjs';
@@ -85,6 +85,11 @@ export function loadConfig(opts = {}) {
   }
 
   snap.hooks.push(...collectHooks(settings.hooks, 'settings.json'));
+  // MCP：settings.mcpServers（仅命令摘要 / URL host，env 与 headers 等凭据字段一律不进入 IR）
+  const mcpServers = settings.mcpServers && typeof settings.mcpServers === 'object' && !Array.isArray(settings.mcpServers) ? settings.mcpServers : {};
+  for (const [name, cfg] of Object.entries(mcpServers)) {
+    if (cfg && typeof cfg === 'object') snap.mcpServers.push(describeMcpServer(name, cfg));
+  }
   snap.routing.model = asString(settings.model);
   snap.routing.fastModel = asString(settings.fastModel);
   snap.resilience.hasHookGuard = snap.hooks.length > 0;
@@ -114,9 +119,11 @@ export function normalizeQwenUsage(m) {
 function parseChat(path) {
   const session = createEmptySession(HARNESS, basename(path).replace(/\.jsonl$/i, ''), { sourcePath: path });
   let current = null;
+  let currentHasAssistant = false;
   let lastAt = null;
   const newTurn = (at) => {
     current = makeTurn({ at, model: session.model });
+    currentHasAssistant = false;
     session.turns.push(current);
     return current;
   };
@@ -137,7 +144,10 @@ function parseChat(path) {
         return;
       }
       if (row.type === 'assistant') {
-        const turn = current ?? newTurn(at);
+        // 多步工具循环：每次 assistant（= 一次模型请求）开启新轮，tool_result 回填到紧邻的前一个 assistant 轮
+        if (!current || currentHasAssistant) newTurn(at);
+        currentHasAssistant = true;
+        const turn = current;
         if (asString(row.model)) { turn.model = row.model; session.model ??= row.model; }
         for (const part of parts) {
           if (!part || typeof part !== 'object') continue;

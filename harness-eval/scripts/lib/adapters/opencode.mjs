@@ -155,8 +155,10 @@ function buildSession(row, messages, parts) {
     else partsByMessage.set(part.message_id, [part]);
   }
   let current = null;
+  let currentHasAssistant = false;
   const newTurn = (at) => {
     current = makeTurn({ at, model: session.model });
+    currentHasAssistant = false;
     session.turns.push(current);
     return current;
   };
@@ -177,7 +179,10 @@ function buildSession(row, messages, parts) {
       continue;
     }
     if (type === 'assistant') {
-      const turn = current ?? newTurn(at);
+      // 多步工具循环：每条 assistant 消息（= 一次模型请求）开启新轮；tool part 归属本轮
+      if (!current || currentHasAssistant) newTurn(at);
+      currentHasAssistant = true;
+      const turn = current;
       if (asString(data.model?.id) ?? asString(data.modelID)) {
         turn.model = asString(data.model?.id) ?? asString(data.modelID);
         session.model ??= turn.model;

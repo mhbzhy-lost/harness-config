@@ -135,6 +135,7 @@ function parseTranscript(path, sessionId, sub) {
     agentRole: sub?.role ?? 'main',
   });
   let current = null;
+  let currentHasAssistant = false;
   let lastAt = null;
   const acc = [];
   const ensureTurn = (at) => {
@@ -146,6 +147,12 @@ function parseTranscript(path, sessionId, sub) {
     }
     return current;
   };
+  // 多步工具循环：每个 PLANNER_RESPONSE（= 一次模型步骤）开启新轮；GENERIC 工具结果行仅归属当前轮
+  const startTurn = (at) => {
+    current = null;
+    currentHasAssistant = false;
+    return ensureTurn(at);
+  };
   const { warnings } = readJsonlSafe(path, {
     onRecord: (row) => {
       if (!row || typeof row !== 'object') return;
@@ -155,15 +162,15 @@ function parseTranscript(path, sessionId, sub) {
       const source = String(row.source ?? '');
       if (type === 'USER_INPUT') {
         // 用户输入开启新一轮；子代理的注入提示（SYSTEM 来源）仅计可见字符
-        current = null;
-        const turn = ensureTurn(at);
+        const turn = startTurn(at);
         const chars = visibleChars(row.content);
         turn.userVisibleChars += chars;
         if (source.startsWith('USER')) turn.userWriteChars += chars;
         return;
       }
       if (type === 'PLANNER_RESPONSE') {
-        const turn = ensureTurn(at);
+        const turn = currentHasAssistant ? startTurn(at) : ensureTurn(at);
+        currentHasAssistant = true;
         turn.assistantVisibleChars += visibleChars(row.content);
         if (asString(row.model)) { turn.model = row.model; session.model ??= row.model; }
         for (const call of Array.isArray(row.tool_calls) ? row.tool_calls : []) {

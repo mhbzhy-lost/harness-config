@@ -113,9 +113,13 @@ function isInjectedUserText(row, text) {
 function parseTranscript(path, { parentSessionId = null, agentRole = 'main' } = {}) {
   const session = createEmptySession(HARNESS, basename(path).replace(/\.jsonl$/i, ''), { sourcePath: path, parentSessionId, agentRole });
   let current = null;
+  let currentHasAssistant = false;
+  let currentMsgId = null;
   let lastAt = null;
   const newTurn = (at) => {
     current = makeTurn({ at, model: session.model });
+    currentHasAssistant = false;
+    currentMsgId = null;
     session.turns.push(current);
     return current;
   };
@@ -124,10 +128,18 @@ function parseTranscript(path, { parentSessionId = null, agentRole = 'main' } = 
       if (!row || typeof row !== 'object') return;
       const at = toMillis(row.timestamp);
       if (typeof at === 'number') lastAt = lastAt === null ? at : Math.max(lastAt, at);
-      if (asString(row.sessionId) && session.agentRole === 'main') session.sessionId = row.sessionId;
+      // 先判定 sidechain（必须在覆盖 session.sessionId 之前）：主目录内的 sidechain 行属于子代理，
+      // 其 sessionId 是主会话 id，不得当作本会话 id，且无 parentSessionId 时回退为 row.sessionId
+      const rowSessionId = asString(row.sessionId);
+      const rowParentId = asString(row.parentSessionId);
+      if (row.isSidechain === true) {
+        session.agentRole = 'subagent';
+        if (session.parentSessionId === null) session.parentSessionId = rowParentId ?? rowSessionId ?? 'inline-sidechain';
+      } else if (rowSessionId && session.agentRole === 'main') {
+        session.sessionId = rowSessionId;
+      }
       if (session.startedAt === null && typeof at === 'number') session.startedAt = at;
-      if (row.isSidechain === true && session.agentRole === 'main') session.agentRole = 'subagent';
-      if (session.parentSessionId === null && asString(row.parentSessionId)) session.parentSessionId = row.parentSessionId;
+      if (session.parentSessionId === null && rowParentId) session.parentSessionId = rowParentId;
       const content = Array.isArray(row.message?.content) ? row.message.content : typeof row.message?.content === 'string' ? [{ type: 'text', text: row.message.content }] : [];
       if (row.type === 'user') {
         let text = '';
@@ -145,7 +157,12 @@ function parseTranscript(path, { parentSessionId = null, agentRole = 'main' } = 
         return;
       }
       if (row.type === 'assistant') {
-        const turn = current ?? newTurn(at);
+        // 多步工具循环：每次模型请求开启新轮；同一请求的多块流式消息共享非空 message.id，不拆轮
+        const msgId = asString(row.message?.id);
+        if (!current || (currentHasAssistant && !(currentMsgId && msgId && currentMsgId === msgId))) newTurn(at);
+        currentHasAssistant = true;
+        if (msgId) currentMsgId = msgId;
+        const turn = current;
         if (asString(row.message?.model)) { turn.model = row.message.model; session.model ??= row.message.model; }
         for (const part of content) {
           if (!part || typeof part !== 'object') continue;

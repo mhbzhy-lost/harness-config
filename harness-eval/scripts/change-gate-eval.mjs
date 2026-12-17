@@ -53,9 +53,11 @@ function bootstrapMeans(deltas, seed, iterations) {
 // ---------------------------------------------------------------------------
 const isFiniteNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 
-function intOr(v, fallback) {
+/** 整数参数归一：非有限 / 非整数 / 小于 min 时回退默认值（空串与纯空白视为未提供）。 */
+function intOr(v, fallback, min = 1) {
+  if (typeof v === 'string' && !v.trim()) return fallback;
   const n = typeof v === 'number' || typeof v === 'string' ? Number(v) : NaN;
-  return Number.isInteger(n) && n > 0 ? n : fallback;
+  return Number.isInteger(n) && n >= min ? n : fallback;
 }
 
 function finiteOr(v, fallback) {
@@ -103,8 +105,8 @@ function normalizeItems(raw, side, counters, warnings) {
  */
 export function evaluateChangeGate(baseline, candidate, opts = {}) {
   const o = opts && typeof opts === 'object' ? opts : {};
-  const seed = intOr(o.seed, DEFAULTS.seed);
-  const iterations = intOr(o.iterations, DEFAULTS.iterations);
+  const seed = intOr(o.seed, DEFAULTS.seed, 0); // seed 允许 0（合法的 mulberry32 种子）
+  const iterations = intOr(o.iterations, DEFAULTS.iterations, 1);
   const epsilon = finiteOr(o.epsilon, DEFAULTS.epsilon);
   const warnings = [];
   const counters = { invalid: { baseline: 0, candidate: 0 }, duplicates: { baseline: 0, candidate: 0 } };
@@ -129,6 +131,42 @@ export function evaluateChangeGate(baseline, candidate, opts = {}) {
   const eta1 = C1 > 0 ? W1 / C1 : null;
   const gainRatio = eta0 !== null && eta0 > 0 && eta1 !== null ? eta1 / eta0 : null;
 
+  // 极大有限输入（±1e308）会使 deltaQ / 成本总和 / bootstrap 均值溢出为 ±Infinity：
+  // 一旦出现非有限值，归一化为 null、降级为 insufficient_data，绝不让 Infinity / NaN 进入返回对象
+  const overflowFields = [];
+  const noteOverflow = (name, v) => {
+    if (typeof v === 'number' && !Number.isFinite(v)) overflowFields.push(name);
+    return v;
+  };
+  for (const t of tasks) noteOverflow(`deltaQ(${t.taskId})`, t.deltaQ);
+  noteOverflow('totals.baseline.C', C0);
+  noteOverflow('totals.candidate.C', C1);
+  noteOverflow('totals.baseline.eta', eta0);
+  noteOverflow('totals.candidate.eta', eta1);
+  noteOverflow('gainRatio', gainRatio);
+
+  let means = null;
+  let l = null;
+  let u = null;
+  let qualityDelta = null;
+  if (matchedCount > 0) {
+    // 确定性 bootstrap：mulberry32(seed) 重采样 matchedCount 次求均值，排序后分位数 sorted[Math.floor(q * (n - 1))]
+    const deltas = tasks.map((t) => t.deltaQ);
+    means = bootstrapMeans(deltas, seed, iterations).sort((x, y) => x - y);
+    l = means[Math.floor(DEFAULTS.lowerQ * (means.length - 1))];
+    u = means[Math.floor(DEFAULTS.upperQ * (means.length - 1))];
+    qualityDelta = { mean: deltas.reduce((s, d) => s + d, 0) / deltas.length, min: Math.min(...deltas), max: Math.max(...deltas), sampleCount: deltas.length };
+    noteOverflow('bootstrap.lower', l);
+    noteOverflow('bootstrap.upper', u);
+    noteOverflow('qualityDelta.mean', qualityDelta.mean);
+    noteOverflow('qualityDelta.min', qualityDelta.min);
+    noteOverflow('qualityDelta.max', qualityDelta.max);
+  }
+  const fin = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  if (overflowFields.length) {
+    warnings.push(`数值溢出：${overflowFields.join('、')} 不是有限数值（Infinity / NaN），已归一化为 null，裁决降级为 insufficient_data`);
+  }
+
   const base = {
     schema: 'harness-eval/change-gate/1',
     generatedBy: 'change-gate-eval.mjs',
@@ -145,21 +183,14 @@ export function evaluateChangeGate(baseline, candidate, opts = {}) {
     invalidCandidateItems: counters.invalid.candidate,
     duplicateBaselineTaskIds: counters.duplicates.baseline,
     duplicateCandidateTaskIds: counters.duplicates.candidate,
-    totals: { baseline: { W: W0, C: C0, eta: eta0 }, candidate: { W: W1, C: C1, eta: eta1 } },
-    gainRatio,
-    tasks,
+    totals: { baseline: { W: W0, C: fin(C0), eta: fin(eta0) }, candidate: { W: W1, C: fin(C1), eta: fin(eta1) } },
+    gainRatio: fin(gainRatio),
+    tasks: tasks.map((t) => ({ ...t, deltaQ: fin(t.deltaQ) })),
     warnings,
   };
-  if (matchedCount === 0) {
+  if (matchedCount === 0 || overflowFields.length) {
     return { ...base, verdict: 'insufficient_data', qualityDelta: null, ci95: null, bootstrap: null, decision: null };
   }
-
-  // 确定性 bootstrap：mulberry32(seed) 重采样 matchedCount 次求均值，排序后分位数 sorted[Math.floor(q * (n - 1))]
-  const deltas = tasks.map((t) => t.deltaQ);
-  const means = bootstrapMeans(deltas, seed, iterations).sort((x, y) => x - y);
-  const l = means[Math.floor(DEFAULTS.lowerQ * (means.length - 1))];
-  const u = means[Math.floor(DEFAULTS.upperQ * (means.length - 1))];
-  const qualityDelta = { mean: deltas.reduce((s, d) => s + d, 0) / deltas.length, min: Math.min(...deltas), max: Math.max(...deltas), sampleCount: deltas.length };
 
   // 严格有序 6 态判定表（无重叠，按顺序 if / else if）
   const costLower = C1 < C0;

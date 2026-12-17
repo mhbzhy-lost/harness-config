@@ -171,9 +171,11 @@ function messageChars(content) {
 function parseSession(path, tasks) {
   const session = createEmptySession(HARNESS, basename(path).replace(/\.jsonl$/i, '').replace(/^\d{4}-\d{2}-\d{2}T[\d-]+_/, ''), { sourcePath: path });
   let current = null;
+  let currentHasAssistant = false;
   let lastAt = null;
   const newTurn = (at) => {
     current = makeTurn({ at, model: session.model });
+    currentHasAssistant = false;
     session.turns.push(current);
     return current;
   };
@@ -210,7 +212,10 @@ function parseSession(path, tasks) {
         return;
       }
       if (msg.role === 'assistant') {
-        const turn = current ?? newTurn(at);
+        // 多步工具循环：每次 assistant（= 一次模型请求）开启新轮；toolResult 回填到紧邻的前一个 assistant 轮
+        if (!current || currentHasAssistant) newTurn(at);
+        currentHasAssistant = true;
+        const turn = current;
         turn.assistantVisibleChars += messageChars(msg.content);
         if (asString(msg.model)) { turn.model = msg.model; session.model ??= msg.model; }
         for (const part of Array.isArray(msg.content) ? msg.content : []) {

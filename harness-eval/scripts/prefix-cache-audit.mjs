@@ -468,12 +468,20 @@ export function auditPayloadDrift(records, opts = {}) {
   let requestTokens = 0;
   list.forEach((rec, i) => {
     const callId = typeof rec.callId === 'string' && rec.callId ? rec.callId : `call-${i + 1}`;
-    const explicit = typeof rec.baselineCallId === 'string' ? byId.get(rec.baselineCallId) : undefined;
-    const baseline = explicit !== undefined ? explicit : (i > 0 ? list[i - 1] : null);
-    const cmp = compareContextPrefix(rec, baseline);
+    // 区分“未提供有效 baselineCallId”与“显式提供但未命中”：后者绝不静默回退上一条
+    const explicitId = typeof rec.baselineCallId === 'string' && rec.baselineCallId ? rec.baselineCallId : null;
+    const explicit = explicitId !== null ? byId.get(explicitId) : undefined;
+    const baselineMissing = explicitId !== null && explicit === undefined;
+    if (baselineMissing) {
+      warnings.push(`call ${callId}: baselineCallId "${explicitId}" 未命中已出现的 Call（不存在 / 拼写错误 / 前向引用），标记 NOT_COMPARABLE，不回退上一条`);
+    }
+    const baseline = baselineMissing ? null : (explicit !== undefined ? explicit : (i > 0 ? list[i - 1] : null));
+    const cmp = baselineMissing
+      ? { relation: 'NOT_COMPARABLE', epochReason: null, baselineCallId: explicitId, firstDifferencePointer: null }
+      : compareContextPrefix(rec, baseline);
     const parsed = parseRequest(rec.requestJson);
     const fp = parsed.ok ? fingerprintRequest(parsed.value) : null;
-    const invalidatedTokens = fp ? invalidatedTokensFor(cmp.relation, cmp.firstDifferencePointer, fp) : null;
+    const invalidatedTokens = baselineMissing || !fp ? null : invalidatedTokensFor(cmp.relation, cmp.firstDifferencePointer, fp);
     const penaltyTokens = invalidatedTokens === null ? null : round((1 - cacheWeight) * invalidatedTokens, 1);
     relations[cmp.relation] = (relations[cmp.relation] ?? 0) + 1;
     if (cmp.epochReason) epochReasons[cmp.epochReason] = (epochReasons[cmp.epochReason] ?? 0) + 1;
