@@ -197,11 +197,18 @@ type ThinkingItem = Extract<TimelineItem, { type: "thinking" }>;
 type AssistantItem = Extract<TimelineItem, { type: "assistant" }>;
 type ToolItem = Extract<TimelineItem, { type: "tool" }>;
 
-/** 增量归约状态：持有已消费事件数与各类索引，支持仅对新事件做增量追加 */
+/**
+ * 增量归约状态：持有已分配 key 集合与各类索引，支持仅对新事件做增量追加。
+ * 卡片 key 只由事件自身字段（round / seq / toolCallId / blockId）决定，不含事件在客户端窗口中的数组下标，
+ * 因此窗口滑动裁剪头部后全量重建时，存活卡片的 key 与裁切前完全一致。
+ */
 export interface TimelineState {
   items: TimelineItem[];
-  /** 已消费的原始事件总数（作为后续追加事件的全局 idx 基准，保证 key 与全量归约一致） */
-  eventCount: number;
+  /**
+   * 已分配的卡片 key 集合（含嵌套子卡）：仅在同轮 seq 重号（如面板 steer 事件与进程内计数器偶发重号）
+   * 导致基座 key 碰撞时追加 `#2` / `#3` 后缀，保证 key 唯一且与事件在窗口中的位置无关
+   */
+  usedKeys: Set<string>;
   lastRound: number | null;
   thinkingByBlock: Map<string, ThinkingItem>;
   assistantByBlock: Map<string, AssistantItem>;
@@ -220,7 +227,7 @@ export interface TimelineState {
 export function createTimelineState(): TimelineState {
   return {
     items: [],
-    eventCount: 0,
+    usedKeys: new Set(),
     lastRound: null,
     thinkingByBlock: new Map(),
     assistantByBlock: new Map(),
@@ -232,6 +239,25 @@ export function createTimelineState(): TimelineState {
 }
 
 const toolMapKey = (round: number, toolCallId: string): string => `${round}:${toolCallId}`;
+
+/**
+ * 在已占用 key 集合中登记基座 key 并返回最终 key。基座 key 仅由事件自身字段构成（round / seq / toolCallId / blockId），
+ * 绝不使用事件在客户端窗口中的数组下标；仅当同轮 seq 重号等导致碰撞时追加 `#2` / `#3` 后缀，
+ * 保证真实单调事件流下滑动窗口裁剪前后的存活项 key 100% 不变。
+ */
+function allocateTimelineKey(used: Set<string>, base: string): string {
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  for (let n = 2; ; n += 1) {
+    const candidate = `${base}#${n}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+}
 
 /** 工具卡自身或其嵌套子卡中是否仍有 running 项 */
 function hasRunningTool(item: ToolItem): boolean {
@@ -346,8 +372,10 @@ function findRecentOpenTool(
  * - 仅对新产生或被追加更新的 TimelineItem 生成新对象引用，未受影响的历史 item 保持原引用（===）；
  * - 嵌套子调用的归组 / 收口只替换该子卡与其祖先父卡，同父下其他未变子卡保持原引用；
  * - 无任何新事件时直接返回原 state（items 引用不变）；
- * - 输入 state 不被修改（索引 Map 浅克隆，items 数组懒克隆）。
- * 注意：streamReset 或窗口裁剪头部事件时，调用方应改用 createTimelineState() 全量重建。
+ * - 输入 state 不被修改（索引 Map 浅克隆，items 数组与已占用 key 集合懒克隆）；
+ * - 新卡片 key 仅由事件自身字段决定（见 allocateTimelineKey），与增量 / 全量路径及窗口位置无关。
+ * 注意：streamReset 或窗口裁剪头部事件时，调用方应改用 createTimelineState() 全量重建；
+ * 存活卡片 key 不变，React 按 key 协调时不会卸载重建，展开态得以保留。
  */
 export function appendTimelineEvents(
   state: TimelineState,
@@ -358,7 +386,7 @@ export function appendTimelineEvents(
 
   const next: TimelineState = {
     items: state.items,
-    eventCount: state.eventCount,
+    usedKeys: state.usedKeys,
     lastRound: state.lastRound,
     thinkingByBlock: new Map(state.thinkingByBlock),
     assistantByBlock: new Map(state.assistantByBlock),
@@ -375,6 +403,15 @@ export function appendTimelineEvents(
       itemsCloned = true;
     }
     return next.items;
+  };
+  /** 首次分配新 key 时才克隆已占用 key 集合（写时复制，不修改输入 state） */
+  let usedKeysCloned = false;
+  const allocateKey = (base: string): string => {
+    if (!usedKeysCloned) {
+      next.usedKeys = new Set(state.usedKeys);
+      usedKeysCloned = true;
+    }
+    return allocateTimelineKey(next.usedKeys, base);
   };
   const pushItem = (item: TimelineItem): void => {
     writableItems().push(item);
@@ -430,7 +467,6 @@ export function appendTimelineEvents(
 
   for (let i = 0; i < newEvents.length; i += 1) {
     const ev = newEvents[i];
-    const idx = state.eventCount + i;
     const round = typeof ev.round === "number" && ev.round >= 1 ? ev.round : 1;
 
     if (next.lastRound !== null && round !== next.lastRound) {
@@ -438,7 +474,7 @@ export function appendTimelineEvents(
       closeOpenAssistant();
       pushItem({
         type: "round",
-        key: `round-${round}-${idx}`,
+        key: allocateKey(`round-${round}-${ev.seq}`),
         round,
         timestamp: ev.timestamp,
       });
@@ -467,7 +503,7 @@ export function appendTimelineEvents(
         closeOpenThinking();
         const item: ThinkingItem = {
           type: "thinking",
-          key: mapKey ? `thinking-${mapKey}` : `thinking-${round}-${ev.seq}-${idx}`,
+          key: allocateKey(mapKey ? `thinking-${mapKey}` : `thinking-${round}-${ev.seq}`),
           round,
           blockId,
           text: chunk,
@@ -503,7 +539,7 @@ export function appendTimelineEvents(
         closeOpenAssistant();
         const item: AssistantItem = {
           type: "assistant",
-          key: mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}-${idx}`,
+          key: allocateKey(mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}`),
           round,
           blockId,
           title: ev.title || "助手输出",
@@ -541,7 +577,7 @@ export function appendTimelineEvents(
         closeOpenAssistant();
         pushItem({
           type: "assistant",
-          key: mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}-${idx}`,
+          key: allocateKey(mapKey ? `assistant-${mapKey}` : `assistant-${round}-${ev.seq}`),
           round,
           blockId,
           title: ev.title || "助手输出",
@@ -559,9 +595,7 @@ export function appendTimelineEvents(
       closeOpenAssistant();
       const toolName = ev.toolName ?? ev.title ?? "tool";
       const toolCallId = ev.toolCallId;
-      const key = toolCallId
-        ? `tool-${round}-${toolCallId}-${idx}`
-        : `tool-${round}-${ev.seq}-${idx}`;
+      const key = allocateKey(toolCallId ? `tool-${round}-${toolCallId}-${ev.seq}` : `tool-${round}-${ev.seq}`);
       const parentToolCallId = parseParentToolCallId(toolCallId);
       const item: ToolItem = {
         type: "tool",
@@ -620,7 +654,7 @@ export function appendTimelineEvents(
         const parent = parentToolCallId ? next.toolsById.get(toolMapKey(round, parentToolCallId)) : undefined;
         const orphan: ToolItem = {
           type: "tool",
-          key: `tool-end-${round}-${ev.seq}-${idx}`,
+          key: allocateKey(`tool-end-${round}-${ev.seq}`),
           round,
           ...(toolCallId ? { toolCallId } : {}),
           ...(parentToolCallId ? { parentToolCallId } : {}),
@@ -662,7 +696,7 @@ export function appendTimelineEvents(
     }
     pushItem({
       type: "event",
-      key: `ev-${round}-${ev.seq}-${idx}`,
+      key: allocateKey(`ev-${round}-${ev.seq}`),
       round,
       kind: ev.kind,
       title: ev.title,
@@ -672,7 +706,6 @@ export function appendTimelineEvents(
     });
   }
 
-  next.eventCount = state.eventCount + newEvents.length;
   return next;
 }
 

@@ -7,6 +7,7 @@ import type { Components } from "streamdown";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { z } from "zod";
 import { parseGitStatusFileUri } from "./git-uri.ts";
+import { sliceUiEventsWindow } from "./events-window.ts";
 import { createCoalescingRunner } from "./poller.ts";
 import {
   EMPTY_SCOPE,
@@ -45,7 +46,7 @@ import {
   clearExpandedKeys,
   collapseExpandables,
   hasExpandedItem,
-  pruneExpandedKeys,
+  reconcileExpandedKeys,
   setExpandedKey,
 } from "./collapse.ts";
 import type { ExpandedKeySet } from "./collapse.ts";
@@ -111,11 +112,6 @@ const STREAMDOWN_CONTROLS = {
 } as const;
 
 const LINK_SAFETY = { enabled: false } as const;
-const MAX_UI_EVENTS = 2000;
-
-function sliceUiEventsWindow<T>(list: readonly T[], maxEvents = MAX_UI_EVENTS): T[] {
-  return list.length > maxEvents ? list.slice(list.length - maxEvents) : (list as T[]);
-}
 
 function fmtTime(iso?: string): string {
   return iso && iso.length >= 19 ? iso.slice(11, 19) : iso || "";
@@ -588,6 +584,8 @@ function MonitorApp() {
   const [currentTask, setCurrentTask] = useState<TaskRecord | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [events, setEvents] = useState<TimelineEventLike[]>([]);
+  // 当前任务事件流是否仍有未拉取分页（追赶态）：最新卡片尚未追回，展开集合暂不剔除滑出窗口的 key
+  const [streamHasMore, setStreamHasMore] = useState(false);
   // 用户点击展开的可折叠块 key 集合；<details> 以该集合受控 open，「全部折叠」时清空
   const [expandedKeys, setExpandedKeys] = useState<ExpandedKeySet>(() => new Set());
   const [loadingInitial, setLoadingInitial] = useState(true);
@@ -782,6 +780,7 @@ function MonitorApp() {
         setTasks([]);
         setGroups([]);
         setEvents([]);
+        setStreamHasMore(false);
         offsetRef.current = 0;
         idleStreakRef.current = 0;
         setLoadingInitial(false);
@@ -860,6 +859,7 @@ function MonitorApp() {
 
     // 本轮存在实际变更（列表/详情/新事件/切换/重置）：空闲退避计数归零
     if (changed) idleStreakRef.current = 0;
+    setStreamHasMore(hasMore);
     return hasMore;
   };
 
@@ -1149,10 +1149,13 @@ function MonitorApp() {
     setExpandedKeys(clearExpandedKeys());
   }, [selectedTaskId]);
 
-  // 增量/快照重渲染后剔除已滚出窗口的 key；折叠状态本身保留，不会反弹
+  // 增量/快照重渲染后剔除已滚出窗口的 key；折叠状态本身保留，不会反弹。
+  // 追赶态（首批快照尚未渲染，或同任务 streamReset / 重连后按 offset 分批拉取、首批仅含较早事件）下暂不剔除：
+  // 最新卡片尚未追回，过早剔除会误删用户已展开的父卡 / 嵌套子卡 key；待追平后再清理。切换任务仍由上方 effect 清空。
+  const timelineCatchingUp = loadingInitial || streamHasMore;
   useEffect(() => {
-    setExpandedKeys((prev) => pruneExpandedKeys(prev, timelineItems));
-  }, [timelineItems]);
+    setExpandedKeys((prev) => reconcileExpandedKeys(prev, timelineItems, timelineCatchingUp));
+  }, [timelineItems, timelineCatchingUp]);
 
   const hasExpanded = hasExpandedItem(expandedKeys, timelineItems);
 

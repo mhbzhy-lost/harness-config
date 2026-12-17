@@ -4,7 +4,8 @@
  * 2. 增量时间线归约与全量 reduceTimelineItems 输出等价，且未变更历史 item 保持对象引用相等；
  * 3. 快照字段级比较函数（无变化返回 true 跳过 setState，字段变化返回 false 触发更新）；
  * 4. buildMonitorPayload / 监控快照不包含 recentEvents（status/start/reply 不受影响）；
- * 5. app.tsx 后台暂停 / memo / 增量归约接线的静态契约。
+ * 5. app.tsx 后台暂停 / memo / 增量归约接线的静态契约；
+ * 6. 滑动窗口滞回：越过目标窗口后不每批裁切头部，保持前缀引用与增量归约路径。
  */
 
 import assert from "node:assert/strict";
@@ -20,6 +21,11 @@ import {
   LOCKED_IDLE_POLL_MS,
   resolvePollDelayMs,
 } from "../plugins/pi-worker/ui-src/scope.ts";
+import {
+  MAX_UI_EVENTS,
+  UI_EVENTS_TRIM_THRESHOLD,
+  sliceUiEventsWindow,
+} from "../plugins/pi-worker/ui-src/events-window.ts";
 import {
   appendTimelineEvents,
   createTimelineState,
@@ -73,6 +79,20 @@ test("test_resolve_poll_delay_locked_idle_backoff_tiers_and_default_compat", () 
 
 // ---------- 2. 增量时间线归约 ----------
 
+/** 时间线 key 契约：items（含嵌套子卡）key 唯一，且全部登记在 state.usedKeys 中（不含窗口下标） */
+function assertTimelineKeysAllocated(state) {
+  const keys = [];
+  const walk = (items) => {
+    for (const it of items) {
+      keys.push(it.key);
+      if (it.children) walk(it.children);
+    }
+  };
+  walk(state.items);
+  assert.equal(new Set(keys).size, keys.length, "时间线卡片 key 必须唯一");
+  for (const key of keys) assert.ok(state.usedKeys.has(key), `key ${key} 应已登记到 usedKeys`);
+}
+
 /** 构造覆盖 thinking/text_delta/assistant/tool/跨轮/兜底 tool_end 的丰富事件序列 */
 function buildRichEvents() {
   const ts = (n) => `2026-01-01T00:00:${String(n).padStart(2, "0")}.000Z`;
@@ -115,7 +135,7 @@ test("test_incremental_timeline_matches_full_reduce_at_every_split_point", () =>
         reduceTimelineItems(events, running),
         `split=${split} running=${running} 增量与全量输出必须一致`,
       );
-      assert.equal(state.eventCount, events.length);
+      assertTimelineKeysAllocated(state);
     }
   }
   // 多段追加（模拟逐轮轮询增量）同样等价
@@ -278,7 +298,7 @@ test("test_nested_codemode_timeline_incremental_matches_full_at_every_split_poin
         reduceTimelineItems(events, running),
         `split=${split} running=${running} 嵌套工具调用的增量与全量输出必须一致`,
       );
-      assert.equal(state.eventCount, events.length);
+      assertTimelineKeysAllocated(state);
     }
   }
   // 逐段追加 + 每段 finalize 投影后继续作为输入（含 finalize(false) 后跨过 fallback 边界）：与全量归约逐段等价
@@ -701,4 +721,90 @@ test("test_app_tsx_wires_visibility_pause_memo_and_incremental_timeline", () => 
   assert.match(appSource, /appendTimelineEvents\(state, canAppend \? nextEvents\.slice\(consumed\.length\) : nextEvents, true\)/);
   assert.match(appSource, /finalizeTimelineRunningState\(state, running\)\.items/);
   assert.match(appSource, /createTimelineState\(\)/);
+});
+
+// ---------- 6. 滑动窗口滞回 ----------
+
+test("test_slice_ui_events_window_hysteresis_keeps_incremental_append_below_trim_threshold", () => {
+  assert.equal(MAX_UI_EVENTS, 2000, "目标窗口保持 2000");
+  assert.ok(UI_EVENTS_TRIM_THRESHOLD > MAX_UI_EVENTS, "滞回阈值必须大于目标窗口");
+  const seqs = (n) => Array.from({ length: n }, (_, i) => ({ seq: i + 1 }));
+
+  // 目标窗口内：原样返回（同一引用，不复制）
+  for (const n of [0, 1, 1999, 2000]) {
+    const list = seqs(n);
+    assert.equal(sliceUiEventsWindow(list), list, `length=${n} 不应复制`);
+  }
+  // 滞回带 (2000, 2400]：每来新事件都保持纯追加（原样返回），前缀元素引用不变 → app.tsx 走 canAppend 增量路径
+  for (let n = MAX_UI_EVENTS + 1; n <= UI_EVENTS_TRIM_THRESHOLD; n += 1) {
+    const list = seqs(n);
+    const out = sliceUiEventsWindow(list);
+    assert.equal(out, list, `length=${n} 处于滞回带内不得裁切头部`);
+  }
+  // 越过滞回阈值：一次性裁回目标窗口（保留末尾 MAX_UI_EVENTS 条）
+  const over = seqs(UI_EVENTS_TRIM_THRESHOLD + 1);
+  const trimmed = sliceUiEventsWindow(over);
+  assert.equal(trimmed.length, MAX_UI_EVENTS);
+  assert.equal(trimmed[0], over[over.length - MAX_UI_EVENTS]);
+  assert.equal(trimmed[MAX_UI_EVENTS - 1], over[over.length - 1]);
+  // 裁切后再次追加：回到滞回带，不再裁切
+  const grown = sliceUiEventsWindow([...trimmed, { seq: 9999 }]);
+  assert.equal(grown.length, MAX_UI_EVENTS + 1);
+  assert.equal(grown[0], trimmed[0]);
+  // 显式 maxEvents 仍带默认滞回；trimThreshold <= maxEvents 时退化为硬上限（旧行为）
+  const custom = seqs(150);
+  assert.equal(sliceUiEventsWindow(custom, 100), custom);
+  assert.equal(sliceUiEventsWindow(custom, 100, 100).length, 100);
+  assert.equal(sliceUiEventsWindow(custom, 100, 120).length, 100);
+
+  // 模拟 app.tsx 归约循环：[...prev, ...incoming] → 窗口 → 前缀引用校验；统计全量重建次数与发生位置
+  let consumed = [];
+  const rebuildAt = [];
+  for (let seq = 1; seq <= UI_EVENTS_TRIM_THRESHOLD + 1; seq += 1) {
+    const next = sliceUiEventsWindow([...consumed, { seq }]);
+    // 与 app.tsx 一致：前缀元素逐一引用相等才走增量路径
+    const canAppend = next.length >= consumed.length && consumed.every((ev, i) => ev === next[i]);
+    if (!canAppend) rebuildAt.push(next.length);
+    consumed = next;
+  }
+  // 旧实现越过 2000 后每批都重建（401 次）；滞回后仅在越过 2400 时重建一次
+  assert.deepEqual(rebuildAt, [MAX_UI_EVENTS]);
+});
+
+test("test_app_tsx_wires_stable_keys_hysteresis_window_and_catchup_prune_guard", () => {
+  const appSource = readFileSync(join(UI_SRC, "app.tsx"), "utf8");
+  const timelineSource = readFileSync(join(UI_SRC, "timeline.ts"), "utf8");
+  const html = readFileSync(join(ROOT, "plugins", "pi-worker", "ui", "monitor.html"), "utf8");
+
+  // 1. 卡片 key 与窗口下标解耦：timeline.ts 不再把 idx / eventCount 写进 key，基座 key 仅由 round / seq / toolCallId / blockId 构成
+  assert.doesNotMatch(timelineSource, /\$\{idx\}/);
+  assert.doesNotMatch(timelineSource, /eventCount/);
+  for (const base of [
+    "round-${round}-${ev.seq}",
+    "thinking-${round}-${ev.seq}",
+    "assistant-${round}-${ev.seq}",
+    "tool-end-${round}-${ev.seq}",
+    "ev-${round}-${ev.seq}",
+  ]) {
+    assert.ok(timelineSource.includes(base), `timeline.ts 缺少稳定 key 基座 ${base}`);
+  }
+  assert.ok(
+    timelineSource.includes("toolCallId ? `tool-${round}-${toolCallId}-${ev.seq}` : `tool-${round}-${ev.seq}`"),
+    "带 toolCallId 的工具卡 key 应为 tool-${round}-${toolCallId}-${ev.seq}",
+  );
+
+  // 2. 滑动窗口滞回：窗口常量与切片逻辑下沉到纯模块，reset / 追加两条路径统一经 sliceUiEventsWindow
+  assert.match(appSource, /import \{[^}]*\bsliceUiEventsWindow\b[^}]*\} from "\.\/events-window\.ts";/);
+  assert.match(appSource, /const next = sliceUiEventsWindow\(incomingEvents\)/);
+  assert.match(appSource, /setEvents\(\(prev\) => sliceUiEventsWindow\(\[\.\.\.prev, \.\.\.incomingEvents\]\)\)/);
+  assert.doesNotMatch(appSource, /const MAX_UI_EVENTS/, "窗口常量应下沉到 events-window.ts 便于单测");
+
+  // 3. 追赶态保护：hasMore 入 state；展开集合剔除受追赶态门控；切换任务仍整体清空
+  assert.match(appSource, /const \[streamHasMore, setStreamHasMore\] = useState\(false\)/);
+  assert.match(appSource, /setStreamHasMore\(hasMore\)/);
+  assert.match(appSource, /setExpandedKeys\(\(prev\) => reconcileExpandedKeys\(prev, timelineItems, [^)]+\)\);\n\s*\}, \[timelineItems, [^\]]+\]\);/);
+  assert.match(appSource, /setExpandedKeys\(clearExpandedKeys\(\)\);\n\s*\}, \[selectedTaskId\]\);/);
+
+  // 4. 构建产物已随源码重编：滞回窗口函数（默认 2000 / 2400）已打包进 monitor.html
+  assert.match(html, /=2e3,\w+=2400\)/);
 });

@@ -93,6 +93,21 @@ export function hasExpandedItem(expanded: ExpandedKeySet, items: ReadonlyArray<K
   return hasExpandedKey(items, expanded);
 }
 
+/**
+ * 时间线重渲染后的展开集合校正：
+ * - 追赶态（catchingUp，如同任务 streamReset / 重连后按 offset 自旧向新分批拉取、首批 hasMore=true）下暂不剔除，
+ *   因最新卡片尚未追回，过早剔除会误删用户已展开的父卡 / 嵌套子卡 / 思考块 key；
+ * - 追平后再按当前视图剔除已滑出窗口的 key。
+ * 返回原集合引用表示无需变更。
+ */
+export function reconcileExpandedKeys(
+  expanded: ExpandedKeySet,
+  items: ReadonlyArray<KeyedItemLike>,
+  catchingUp: boolean,
+): ExpandedKeySet {
+  return catchingUp ? expanded : pruneExpandedKeys(expanded, items);
+}
+
 /** 同步关闭容器内所有已展开的 <details>，返回关闭数量；容器缺失时返回 0 */
 export function collapseExpandables(root: ExpandableRoot | null | undefined): number {
   if (!root) return 0;

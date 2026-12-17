@@ -51,6 +51,7 @@ import {
   collapseExpandables,
   hasExpandedItem,
   pruneExpandedKeys,
+  reconcileExpandedKeys,
   setExpandedKey,
 } from "../plugins/pi-worker/ui-src/collapse.ts";
 
@@ -537,9 +538,11 @@ test("test_monitor_html_contains_running_steer_bar_markers", () => {
 
 test("test_app_tsx_and_monitor_html_enforce_ui_event_window_and_memo", () => {
   const appSource = readFileSync(join(ROOT, "plugins", "pi-worker", "ui-src", "app.tsx"), "utf8");
-  assert.match(appSource, /MAX_UI_EVENTS\s*=\s*2000/);
+  // 窗口常量与切片逻辑下沉到纯模块 events-window.ts（带滞回阈值），app.tsx 统一经 sliceUiEventsWindow 裁切
+  const windowSource = readFileSync(join(ROOT, "plugins", "pi-worker", "ui-src", "events-window.ts"), "utf8");
+  assert.match(windowSource, /MAX_UI_EVENTS\s*=\s*2000/);
+  assert.match(appSource, /import \{ sliceUiEventsWindow \} from "\.\/events-window\.ts"/);
   assert.match(appSource, /useMemo\(\s*\(\)\s*=>\s*reduceTimelineItems\(events,\s*isRunning\)/);
-  assert.match(appSource, /slice\(/);
   // 根因修复：对话面 fail-closed 闸门必须接入 poller、ontoolinput、ontoolresult 与兜底定时器
   assert.match(appSource, /canFetchSnapshot\(mode,\s*scope,\s*inConversationSurfaceRef\.current\)/);
   assert.match(appSource, /shouldPollOnToolInput\(parsed,\s*initialScopeRef\.current,\s*inConversationSurfaceRef\.current\)/);
@@ -796,7 +799,9 @@ test("test_app_tsx_wires_controlled_details_and_collapse_all_button", () => {
   assert.match(appSource, /collapseExpandables\(timelineRef\.current\);\s*setExpandedKeys\(clearExpandedKeys\(\)\)/);
   assert.match(appSource, /disabled=\{!hasExpanded\}/);
   assert.match(appSource, /hasExpandedItem\(expandedKeys,\s*timelineItems\)/);
-  assert.match(appSource, /pruneExpandedKeys\(prev,\s*timelineItems\)/);
+  // 重渲染后剔除滑出窗口的 key 受追赶态门控（hasMore=true / 首批未渲染时暂不剔除）
+  assert.match(appSource, /reconcileExpandedKeys\(prev,\s*timelineItems,\s*timelineCatchingUp\)/);
+  assert.match(appSource, /const timelineCatchingUp = loadingInitial \|\| streamHasMore;/);
   assert.match(appSource, /className="timeline" ref=\{timelineRef\}/);
   const html = readFileSync(MONITOR_HTML, "utf8");
   // 构建产物与源码一致：按钮文案 / id / 样式类均已进入 monitor.html
@@ -1030,7 +1035,8 @@ test("test_nested_tool_calls_degrade_orphans_and_attach_late_or_multi_level_call
   assert.equal(orphanEnd.toolCallId, "call_zz/3");
   assert.equal(orphanEnd.parentToolCallId, "call_zz");
   assert.equal(orphanEnd.status, "done");
-  assert.match(orphanEnd.key, /^tool-end-1-3-/);
+  // 孤儿 tool_end 卡 key 仅由 round / seq 构成（不含客户端窗口下标）
+  assert.equal(orphanEnd.key, "tool-end-1-3");
   assert.equal(parent.toolCallId, "call_1");
   assert.equal(parent.status, "done");
   assert.deepEqual(
@@ -1238,4 +1244,177 @@ test("test_app_tsx_and_monitor_html_contain_parent_child_hierarchy_markers", () 
   // 构建产物包含对应样式（主题变量 + 亮/暗色回退）
   assert.match(html, /\.tool-children \{[^}]*border-left: 2px solid var\(--color-border-primary/);
   assert.match(html, /\.ev\.ev-nested \{/);
+});
+
+// ---------- 时间线卡片 key 稳定性：滑动窗口裁切头部不得折叠已展开卡片 ----------
+
+/** 先序收集 items 自身及嵌套 children 的全部 key */
+function collectTimelineKeys(items) {
+  const keys = [];
+  for (const it of items) {
+    keys.push(it.key);
+    if (it.children) keys.push(...collectTimelineKeys(it.children));
+  }
+  return keys;
+}
+
+/** 在顶层或嵌套 children 中按 toolCallId 查找工具卡 */
+function findToolByCallId(items, toolCallId) {
+  for (const it of items) {
+    if (it.type !== "tool") continue;
+    if (it.toolCallId === toolCallId) return it;
+    for (const child of it.children ?? []) {
+      if (child.toolCallId === toolCallId) return child;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 构造超过目标窗口的单调事件流：在 landmarkAt 处依次放置「无 blockId 的 thinking」「父工具卡 + 嵌套子工具卡」
+ * 「多行 steer 通用事件」四类卡片，其余用多行 status 填充（均渲染为可展开 <details>）。
+ */
+function buildSlidingWindowEvents({ total, landmarkAt }) {
+  const t = "2026-12-17T00:00:00.000Z";
+  const events = [];
+  let seq = 0;
+  const fill = () => {
+    seq += 1;
+    events.push({ seq, round: 1, kind: "status", title: "status", detail: `filler ${seq}\nsecond line`, timestamp: t });
+  };
+  const put = (ev) => {
+    seq += 1;
+    events.push({ seq, round: 1, timestamp: t, ...ev });
+    return seq;
+  };
+  for (let i = 0; i < landmarkAt; i += 1) fill();
+  const landmark = {};
+  landmark.thinkingSeq = put({ kind: "thinking", title: "思考中", detail: "无 blockId 的思考正文" });
+  landmark.parentStartSeq = put({ kind: "tool_start", toolName: "codemode", toolCallId: "call_parent", title: "codemode", detail: "await tools.bash(...)" });
+  landmark.childStartSeq = put({ kind: "tool_start", toolName: "bash", toolCallId: "call_parent/1", title: "bash", detail: "echo hi", preview: "echo hi" });
+  landmark.childEndSeq = put({ kind: "tool_end", toolName: "bash", toolCallId: "call_parent/1", title: "bash", detail: "hi\n", durationMs: 1, isError: false });
+  landmark.parentEndSeq = put({ kind: "tool_end", toolName: "codemode", toolCallId: "call_parent", title: "codemode", detail: "done\n", durationMs: 2, isError: false });
+  landmark.eventSeq = put({ kind: "steer", title: "steer", detail: "line1\nline2" });
+  while (events.length < total) fill();
+  return { events, landmark };
+}
+
+test("test_timeline_keys_survive_sliding_window_trim_and_keep_expanded_parent_and_child", () => {
+  const MAX_UI_EVENTS = 2000;
+  const HEAD = 600;
+  const { events, landmark } = buildSlidingWindowEvents({ total: MAX_UI_EVENTS + HEAD, landmarkAt: 700 });
+  assert.equal(events.length, MAX_UI_EVENTS + HEAD);
+  // seq 从 1 起单调递增（seq = 数组下标 + 1）：窗口从下标 HEAD 起，landmark 四类卡片须位于存活窗口内
+  assert.ok(landmark.thinkingSeq > HEAD + 1 && landmark.eventSeq < events.length, "四类卡片须位于裁切后仍存活的窗口内");
+
+  // 裁切前：全量归约；裁切后：对窗口内事件全量重建（模拟 app.tsx 前缀引用失配时的 createTimelineState 兜底）
+  const fullItems = reduceTimelineItems(events, true);
+  const windowEvents = events.slice(events.length - MAX_UI_EVENTS);
+  const rebuiltItems = reduceTimelineItems(windowEvents, true);
+  const pick = (items) => ({
+    thinking: items.find((it) => it.type === "thinking"),
+    parent: findToolByCallId(items, "call_parent"),
+    child: findToolByCallId(items, "call_parent/1"),
+    event: items.find((it) => it.type === "event" && it.kind === "steer"),
+  });
+  const before = pick(fullItems);
+  const after = pick(rebuiltItems);
+  for (const name of Object.keys(before)) {
+    assert.ok(before[name] && after[name], `${name} 卡片应同时存在于裁切前后`);
+    assert.equal(after[name].key, before[name].key, `${name} 卡片 key 不得随窗口裁切变化`);
+  }
+  assert.equal(after.child.parentToolCallId, "call_parent");
+  // 新契约：key 仅由 round / seq / toolCallId 构成，不含客户端数组下标
+  assert.equal(after.thinking.key, `thinking-1-${landmark.thinkingSeq}`);
+  assert.equal(after.parent.key, `tool-1-call_parent-${landmark.parentStartSeq}`);
+  assert.equal(after.child.key, `tool-1-call_parent/1-${landmark.childStartSeq}`);
+  assert.equal(after.event.key, `ev-1-${landmark.eventSeq}`);
+
+  // 存活窗口内全部卡片（含嵌套子卡）的 key 均在裁切前存在，且重建后 key 唯一
+  const liveBefore = new Set(collectTimelineKeys(fullItems));
+  const rebuiltKeys = collectTimelineKeys(rebuiltItems);
+  for (const key of rebuiltKeys) {
+    assert.ok(liveBefore.has(key), `裁切后存活卡片 key ${key} 应在裁切前存在`);
+  }
+  assert.equal(new Set(rebuiltKeys).size, rebuiltKeys.length, "重建后 key 必须唯一");
+
+  // 用户已展开父卡 + 嵌套子卡 + 思考块 + 通用事件：裁切后这些 key 全部保留，仅滑出窗口的头部卡片 key 被剔除
+  const headKey = fullItems[0].key;
+  assert.ok(!rebuiltKeys.includes(headKey), "头部卡片应已滑出窗口");
+  let expanded = clearExpandedKeys();
+  for (const key of [headKey, after.parent.key, after.child.key, after.thinking.key, after.event.key]) {
+    expanded = setExpandedKey(expanded, key, true);
+  }
+  const pruned = pruneExpandedKeys(expanded, rebuiltItems);
+  assert.deepEqual(
+    [...pruned].sort(),
+    [after.parent.key, after.child.key, after.thinking.key, after.event.key].sort(),
+    "裁切后仅剔除滑出窗口的 key，已展开的父卡 / 子卡 / 思考块 / 通用事件 key 全部保留",
+  );
+  assert.equal(hasExpandedItem(pruned, rebuiltItems), true);
+  assert.equal(hasExpandedItem(pruned, after.parent.children ?? []), true, "嵌套子卡展开态仍在视图中");
+});
+
+test("test_timeline_key_collision_appends_sequence_suffix_instead_of_window_index", () => {
+  const t = "2026-12-17T00:00:00.000Z";
+  // 同轮 seq 重号（面板 steer 事件取磁盘末条 +1，与进程内计数器偶发重号）：仅碰撞项追加 #2 / #3 后缀；
+  // 碰撞判定按基座 key（前缀 + round + seq）：round 分隔卡与通用事件前缀不同不碰撞，换轮后同 seq 不碰撞，
+  // 但同轮同 seq 的另一条通用事件（无论 kind）仍与前者碰撞
+  const events = [
+    { seq: 7, round: 1, kind: "status", title: "status", detail: "first", timestamp: t },
+    { seq: 7, round: 1, kind: "status", title: "status", detail: "second", timestamp: t },
+    { seq: 7, round: 1, kind: "status", title: "status", detail: "third", timestamp: t },
+    { seq: 7, round: 2, kind: "status", title: "status", detail: "other round", timestamp: t },
+    { seq: 7, round: 2, kind: "steer", title: "steer", detail: "same seq same round other kind", timestamp: t },
+  ];
+  const items = reduceTimelineItems(events, true);
+  assert.deepEqual(items.map((it) => it.key), [
+    "ev-1-7",
+    "ev-1-7#2",
+    "ev-1-7#3",
+    "round-2-7",
+    "ev-2-7",
+    "ev-2-7#2",
+  ]);
+  // 逐事件增量追加与全量归约一致（已占用 key 集合跨批次保持）
+  let state = createTimelineState();
+  for (const ev of events) state = appendTimelineEvents(state, [ev], true);
+  assert.deepStrictEqual(collectTimelineKeys(state.items), items.map((it) => it.key));
+
+  // 不同前缀 / 不同 toolCallId 的基座 key 互不占用；孤儿 tool_end 卡 key 为 tool-end-${round}-${seq}
+  const tools = reduceTimelineItems([
+    { seq: 9, round: 1, kind: "tool_start", toolName: "bash", toolCallId: "call_a", title: "bash", detail: "a", timestamp: t },
+    { seq: 9, round: 1, kind: "tool_end", toolName: "bash", toolCallId: "call_a", title: "bash", detail: "a\n", timestamp: t },
+    { seq: 9, round: 1, kind: "tool_end", toolName: "read", toolCallId: "call_b/1", title: "read", detail: "b\n", timestamp: t },
+    { seq: 9, round: 1, kind: "steer", title: "steer", detail: "x\ny", timestamp: t },
+  ], true);
+  assert.deepEqual(tools.map((it) => it.key), ["tool-1-call_a-9", "tool-end-1-9", "ev-1-9"]);
+});
+
+test("test_reconcile_expanded_keys_defers_prune_until_stream_catches_up", () => {
+  // 同任务 streamReset / 重连分批拉取（服务端按 offset 自旧向新分页）：首批 hasMore=true 仅含较早事件，
+  // 最新卡片尚未追回；此时若立即剔除，用户已展开的父卡 / 嵌套子卡 / 思考块 key 会被误删
+  const firstBatch = [
+    { key: "ev-1-1", type: "event", kind: "status" },
+    { key: "tool-1-call_p-3", type: "tool", children: [{ key: "tool-1-call_p/1-4", type: "tool" }] },
+  ];
+  const caughtUp = [...firstBatch, { key: "thinking-1-9", type: "thinking" }, { key: "ev-1-10", type: "event", kind: "steer" }];
+  let expanded = clearExpandedKeys();
+  for (const key of ["tool-1-call_p-3", "tool-1-call_p/1-4", "thinking-1-9", "ev-1-10"]) {
+    expanded = setExpandedKey(expanded, key, true);
+  }
+
+  // 追赶态：thinking / steer 尚未追回也不得剔除任何已展开 key（原样返回同一集合）
+  assert.equal(reconcileExpandedKeys(expanded, firstBatch, true), expanded);
+  // 追平后：全部 key 均已回到视图中，原样保留（不会因中途的短暂缺失被反弹折叠）；嵌套子卡 key 随父卡存活
+  assert.equal(reconcileExpandedKeys(expanded, caughtUp, false), expanded);
+  // 追平后父卡（连同嵌套子卡）确实滑出窗口（追赶途中越过阈值裁切头部）：仅剔除这两个 key，思考块 / steer 保留
+  const slidOut = caughtUp.slice(2);
+  assert.deepEqual(
+    [...reconcileExpandedKeys(expanded, slidOut, false)].sort(),
+    ["ev-1-10", "thinking-1-9"],
+  );
+  // 空集合与无变化路径与 pruneExpandedKeys 契约一致：返回原引用
+  const empty = clearExpandedKeys();
+  assert.equal(reconcileExpandedKeys(empty, firstBatch, false), empty);
 });
