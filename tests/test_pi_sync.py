@@ -382,7 +382,7 @@ class PiSyncTest(unittest.TestCase):
             self.assertLess(subagents_idx, compact_idx)
             self.assertIn(str(ROOT / "pi/extensions/agent-plugins/agent-plugins.ts"), exts)
             self.assertIn(str(ROOT / "pi/extensions/apply-patch/apply-patch.ts"), exts)
-            self.assertEqual(len(exts), 1 + 15)
+            self.assertEqual(len(exts), 1 + 16)
             self.assertIn("/custom/local-skills", merged["skills"])
             self.assertIn(str(ROOT / "skills"), merged["skills"])
             self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
@@ -972,7 +972,7 @@ class PiSyncTest(unittest.TestCase):
             self.assertEqual(template.read_bytes(), template_before, msg="角色同步不得改动 pi/settings.json")
             merged = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(merged["skills"], [str(ROOT / "skills")])
-            self.assertEqual(len(merged["extensions"]), 1 + 15, msg="受管扩展数不变（1 个自定义 + 15 个受管）")
+            self.assertEqual(len(merged["extensions"]), 1 + 16, msg="受管扩展数不变（1 个自定义 + 16 个受管）")
             self.assertEqual(symlinks_into(agent_dir, "harness-eval"), [], msg="~/.pi/agent 下不得有指向 harness-eval 的软链")
 
     # ---------- Pi 主版本锁定（pi/version.json + init-pi.sh 版本对齐，全部离线） ----------

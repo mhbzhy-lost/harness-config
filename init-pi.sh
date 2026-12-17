@@ -178,6 +178,7 @@ MANAGED_EXTENSIONS = [
     "dcp",
     "subagents",
     "compact-tools",
+    "output-guard",
     "apply-patch",
     "bash-cwd",
     "bash-async",
