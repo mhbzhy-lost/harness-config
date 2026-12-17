@@ -108,7 +108,7 @@ export function sanitizeText(text) {
 // 脱敏与泄露断言
 // ---------------------------------------------------------------------------
 const SENSITIVE_KEY_RE = /(apikey|token|password|passwd|secret|cookie|authorization|credential|privatekey|accesskey|sessionkey|refreshtoken|bearer|clientsecret|signingkey|apitoken)/;
-const KEY_WHITELIST = new Set(['tokensource']);
+const KEY_WHITELIST = new Set(['tokensource', 'schematokens']);
 /** [规则名, 正则]：字符串内敏感模式（全局匹配）。 */
 const SENSITIVE_PATTERNS = [
   ['openai-style-key', /\bsk-[A-Za-z0-9_-]{8,}/g],

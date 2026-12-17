@@ -924,4 +924,46 @@ describe('CLI 子进程（含软链入口）与规程文件', () => {
     assert.ok(!existsSync(join(ROOT, 'harness-eval', 'skills')) && !existsSync(join(ROOT, 'harness-eval', 'SKILL.md')));
     assert.ok(!existsSync(join(ROOT, 'harness-eval', 'package.json')), '不得引入 package.json');
   });
+
+  test('MCP 服务名连字符/下划线等价归因，且 budget.schemaTokens 经 redactDeep 不被误脱敏', () => {
+    const now = Date.parse('2026-04-10T12:00:00Z');
+    const cfg = {
+      harness: 'pi',
+      availability: 'present',
+      rootDir: '/tmp/pi',
+      instructions: [],
+      skills: [],
+      agents: [],
+      hooks: [],
+      mcpServers: [{ name: 'deepseek-search', transport: 'stdio', enabled: true }],
+    };
+    const sess = [{
+      sessionId: 's-mcp-norm',
+      turns: [{
+        index: 0,
+        at: '2026-04-09T12:00:00Z',
+        toolCalls: [{ name: 'mcp__deepseek_search__web_search', category: 'mcp', mcpServer: 'deepseek_search', mcpTool: 'web_search' }],
+      }],
+      mcpInvocations: [{ server: 'deepseek_search', tool: 'web_search', turnIndex: 0, at: '2026-04-09T12:00:00Z' }],
+    }];
+    const r = auditLeverageRoi({
+      harnesses: ['pi'],
+      configs: { pi: cfg },
+      sessions: { pi: sess },
+      mcpInventory: { 'deepseek-search': { toolCount: 2, schemaTokens: 600 } },
+      nowMs: now,
+    });
+    const srv = r.harnesses[0].mcpServers[0];
+    assert.equal(srv.name, 'deepseek-search');
+    assert.equal(srv.reuseCount, 1);
+    assert.equal(srv.toolCountObserved, 1);
+    assert.equal(srv.budget.schemaTokens, 'within');
+    const rNoInv = auditLeverageRoi({
+      harnesses: ['pi'],
+      configs: { pi: cfg },
+      sessions: { pi: sess },
+      nowMs: now,
+    });
+    assert.equal(rNoInv.harnesses[0].mcpServers[0].budget.schemaTokens, 'unknown');
+  });
 });

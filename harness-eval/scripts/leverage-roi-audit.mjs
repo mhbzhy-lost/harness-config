@@ -45,6 +45,8 @@ const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArr
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
 const round = (x, n = 4) => { const f = 10 ** n; return Math.round(x * f) / f; };
 const normName = (s) => String(s ?? '').trim().toLowerCase();
+/** MCP 服务名归一键：连字符与下划线等价（如配置 `deepseek-search` 与工具名 `mcp__deepseek_search__web_search`）。 */
+const normMcpName = (s) => normName(s).replace(/[-_]+/g, '_');
 
 function toFinite(v) {
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN;
@@ -188,7 +190,7 @@ function collectMcpUse(sessions) {
     const invs = Array.isArray(session?.mcpInvocations) ? session.mcpInvocations : [];
     invs.forEach((inv, k) => {
       if (!isPlainObject(inv) || typeof inv.server !== 'string' || !inv.server) return;
-      const serverKey = normName(inv.server);
+      const serverKey = normMcpName(inv.server);
       const u = useFor(map, serverKey);
       const key = turnKeyOf(session, inv, k);
       u.requests.add(key);
@@ -198,7 +200,7 @@ function collectMcpUse(sessions) {
     for (const turn of Array.isArray(session?.turns) ? session.turns : []) {
       for (const tc of Array.isArray(turn?.toolCalls) ? turn.toolCalls : []) {
         if (!isPlainObject(tc) || tc.category !== 'mcp' || typeof tc.mcpServer !== 'string' || !tc.mcpServer) continue;
-        const serverKey = normName(tc.mcpServer);
+        const serverKey = normMcpName(tc.mcpServer);
         const u = useFor(map, serverKey);
         const key = turnKeyOf(session, { turnIndex: turn.index }, 0);
         u.requests.add(key);
@@ -245,7 +247,7 @@ function loadMcpInventory(input) {
   const out = {};
   for (const [name, v] of Object.entries(src)) {
     if (!isPlainObject(v)) continue;
-    out[normName(name)] = {
+    out[normMcpName(name)] = {
       toolCount: nonNegNumOrNull(v.toolCount ?? v.tools),
       schemaTokens: nonNegNumOrNull(v.schemaTokens ?? v.tokens),
     };
@@ -303,8 +305,8 @@ function auditHarnessRoi(harness, detected, config, sessions, ctx) {
 
   // ---- MCP Servers ----
   const mcpServers = (Array.isArray(config?.mcpServers) ? config.mcpServers : []).filter(isPlainObject).map((srv) => {
-    const use = mcpUse.get(normName(srv.name)) ?? newUse();
-    const inv = ctx.inventory?.[normName(srv.name)] ?? null;
+    const use = mcpUse.get(normMcpName(srv.name)) ?? newUse();
+    const inv = ctx.inventory?.[normMcpName(srv.name)] ?? null;
     const toolCount = inv?.toolCount ?? null;
     const schemaTokens = inv?.schemaTokens ?? null;
     const toolCountObserved = use.tools.size;
