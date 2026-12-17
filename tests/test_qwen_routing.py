@@ -170,7 +170,11 @@ class QwenRoutingConfigTest(unittest.TestCase):
             # 全局 skills.directories 严格只含仓内 skills/，绝不含 harness-eval；临时目录内无指向 harness-eval 的软链
             merged = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(merged["skills"]["directories"], [str(ROOT / "skills")])
-            self.assertNotIn("harness-eval", json.dumps(merged, ensure_ascii=False))
+            eval_root = (ROOT / "harness-eval").resolve()
+            for directory in merged["skills"]["directories"]:
+                resolved = Path(directory).resolve()
+                self.assertNotEqual(resolved, eval_root)
+                self.assertFalse(resolved.is_relative_to(eval_root))
             self.assertEqual(symlinks_into(tmp_path, "harness-eval"), [], msg="Qwen 配置目录不得有指向 harness-eval 的软链")
             for skills_root in (ROOT / "skills", ROOT / ".agents/skills", *[p for p in sorted((ROOT / "plugins").glob("*/skills")) if p.is_dir()]):
                 self.assertFalse((skills_root / "harness-eval").exists() or (skills_root / "harness-eval").is_symlink(), msg=f"全局技能目录不得注册 harness-eval: {skills_root}")

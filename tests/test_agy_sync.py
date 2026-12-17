@@ -269,7 +269,11 @@ class AgySyncTest(unittest.TestCase):
             # 全局 skills 登记严格只含仓内 skills/，绝不含 harness-eval；配置目录内无指向 harness-eval 的软链
             skills_json = json.loads((config_dir / "skills.json").read_text(encoding="utf-8"))
             self.assertEqual(skills_json["entries"], [{"path": str(ROOT / "skills")}])
-            self.assertNotIn("harness-eval", json.dumps(skills_json, ensure_ascii=False))
+            eval_root = (ROOT / "harness-eval").resolve()
+            for entry in skills_json["entries"]:
+                resolved = Path(entry["path"]).resolve()
+                self.assertNotEqual(resolved, eval_root)
+                self.assertFalse(resolved.is_relative_to(eval_root))
             self.assertEqual(symlinks_into(config_dir, "harness-eval"), [], msg="AGY 配置目录不得有指向 harness-eval 的软链")
             for skills_root in (ROOT / "skills", ROOT / ".agents/skills", *[p for p in sorted((ROOT / "plugins").glob("*/skills")) if p.is_dir()]):
                 self.assertFalse((skills_root / "harness-eval").exists() or (skills_root / "harness-eval").is_symlink(), msg=f"全局技能目录不得注册 harness-eval: {skills_root}")

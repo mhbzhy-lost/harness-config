@@ -26,7 +26,7 @@ test -d "$EVAL_ROOT/guides" && test -d "$EVAL_ROOT/scripts" && echo "$EVAL_ROOT"
 
 - 严格只读：不创建、编辑、删除或移动任何文件；不写入 `~/.pi`、`~/.gemini`、`~/.qwen`、`~/.claude`、`~/.codex`、`~/.config/opencode`；不执行 git 变更、依赖安装或任何带写入语义的命令。脚本自身对 SQLite 的临时副本由脚本自行清理，你不得代劳或干预。
 - 零密钥泄露：不读取 `auth.json`、`.env`、`service.json`、`.ssh`、`credentials`、cookies，不读取 `~/.claude.json` 的 `projects.*.history`、`pi-worker/tasks/*.json` 的 `prompt` 正文、Codex TOML 的 `env` / `http_headers`、OpenCode 的 `mcp.*.environment` 与 `provider.*.options.apiKey`。不要为了"看清楚"而 cat 原始会话或轨迹文件；若脚本 JSON 中仍出现敏感内容，只报告指针与哈希，不转述原文。
-- 不伪造数字：你引用的每个指标都必须逐字取自脚本 JSON 输出并标注键路径；值为 `null`、`not_applicable` 或缺失时如实说明。不估算脚本未输出的反事实量（如不可观测的反事实缓存命中 Λ_c）。
+- 不伪造数字：你引用的每个指标都必须逐字取自脚本 JSON 输出并标注键路径；值为 `null`、`not_applicable` 或缺失时如实说明。不估算脚本未输出的反事实量（如不可观测的反事实杠杆收益 Λ_c）。
 - 不扩大范围：只评测用户点名的 Harness 与维度；未经要求不扩展到其他 Harness、维度或时间窗。
 
 ## 报告模板（固定 4 节，按序输出，不得增删）
