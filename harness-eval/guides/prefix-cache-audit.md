@@ -60,7 +60,7 @@ node "<EVAL_ROOT>/scripts/prefix-cache-audit.mjs" --home /tmp/fake-home --json
 
 | 指标 | 含义 | 健康范围 | 异常处置 |
 |---|---|---|---|
-| `harnesses[].staticInjectionRisk.riskLevel` | 规则文件动态注入风险：`high`（shell 替换 / git 输出 / env 变量 / 随机数）> `medium`（日期占位符 / 时钟关键词）> `low`（仅硬编码日期）> `none` | `none` ~ `low` | 按 `findings[].line` 定位行，把动态内容移出规则文件 |
+| `harnesses[].staticInjectionRisk.riskLevel` | 规则文件动态注入风险：`high`（shell 替换 / git 动态输出 / env 变量 / 随机数）> `medium`（日期占位符 / 时钟关键词）> `low`（仅硬编码日期）> `none` | `none` ~ `low` | 按 `findings[].line` 定位行，把动态内容移出规则文件；git 模式只命中真实动态形态，散文提及不算 |
 | `staticInjectionRisk.findings[]` | `{path, line, pattern}`，不含原文 | 空 | 对照模式名整改（见下表） |
 | `cacheHitRate.weightedHitRate` | `Σ cacheRead / Σ input`（仅 provider 轮次） | ≥ 0.5 | 偏低：先查动态注入，再查工具清单抖动、system 文案漂移 |
 | `cacheHitRate.turnMeanHitRate` | 逐轮命中率均值 | 与加权值同量级 | 两者差异大说明长短会话分布不均 |
@@ -87,7 +87,7 @@ node "<EVAL_ROOT>/scripts/prefix-cache-audit.mjs" --home /tmp/fake-home --json
 | 模式名 | 典型写法 | 整改 |
 |---|---|---|
 | `shell-date-time-substitution` | `` `date +%F` ``、`$(date)`、`` `time` `` | 删除；日期由宿主注入消息或由工具在需要时提供 |
-| `git-dynamic-output` | `git rev-parse HEAD`、`git status`、`git log` | 分支 / 提交信息改在任务消息中给出，不写进规则 |
+| `git-dynamic-output` | 仅限真实动态形态：命令替换 `$(git rev-parse HEAD)`、模板插值 `{{git status}}` / `{% git log %}`、Claude Code `` !`git status` ``、注入的实时 git 状态快照头（`On branch …`、`HEAD detached at …`、`Your branch is …`、`Changes not staged for commit:`、`Untracked files:`、`gitStatus:`、`Current branch: <name>`、`Latest commit: <sha>`） | 分支 / 提交信息改在任务消息中给出，不写进规则。普通文档提及（如“核对实际 `git diff` / `git status`”）不命中 |
 | `env-or-shell-substitution` | `$HOME`、`$USER`、`$RANDOM`、`` `whoami` `` | 用固定文案或 `qwen/shell.zsh` 等运行时 shell 逻辑代替 |
 | `date-time-placeholder` | `{date}`、`{{today}}`、`<current_date>` | 移除占位符 |
 | `clock-keyword` | `current date`、`new Date()` | 改为不依赖当前时间的表述 |

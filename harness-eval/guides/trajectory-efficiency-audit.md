@@ -60,6 +60,7 @@ node "<EVAL_ROOT>/scripts/trajectory-efficiency-audit.mjs" --harness agy --large
 - 同一轮内**部分**调用缺字段时，仅评估已知项，缺失调用计入 `unknownToolCalls`，不回退。
 - 只要发生回退或存在未知调用，`warnings` 会写明"已按轮次可见输出保守回退"。
 - 无工具调用的纯文本轮即使很长也不计入（它不是"输出污染"）。
+- 当前回填 `outputChars` 的适配器：Pi（`toolResult` 按 `toolCallId` 回填，仅存整数字符数）与 AGY（`PLANNER_RESPONSE` 后的 `GENERIC` 工具返回行按顺序回填，缺行的调用保留 `undefined`）；其余宿主仍走回退。
 
 ### 高危告警
 
@@ -101,6 +102,7 @@ results.<harness>:
 
 - 只读判定是**保守**的：`mcp` / `shell` / `web` 类别一律不视为只读，因此 $\Delta N$ 是下界。
 - 回退模式下的大输出按轮次粒度判定，一个轮次只计 1 次，比逐工具口径偏少。
+- AGY 轨迹中的 `GENERIC` 工具返回在日志里会被截断（实测上限约 4k 字符），`outputChars` 只是下界：被截断的会话在 `TrajectorySession.warnings` 中给出"仅为下界"告警，超阈值的大输出可能因此漏计，需结合宿主侧日志复核。
 - 早压缩依赖 turn 与 compaction 的时间戳；compaction 无时间戳时按"会话全部轮次都已开始"处理并计入 `undatedCount`。
 - 统计口径是会话内连续轮次，跨会话的只读序列不计入链。
 

@@ -308,12 +308,12 @@ describe('auditPrefixCache', () => {
     const r = scanDynamicInjection(text);
     assert.deepEqual(r.findings.map((f) => [f.line, f.pattern]), [
       [2, 'shell-date-time-substitution'], [2, 'git-dynamic-output'],
-      [3, 'git-dynamic-output'], [3, 'date-time-placeholder'],
+      [3, 'date-time-placeholder'],
       [4, 'date-literal'],
       [6, 'shell-date-time-substitution'], [6, 'env-or-shell-substitution'],
     ]);
     assert.equal(r.riskLevel, 'high');
-    assert.equal(r.patternCounts['git-dynamic-output'], 2);
+    assert.equal(r.patternCounts['git-dynamic-output'], 1, '第 3 行仅是散文提及 git status，不再计入 git-dynamic-output');
     assert.equal(scanDynamicInjection('Plain text without dynamics.').riskLevel, 'none');
     assert.equal(scanDynamicInjection('Deployed on 2026-12-01.').riskLevel, 'low');
     assert.equal(scanDynamicInjection('Today is {date}.').riskLevel, 'medium');
@@ -322,17 +322,73 @@ describe('auditPrefixCache', () => {
     // 经真实 AGY 适配器：规则文件含金丝雀正文，输出只含路径 / 行号 / 模式名
     const home = mkTmp('agy');
     writeFile(join(home, '.gemini', 'settings.json'), {});
-    writeFile(join(home, '.gemini', 'config', 'rules', 'dyn.md'), '# 动态规则\n\n请在开始前执行 `date +%F`，SECRET_RULE_TEXT_CANARY 并写入提示词。\n分支名来自 git rev-parse HEAD。\n');
+    writeFile(join(home, '.gemini', 'config', 'rules', 'dyn.md'), '# 动态规则\n\n请在开始前执行 `date +%F`，SECRET_RULE_TEXT_CANARY 并写入提示词。\n分支名来自 $(git rev-parse HEAD)。\n合并前核对实际 `git diff` / `git status`。\n');
     const report = auditPrefixCache({ harnesses: ['agy'], homeDir: home, nowMs: NOW });
     const h = report.harnesses[0];
     assert.equal(h.harness, 'agy');
     assert.equal(h.availability, 'present');
     assert.equal(h.staticInjectionRisk.riskLevel, 'high');
     assert.deepEqual(h.staticInjectionRisk.findings.map((f) => [f.line, f.pattern]), [[3, 'shell-date-time-substitution'], [4, 'git-dynamic-output']]);
+    assert.equal(h.staticInjectionRisk.scannedLines >= 5, true, '第 5 行（静态 git 文档提及）已扫描但不得产生 finding');
     assert.ok(h.staticInjectionRisk.findings.every((f) => f.path.endsWith(join('.gemini', 'config', 'rules', 'dyn.md'))));
     assert.ok(h.prefixTax.instructionsTokens > 0);
     assertClean(report, 'static scan');
     assertNoNaN(report);
+  });
+
+  test('git-dynamic-output：仅命中命令替换 / 模板插值 / `!` 命令执行 / 实时 git 状态快照头，静态文档提及不再误报', () => {
+    const dynamic = [
+      'embed $(git rev-parse HEAD)',
+      'BRANCH=$(git status --porcelain)',
+      'x=$( git log -1 --format=%H )',
+      'version: {{git rev-parse --short HEAD}}',
+      'status: {% git status %}',
+      '!`git status`',
+      '!`git diff --stat`',
+      'On branch main',
+      'HEAD detached at abc1234',
+      'Your branch is up to date with \'origin/main\'.',
+      'Changes not staged for commit:',
+      'Untracked files:',
+      'gitStatus: M a.ts',
+      'Current branch: fix/x',
+      'Latest commit: abc1234def',
+      'Latest commit: 0123456789abcdef0123456789abcdef01234567',
+      '  On branch fix/harness-eval-calibration',
+    ];
+    for (const line of dynamic) {
+      const r = scanDynamicInjection(line);
+      assert.deepEqual(r.findings.map((f) => f.pattern), ['git-dynamic-output'], line);
+      assert.equal(r.riskLevel, 'high', line);
+    }
+    const staticMentions = [
+      '- **磁盘证据核验**：不直接转述子代理自述总结；合并或最终回复前核对实际 `git diff` / `git status`、真实执行命令与退出码。',
+      '执行 `git status` 后再提交。',
+      'Before committing run git status and git diff.',
+      '分支名来自 git rev-parse HEAD。',
+      'Use git log --oneline to review history.',
+      'git status 输出中若出现 Untracked，请先确认再提交。',
+      'Latest commit: yesterday',
+      'Current branch:',
+      'Your branch is protected by review rules.',
+      'On branch policy: never force-push.',
+    ];
+    for (const line of staticMentions) {
+      const r = scanDynamicInjection(line);
+      assert.equal(r.riskLevel, 'none', `静态提及不得误报：${line}`);
+      assert.deepEqual(r.findings, [], line);
+    }
+    // 混合行：静态提及 + 真实命令替换仍按命中计一次
+    const mixed = scanDynamicInjection('核对 `git diff` / `git status`，并把 $(git rev-parse HEAD) 写入报告。');
+    assert.deepEqual(mixed.findings, [{ line: 1, pattern: 'git-dynamic-output' }]);
+    // 真实 Pi 全局规则形态：仅静态提及 → none
+    const home = mkTmp('git-static');
+    writeFile(join(home, '.pi', 'agent', 'settings.json'), {});
+    writeFile(join(home, '.pi', 'agent', 'AGENTS.md'), '# 规则\n\n- **磁盘证据核验**：合并或最终回复前核对实际 `git diff` / `git status`、真实执行命令与退出码。\n');
+    const report = auditPrefixCache({ harnesses: ['pi'], homeDir: home, nowMs: NOW });
+    assert.equal(report.harnesses[0].staticInjectionRisk.riskLevel, 'none');
+    assert.deepEqual(report.harnesses[0].staticInjectionRisk.findings, []);
+    assertClean(report, 'git static');
   });
 
   test('--payloads 逐 Call 前缀漂移：仅输出 pointer / hash / 长度，绝不输出原文或差异片段；Δτ = (1-α)·L_invalidated', () => {

@@ -82,7 +82,8 @@ node "<EVAL_ROOT>/scripts/change-gate-eval.mjs" --baseline /path/baseline.json -
 
 - `status`：`true`（present）/ `false`（missing）/ `'unknown'`（适配器无法判定，IR 为 `null`）；
 - `gap`：非 `true` 时的缺口建议；`gaps[]` 汇总全部建议；`summary` 给出 present / missing / unknown 计数。
-- 当前 Wave 1 适配器不会设置 `hasOnDemandRecall` 与 `hasRecovery`，真实配置下它们会是 `'unknown'`——这是诚实边界，不是缺失；请人工核对后再下结论。
+- 六项均只由**配置证据**确定性映射，不推测：AGY 由 `hooks`（`BeforeTool` / `PreToolUse` → 权限门禁）、`config/agents` 与已装插件 / MCP 名（`pi-worker` / `subagent` → 子代理隔离，`shared-memory` / `memory` / `recall` → 按需召回）判定；Pi 由 `settings.extensions` / `packages` 标识名（`security-gates` / `guard` / `hook`、`permission`、`subagents`、`dcp` / `compact-tools` / `memory`、`network-recovery` / `endpoint-fallback`）、`mcpServers` 名与 pi-worker `workerModeExtensions` / 档位候选数判定。
+- 无配置证据的项保持 `'unknown'`（如 AGY 的 `hasAutoCompaction` / `hasRecovery`）——这是诚实边界，不是缺失；请人工核对后再下结论。
 
 ## 输出结构（`--json`）
 

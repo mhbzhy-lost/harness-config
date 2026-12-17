@@ -14,15 +14,16 @@ import { createHash } from 'node:crypto';
 
 import {
   estimateTokens, summarizeCommand, sanitizeText, redactDeep, assertNoSecrets, isSecretPath,
-  classifyToolCategory, parseMcpToolName, isMainModule, readJsonSafe, readJsoncSafe, readJsonlSafe,
+  classifyToolCategory, parseMcpToolName, parseAgyLazyMcpServer, isMainModule, readJsonSafe, readJsoncSafe, readJsonlSafe,
   readZstdJsonlSafe, querySqliteReadOnly, createEmptyConfigSnapshot, createEmptySession,
-  parseCommonCliArgs, parseFrontmatter, makeTurn,
+  parseCommonCliArgs, parseFrontmatter, makeTurn, describeSkillPath, visibleChars, asIdentifier,
 } from '../harness-eval/scripts/lib/ir.mjs';
 import {
   SUPPORTED_HARNESSES, detectHarnesses, loadHarnessConfig, loadHarnessSessions,
 } from '../harness-eval/scripts/lib/adapters/index.mjs';
-import { findReadOnlyChains } from '../harness-eval/scripts/trajectory-efficiency-audit.mjs';
+import { findReadOnlyChains, auditTrajectoryEfficiency } from '../harness-eval/scripts/trajectory-efficiency-audit.mjs';
 import { auditAttentionRouting } from '../harness-eval/scripts/attention-routing-audit.mjs';
+import { auditResilienceChecklist } from '../harness-eval/scripts/change-gate-eval.mjs';
 
 const PREFIX_CLI = join(process.cwd(), 'harness-eval/scripts/prefix-cache-audit.mjs');
 
@@ -54,6 +55,8 @@ const CANARIES = [
   'SECRET_AGY_USER_CANARY', 'SECRET_AGY_USER2_CANARY', 'SECRET_QWEN_USER_CANARY',
   'SECRET_CLAUDE_USER_CANARY', 'SECRET_CODEX_USER_CANARY', 'SECRET_CODEX_USER2_CANARY',
   'SECRET_OC_USER_CANARY', 'SECRET_OC_USER2_CANARY', 'SECRET_OC_SUMMARY_CANARY', 'SECRET_PROVIDER_KEY',
+  'sk-CANARY_PLUGIN_DUP', 'sk-CANARY_PLUGIN_ENV', 'sk-CANARY_PLUGIN_HDR', 'sk-CANARY_PLUGIN_HOOK', 'sk-CANARY_PLUGIN_URL',
+  'sk-CANARY_PI_PLUGIN_ENV', 'sk-CANARY_PI_PLUGIN_URL', 'SECRET_AGY_ARGS_CANARY', 'SECRET_AGY_TOOL_OUT_CANARY', 'SECRET_PI_TOOL_OUT_CANARY',
 ];
 function assertClean(obj, label = '') {
   const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
@@ -91,24 +94,46 @@ function buildHome() {
   writeFile(join(agy, 'config', 'hooks.json'), {
     AfterTool: [{ matcher: 'run_shell_command', hooks: [{ type: 'command', command: 'bash "/x/r2c/hook2.sh"', timeout: 3000 }] }],
   });
-  writeFile(join(agy, 'config', 'skills.json'), { entries: [{ path: join(home, 'skills', 'agy-s1', 'SKILL.md') }] });
+  // 技能：skills.json 同时指向单个 SKILL.md 与技能容器目录；容器内 harness-eval/ 绝不进入快照
+  writeFile(join(agy, 'config', 'skills.json'), { entries: [{ path: join(home, 'skills', 'agy-s1', 'SKILL.md') }, { path: join(home, 'agy-skills-cont') }] });
   writeFile(join(home, 'skills', 'agy-s1', 'SKILL.md'), '---\nname: agy-s1\ndescription: demo skill\n---\nUse me carefully please.');
-  writeFile(join(agy, 'config', 'config.json'), { plugins: { p1: { enabled: true } }, userSettings: { orchestratorModel: 'gemini-3-pro-preview' } });
+  writeFile(join(home, 'agy-skills-cont', 'agy-s2', 'SKILL.md'), '---\nname: agy-s2\ndescription: container skill\n---\nContainer skill body.');
+  writeFile(join(home, 'agy-skills-cont', 'agy-s3', 'SKILL.md'), '---\nname: agy-s3\ndescription: another container skill\n---\nAnother body.');
+  writeFile(join(home, 'agy-skills-cont', 'README.md'), 'not a skill');
+  writeFile(join(home, 'agy-skills-cont', 'harness-eval', 'SKILL.md'), '---\nname: harness-eval\ndescription: never a skill\n---\nMust never be scanned.');
+  writeFile(join(agy, 'config', 'config.json'), { plugins: { p1: { enabled: true }, p2: { enabled: false } }, userSettings: { orchestratorModel: 'gemini-3-pro-preview' } });
   writeFile(join(agy, 'config', 'agents', 'reviewer.md'), '---\nname: reviewer\nmodel: gemini-3-flash\ntools: read, grep\n---\nReview the code.');
   writeFile(join(agy, 'config', 'rules', 'harness-config.md'), '# 全局规则\n请遵循仓库约定。');
   writeFile(join(agy, 'config', 'mcp_config.json'), {
     mcpServers: { demo: { command: 'npx', args: ['--api-key', 'sk-CANARY_MCP', '-y', 'server'] } },
   });
+  // 插件：config/plugins/<plugin>/{mcp_config.json|mcp.json, hooks.json, skills/}；<home>/.agents/skills/ 共享技能
+  const agyPlugins = join(agy, 'config', 'plugins');
+  writeFile(join(agyPlugins, 'p1', 'mcp_config.json'), {
+    mcpServers: {
+      demo: { command: 'npx', args: ['-y', 'dupe'] },
+      plug1: { command: 'node', args: ['${PLUGIN_ROOT}/src/server.ts'], env: { API_KEY: 'sk-CANARY_PLUGIN_ENV' }, headers: { Authorization: 'Bearer sk-CANARY_PLUGIN_HDR' } },
+    },
+  });
+  writeFile(join(agyPlugins, 'p1', 'mcp.json'), { mcpServers: { 'p1-ignored': { command: 'node', args: ['ignored.js'] } } });
+  writeFile(join(agyPlugins, 'p1', 'hooks.json'), { 'plug-before': [{ matcher: 'run_shell_command', hooks: [{ type: 'command', command: 'node ${PLUGIN_ROOT}/hooks/guard.js --token sk-CANARY_PLUGIN_HOOK', timeout: 1500 }] }] });
+  writeFile(join(agyPlugins, 'p1', 'skills', 'agy-p1', 'SKILL.md'), '---\nname: agy-p1\ndescription: plugin skill\n---\nPlugin skill body.');
+  writeFile(join(agyPlugins, 'p2', 'mcp.json'), { mcpServers: { plug2: { url: 'https://user:pw@mcp.example.com/x?token=sk-CANARY_PLUGIN_URL' } } });
+  writeFile(join(agyPlugins, 'shared-memory', 'mcp_config.json'), { mcpServers: { 'shared-memory': { command: 'node', args: ['${PLUGIN_ROOT}/server.js'] } } });
+  // 插件 hooks.json 真实形态：按 hook 名分组，且事件列表元素为裸 hook 对象（无 matcher/hooks 包装）
+  writeFile(join(agyPlugins, 'shared-memory', 'hooks.json'), { 'shared-memory-session-start': { enabled: true, SessionStart: [{ type: 'command', command: 'node ${PLUGIN_ROOT}/hooks/start.js', timeout: 30 }] }, 'shared-memory-stop': { Stop: [{ type: 'command', command: 'node ${PLUGIN_ROOT}/hooks/stop.js' }] } });
+  writeFile(join(home, '.agents', 'skills', 'agy-shared', 'SKILL.md'), '---\nname: agy-shared\ndescription: shared skill\n---\nShared skill body.');
   const agyBrain = join(agy, 'antigravity', 'brain');
   fx.agyBrainId = 'agy-brain-main';
   fx.agySubBrainId = 'agy-brain-sub';
   writeFile(join(agyBrain, fx.agyBrainId, '.system_generated', 'logs', 'transcript.jsonl'), [
     { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0), content: 'SECRET_AGY_USER_CANARY hello' },
     { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 1000), model: 'gemini-3-pro', input_tokens: 5000, cache_read_tokens: 3000, output_tokens: 120, thinking: '...', content: 'ok', tool_calls: [{ name: 'run_shell_command', args: { command: 'ls' } }] },
-    { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0 + 2000), content: 'SECRET_AGY_USER2_CANARY again' },
-    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 3000), model: 'gemini-3-pro', input_tokens: 4000, cache_read_tokens: 4500, output_tokens: 80, content: 'done', tool_calls: [] },
+    { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 1500), content: 'file' },
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0 + 2000), content: 'SECRET_AGY_USER2_CANARY again' },
+    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 3000), model: 'gemini-3-pro', input_tokens: 4000, cache_read_tokens: 4500, output_tokens: 80, content: 'done', tool_calls: [] },
     '{not json at all',
-    { step_index: 4, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(T0 + 3500) },
+    { step_index: 5, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(T0 + 3500) },
   ].map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n');
   writeFile(join(agyBrain, fx.agyBrainId, '.system_generated', 'subagents', '11111111-1111-4111-8111-111111111111.json'), {
     conversationId: fx.agySubBrainId, subagentDescriptor: { typeName: 'read_only_agent', role: 'explorer' }, state: 'DONE', spawnStepIndex: 1,
@@ -128,11 +153,23 @@ function buildHome() {
     packages: ['npm:pi-subagents@1.0.0', 'git:https://github.com/example/pi-ext.git#abc123'],
     extensions: ['./extensions/local.ts'],
     defaultTools: ['read', 'bash', 'codemode'],
-    skills: [join(home, 'skills', 'pi-s1')],
+    // 第二条为同路径重复条目（去重后以首条为准）；第三条为技能容器目录
+    skills: [join(home, 'skills', 'pi-s1'), { path: join(home, 'skills', 'pi-s1'), enabled: false }, join(home, 'pi-skills-cont')],
     compaction: { enabled: true, reserveTokens: 20000 },
   });
   writeFile(join(home, 'skills', 'pi-s1', 'SKILL.md'), '---\nname: pi-s1\ndescription: pi skill\n---\nDo the pi thing.');
+  writeFile(join(home, 'pi-skills-cont', 'pi-s2', 'SKILL.md'), '---\nname: pi-s2\ndescription: container skill\n---\nContainer body.');
+  writeFile(join(home, 'pi-skills-cont', 'pi-s3', 'SKILL.md'), '---\nname: pi-s3\ndescription: another\n---\nAnother body.');
+  writeFile(join(home, 'pi-skills-cont', 'harness-eval', 'SKILL.md'), '---\nname: harness-eval\n---\nnever');
+  writeFile(join(pi, 'skills', 'pi-root', 'SKILL.md'), '---\nname: pi-root\ndescription: root skills dir\n---\nRoot body.');
   writeFile(join(pi, 'AGENTS.md'), '# Pi 全局偏好\n默认中文回复。');
+  // <home>/.agents：插件（MCP + skills）与共享技能目录
+  const agentsHome = join(home, '.agents');
+  writeFile(join(agentsHome, 'plugins', 'pp1', 'mcp.json'), { mcpServers: { pp1: { command: 'node', args: ['server.js'], env: { TOKEN: 'sk-CANARY_PI_PLUGIN_ENV' } } } });
+  writeFile(join(agentsHome, 'plugins', 'pp1', 'skills', 'pi-pp1', 'SKILL.md'), '---\nname: pi-pp1\ndescription: plugin skill\n---\nPlugin body.');
+  writeFile(join(agentsHome, 'plugins', 'pp2', 'mcp_config.json'), { mcpServers: { pp2: { url: 'https://user:pw@mcp.example.com/sse?token=sk-CANARY_PI_PLUGIN_URL' } } });
+  writeFile(join(agentsHome, 'plugins', 'pp2', 'mcp.json'), { mcpServers: { 'pp2-ignored': { command: 'node', args: ['ignored.js'] } } });
+  writeFile(join(agentsHome, 'skills', 'pi-shared', 'SKILL.md'), '---\nname: pi-shared\ndescription: shared\n---\nShared body.');
   writeFile(join(pi, 'agents', 'reviewer.md'), '---\nname: reviewer\ndescription: reviews\nmodel: openai/gpt-5\ntools: read, grep, bash\n---\nReview code carefully.');
   writeFile(join(pi, 'agents', 'worker.md'), '---\nname: worker\ntools:\n  - read\n  - bash\n---\nWork.');
   writeFile(join(pi, 'pi-worker', 'config.json'), {
@@ -505,6 +542,35 @@ describe('ir.mjs 基础工具', () => {
     assert.equal(parseMcpToolName(null), null);
   });
 
+  test('parseMcpToolName：兼容 AGY 原生 mcp_<plugin>_<server>_<tool>（同名折叠 / 三段 / 两段），call_mcp_tool 归类 mcp，懒加载 ServerName 仅取 server', () => {
+    // AGY 原生命名：plugin 与 server 同名 → mcp_<X>_<X>_<tool>
+    assert.deepEqual(parseMcpToolName('mcp_pi-worker_pi-worker_pi_worker_start'), { server: 'pi-worker', tool: 'pi_worker_start' });
+    assert.deepEqual(parseMcpToolName('mcp_code-review_code-review_code_review_inventory'), { server: 'code-review', tool: 'code_review_inventory' });
+    // plugin ≠ server → 三段切分，server 为第二段
+    assert.deepEqual(parseMcpToolName('mcp_home-connect_home_run'), { server: 'home', tool: 'run' });
+    assert.deepEqual(parseMcpToolName('mcp_home-connect_comfyui_generate_image'), { server: 'comfyui', tool: 'generate_image' });
+    assert.deepEqual(parseMcpToolName('mcp_home_home2_tool'), { server: 'home2', tool: 'tool' });
+    // 仅两段 → mcp_<server>_<tool>
+    assert.deepEqual(parseMcpToolName('mcp_chrome_devtools'), { server: 'chrome', tool: 'devtools' });
+    // 非法形态一律 null
+    for (const bad of ['mcp_', 'mcp__x', 'mcp_x_', 'mcp_x__y', 'mcp_', 'mcp_tool', 'call_mcp_tool', 'mcpx_a_b']) assert.equal(parseMcpToolName(bad), null, bad);
+    assert.equal(classifyToolCategory('call_mcp_tool'), 'mcp', 'AGY 懒加载 MCP 调用归 mcp');
+    assert.equal(classifyToolCategory('mcp_pi-worker_pi-worker_pi_worker_start'), 'mcp');
+    assert.equal(parseMcpToolName('call_mcp_tool'), null, '懒加载工具名本身不含 server');
+    // call_mcp_tool 的 args.ServerName 形如 <plugin>_<server>（单服务器插件亦重复插件名），只保留 server；真实轨迹中常带 JSON 引号
+    assert.equal(parseAgyLazyMcpServer('code-review_code-review'), 'code-review');
+    assert.equal(parseAgyLazyMcpServer('"home-connect_home"'), 'home', 'JSON 引号包裹的 ServerName 需解包');
+    assert.equal(parseAgyLazyMcpServer('"deepseek-search_deepseek-search"'), 'deepseek-search');
+    assert.equal(parseAgyLazyMcpServer('home-connect_home'), 'home');
+    assert.equal(parseAgyLazyMcpServer('home-connect_comfyui'), 'comfyui');
+    assert.equal(parseAgyLazyMcpServer('pi-worker'), 'pi-worker');
+    for (const bad of [null, undefined, 42, '', 'has space', 'sk-CANARY_PLUGIN_ENV', '"sk-CANARY_PLUGIN_ENV"', 'a/b', 'x_y!', '"unterminated', '""', '"a"b"']) assert.equal(parseAgyLazyMcpServer(bad), null, String(bad));
+    assert.equal(asIdentifier('"home_exec"'), 'home_exec');
+    assert.equal(asIdentifier('"memory_get"'), 'memory_get');
+    assert.equal(asIdentifier('"sk-CANARY_PLUGIN_ENV"'), null);
+    assert.equal(asIdentifier('"'.repeat(200) + 'x'), null);
+  });
+
   test('parseFrontmatter：解析 name/model/tools（逗号列表、行内数组、块列表）', () => {
     const a = parseFrontmatter('---\nname: reviewer\ndescription: reviews code\nmodel: openai/gpt-5\ntools: read, grep, bash\n---\nReview code carefully.');
     assert.equal(a.frontmatter.name, 'reviewer');
@@ -795,25 +861,35 @@ describe('loadHarnessConfig', () => {
     assert.equal(c.availability, 'present');
     assert.equal(c.rootDir, join(fx.home, '.gemini'));
     assert.ok(c.instructions.some((i) => i.path === join(fx.home, '.gemini', 'config', 'rules', 'harness-config.md') && i.scope === 'global' && i.exists === true && i.bytes > 0 && i.estimatedTokens > 0));
-    assert.equal(c.skills.length, 1);
-    assert.equal(c.skills[0].name, 'agy-s1');
-    assert.equal(c.skills[0].enabled, true);
-    assert.ok(c.skills[0].estimatedTokens > 0);
-    assert.deepEqual(c.mcpServers.map((m) => ({ name: m.name, transport: m.transport, commandSummary: m.commandSummary, enabled: m.enabled })), [
-      { name: 'demo', transport: 'stdio', commandSummary: 'npx (4 args)', enabled: true },
+    // 技能：skills.json（SKILL.md 文件 + 容器目录一级展开）→ 插件 skills/ → <home>/.agents/skills/（与 Pi 共享）；容器目录与 harness-eval 不得成为技能
+    assert.deepEqual(c.skills.map((s) => [s.name, s.enabled]), [['agy-s1', true], ['agy-s2', true], ['agy-s3', true], ['agy-p1', true], ['agy-shared', true], ['pi-shared', true]]);
+    assert.ok(c.skills.every((s) => s.estimatedTokens > 0));
+    assert.ok(c.skills.every((s) => s.path.startsWith(fx.home)), '技能路径必须严格落在 --home 之下');
+    // MCP：settings / config/mcp_config.json 优先，插件 mcp_config.json 优先于 mcp.json，按 server 名去重；config.json 标记停用的插件 → enabled:false
+    assert.deepEqual(c.mcpServers.map((m) => ({ name: m.name, transport: m.transport, commandSummary: m.commandSummary, urlHost: m.urlHost, enabled: m.enabled })), [
+      { name: 'demo', transport: 'stdio', commandSummary: 'npx (4 args)', urlHost: null, enabled: true },
+      { name: 'plug1', transport: 'stdio', commandSummary: 'node (1 args)', urlHost: null, enabled: true },
+      { name: 'plug2', transport: 'http', commandSummary: null, urlHost: 'mcp.example.com', enabled: false },
+      { name: 'shared-memory', transport: 'stdio', commandSummary: 'node (1 args)', urlHost: null, enabled: true },
     ]);
-    assert.deepEqual(c.hooks.map((h) => ({ event: h.event, commandSummary: h.commandSummary, timeoutMs: h.timeoutMs })).sort((a, b) => a.event.localeCompare(b.event)), [
-      { event: 'AfterTool', commandSummary: 'bash (1 args)', timeoutMs: 3000 },
-      { event: 'BeforeTool', commandSummary: 'bash (3 args)', timeoutMs: 5000 },
-    ]);
+    assert.ok(!JSON.stringify(c).includes('harness-eval'), 'harness-eval/ 不得进入快照');
+    const hookKey = (h) => `${h.event}@${h.source}`;
+    const byKey = (a, b) => hookKey(a).localeCompare(hookKey(b), 'en');
+    assert.deepEqual(c.hooks.map((h) => ({ event: h.event, commandSummary: h.commandSummary, timeoutMs: h.timeoutMs, source: h.source })).sort(byKey), [
+      { event: 'AfterTool', commandSummary: 'bash (1 args)', timeoutMs: 3000, source: 'config/hooks.json' },
+      { event: 'BeforeTool', commandSummary: 'bash (3 args)', timeoutMs: 5000, source: 'settings.json' },
+      { event: 'SessionStart', commandSummary: 'node (1 args)', timeoutMs: 30, source: 'config/plugins/shared-memory/hooks.json#shared-memory-session-start' },
+      { event: 'Stop', commandSummary: 'node (1 args)', timeoutMs: null, source: 'config/plugins/shared-memory/hooks.json#shared-memory-stop' },
+      { event: 'plug-before', commandSummary: 'node (3 args)', timeoutMs: 1500, source: 'config/plugins/p1/hooks.json' },
+    ].sort(byKey), '插件 hooks.json 按 hook 名分组嵌套时逐组展开，source 带分组名');
     assert.equal(c.agents.length, 1);
     assert.equal(c.agents[0].name, 'reviewer');
     assert.equal(c.agents[0].model, 'gemini-3-flash');
     assert.equal(c.agents[0].toolsCount, 2);
     assert.ok(c.agents[0].estimatedTokens > 0);
     assert.equal(c.routing.model, 'gemini-3-pro-preview');
-    assert.equal(c.resilience.hasHookGuard, true);
-    for (const k of ['hasAutoCompaction', 'hasOnDemandRecall', 'hasSubagentIsolation', 'hasPermissionGate', 'hasRecovery']) assert.ok(c.resilience[k] === null || typeof c.resilience[k] === 'boolean', k);
+    // 维度 5：hooks → hasHookGuard / BeforeTool → hasPermissionGate；agents / pi-worker 插件 → hasSubagentIsolation；shared-memory 插件 → hasOnDemandRecall；无证据项保持 null
+    assert.deepEqual(c.resilience, { hasAutoCompaction: null, hasOnDemandRecall: true, hasSubagentIsolation: true, hasPermissionGate: true, hasHookGuard: true, hasRecovery: null });
     assertClean(c, 'agy config');
   });
 
@@ -822,14 +898,21 @@ describe('loadHarnessConfig', () => {
     const c = loadHarnessConfig('pi', { homeDir: fx.home });
     assert.equal(c.rootDir, join(fx.home, '.pi', 'agent'));
     assert.ok(c.instructions.some((i) => i.path === join(fx.home, '.pi', 'agent', 'AGENTS.md') && i.scope === 'global' && i.exists && i.estimatedTokens > 0));
-    assert.ok(c.skills.some((s) => s.name === 'pi-s1' && s.enabled));
+    // 技能：settings.skills[]（单技能目录 + 容器展开，重复条目以首条为准）→ <rootDir>/skills/ → <home>/.agents/plugins/*/skills/ → <home>/.agents/skills/（与 AGY 共享）
+    assert.deepEqual(c.skills.map((s) => [s.name, s.enabled]), [['pi-s1', true], ['pi-s2', true], ['pi-s3', true], ['pi-root', true], ['pi-pp1', true], ['agy-shared', true], ['pi-shared', true]]);
+    assert.ok(c.skills.every((s) => s.estimatedTokens > 0 && s.path.startsWith(fx.home)));
+    assert.ok(!JSON.stringify(c).includes('harness-eval'), 'harness-eval/ 不得进入快照');
     assert.ok(c.agents.some((a) => a.name === 'reviewer' && a.model === 'openai/gpt-5' && a.toolsCount === 3));
     assert.ok(c.agents.some((a) => a.name === 'worker' && a.toolsCount === 2));
     assert.deepEqual(c.routing.subagentTiers.sort((a, b) => a.tier.localeCompare(b.tier)), [{ tier: 'fast', model: 'glm-5.4' }, { tier: 'heavy', model: 'claude-opus-x' }]);
     assert.equal(c.resilience.hasSubagentIsolation, true);
     assert.equal(c.resilience.hasAutoCompaction, true);
-    assert.equal(c.resilience.hasHookGuard, false);
-    assert.deepEqual(c.mcpServers, []);
+    assert.equal(c.resilience.hasHookGuard, false, '无 hooks 亦无守卫类扩展 → false');
+    // MCP：<rootDir>/mcp.json + <home>/.agents/plugins/<plugin>/(mcp_config.json || mcp.json)，按 server 名去重，凭据不进入 IR
+    assert.deepEqual(c.mcpServers.map((m) => ({ name: m.name, transport: m.transport, commandSummary: m.commandSummary, urlHost: m.urlHost, enabled: m.enabled })), [
+      { name: 'pp1', transport: 'stdio', commandSummary: 'node (1 args)', urlHost: null, enabled: true },
+      { name: 'pp2', transport: 'http', commandSummary: null, urlHost: 'mcp.example.com', enabled: true },
+    ]);
     assertClean(c, 'pi config');
   });
 
@@ -931,6 +1014,7 @@ describe('loadHarnessSessions', () => {
     assert.equal(main.turns[0].userVisibleChars, 'SECRET_AGY_USER_CANARY hello'.length);
     assert.equal(main.turns[0].assistantVisibleChars, 2);
     assert.deepEqual(main.turns[0].toolCalls.map((t) => [t.name, t.category]), [['run_shell_command', 'shell']]);
+    assert.equal(main.turns[0].toolCalls[0].outputChars, 4, '紧跟 PLANNER_RESPONSE 的 GENERIC 工具返回按顺序回填字符数');
     assert.equal(main.turns[0].hadApprovalOrAsk, false);
     assert.equal(main.turns[1].inputTokens, 4500);
     assert.equal(main.turns[1].cacheReadTokens, 4500);
@@ -967,6 +1051,7 @@ describe('loadHarnessSessions', () => {
     assert.equal(s.turns[0].userWriteChars, 'SECRET_PI_USER_CANARY hello'.length);
     assert.equal(s.turns[0].assistantVisibleChars, 2);
     assert.deepEqual(s.turns[0].toolCalls.map((t) => [t.name, t.category]), [['bash', 'shell']]);
+    assert.deepEqual(s.turns[0].toolCalls[0], { name: 'bash', category: 'shell', mcpServer: null, mcpTool: null, durationMs: 12, outputChars: 4 });
     assert.equal(s.turns[0].hadApprovalOrAsk, false);
     // 第 2 轮：input 未含缓存 → uncached + cacheRead + cacheWrite
     assert.equal(s.turns[1].inputTokens, 2010);
@@ -975,6 +1060,7 @@ describe('loadHarnessSessions', () => {
     assert.equal(s.turns[1].outputTokens, 20);
     assert.equal(s.turns[1].reasoningTokens, 5);
     assert.deepEqual(s.turns[1].toolCalls.map((t) => [t.name, t.category]), [['ask_user_question', 'ask']]);
+    assert.equal(s.turns[1].toolCalls[0].outputChars, 3, '跨 compaction 行的 toolResult 仍按 toolCallId 回填');
     assert.equal(s.turns[1].hadApprovalOrAsk, true);
     assert.equal(s.tokenSource, 'provider');
     assert.deepEqual(s.compactions.map((c) => ({ at: c.at, tokensBefore: c.tokensBefore })), [{ at: T0 + 5000, tokensBefore: 12000 }]);
@@ -1440,5 +1526,192 @@ describe('定向修复回归（r-mxrazyye-31c80c）', () => {
     const a2 = auditAttentionRouting({ sessions: [fake] });
     assert.equal(a2.mainSessionCount, 0);
     assert.equal(a2.subagentSessionCount, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 校准回归：技能容器展开 / 插件 MCP 与 hooks / AGY MCP 调用遥测 / outputChars 回填 / 维度 5 静态韧性
+// ---------------------------------------------------------------------------
+describe('校准回归：AGY 与 Pi 能力观测补全', () => {
+  test('describeSkillPath：SKILL.md 文件 / 单技能目录 / 容器目录一级展开；harness-eval 永不进入；~ 严格按 homeDir 展开', () => {
+    const home = mkTmp('skillpath');
+    writeFile(join(home, 'c', 'a', 'SKILL.md'), '---\nname: a\n---\nA body.');
+    writeFile(join(home, 'c', 'b', 'SKILL.md'), '---\nname: b\n---\nB body.');
+    writeFile(join(home, 'c', 'harness-eval', 'SKILL.md'), '---\nname: harness-eval\n---\nnever');
+    writeFile(join(home, 'c', 'notskill', 'README.md'), 'x');
+    writeFile(join(home, 's', 'SKILL.md'), '---\nname: s\n---\nS body.');
+    writeFile(join(home, 'c', 'harness-eval-root', 'SKILL.md'), '---\nname: her\n---\nharness-eval 只是名字片段，不是路径段');
+    assert.deepEqual(describeSkillPath(join(home, 'c')).map((s) => [s.name, s.path, s.enabled]), [
+      ['a', join(home, 'c', 'a'), true], ['b', join(home, 'c', 'b'), true], ['her', join(home, 'c', 'harness-eval-root'), true],
+    ], '容器目录按一级子目录展开，仅收录含 SKILL.md 的子目录');
+    assert.deepEqual(describeSkillPath(join(home, 'c'), { enabled: false }).map((s) => [s.name, s.enabled]), [['a', false], ['b', false], ['her', false]]);
+    assert.deepEqual(describeSkillPath(join(home, 's', 'SKILL.md'), { enabled: false }), [{ name: 's', path: join(home, 's'), enabled: false, estimatedTokens: estimateTokens('---\nname: s\n---\nS body.') }]);
+    assert.deepEqual(describeSkillPath(join(home, 's')).map((s) => s.name), ['s'], '单技能目录不展开');
+    assert.deepEqual(describeSkillPath(join(home, 'c', 'harness-eval')), [], 'harness-eval 目录本身拒绝');
+    assert.deepEqual(describeSkillPath(join(home, 'c', 'notskill', 'README.md')), [], '非 SKILL.md 文件不视为技能');
+    assert.deepEqual(describeSkillPath(join(home, 'nope')), []);
+    assert.deepEqual(describeSkillPath(null), []);
+    assert.deepEqual(describeSkillPath(42), []);
+    // ~ 展开：homeDir 给定时严格落在该目录，绝不回退真实 $HOME
+    assert.deepEqual(describeSkillPath('~/.agents/skills', { homeDir: home }), []);
+    writeFile(join(home, '.agents', 'skills', 'z', 'SKILL.md'), '---\nname: z\n---\nZ.');
+    assert.deepEqual(describeSkillPath('~/.agents/skills', { homeDir: home }).map((s) => s.path), [join(home, '.agents', 'skills', 'z')]);
+  });
+
+  test('AGY：原生 mcp_<plugin>_<server>_<tool> 与懒加载 call_mcp_tool 记入 mcpInvocations；GENERIC 工具返回按顺序回填 outputChars 且零正文', () => {
+    const home = mkTmp('agy-mcp');
+    const logs = join(home, '.gemini', 'antigravity', 'brain', 'b1', '.system_generated', 'logs');
+    const big = 'SECRET_AGY_TOOL_OUT_CANARY ' + 'x'.repeat(13000);
+    writeFile(join(logs, 'transcript.jsonl'), [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0), content: 'SECRET_AGY_USER_CANARY go' },
+      { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 500), content: 'stray generic before any tool call' },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 1000), model: 'gemini-3-pro', input_tokens: 1000, cache_read_tokens: 500, output_tokens: 10, content: 'ok', tool_calls: [
+        { name: 'read_file', args: { path: '/x' } },
+        { name: 'mcp_pi-worker_pi-worker_pi_worker_start', args: { prompt: 'SECRET_AGY_ARGS_CANARY' } },
+        { name: 'call_mcp_tool', args: { ServerName: '"code-review_code-review"', ToolName: '"code_review_inventory"', Arguments: '{"q":"SECRET_AGY_ARGS_CANARY"}' } },
+        { name: 'call_mcp_tool', args: { ServerName: 'home-connect_home', ToolName: 'home_run' } },
+        { name: 'call_mcp_tool', args: { ServerName: '"sk-CANARY_PLUGIN_ENV"', ToolName: '"x"', Arguments: '{"q":"SECRET_AGY_ARGS_CANARY"}' } },
+        { name: 'mcp_home-connect_comfyui_generate' },
+      ] },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 1100), content: 'file' },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 1200), content: big, truncated_fields: ['content'] },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 1300), content: '[]' },
+      { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(T0 + 1350), content: { not: 'a string' } },
+      { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0 + 2000), content: 'SECRET_AGY_USER2_CANARY again' },
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 2500), model: 'gemini-3-pro', input_tokens: 1000, cache_read_tokens: 500, output_tokens: 10, content: 'ok', tool_calls: [{ name: 'read_file', args: { path: '/y' } }] },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const sessions = loadHarnessSessions('agy', { homeDir: home, sinceMs: T0 - HOUR });
+    const s = sessions[0];
+    assert.equal(s.turns.length, 2);
+    assert.equal(s.turns[1].toolCalls[0].outputChars, undefined, '无 GENERIC 返回行的调用保留 undefined');
+    const t = s.turns[0];
+    assert.equal(t.toolCalls.length, 6);
+    assert.deepEqual(t.toolCalls.map((c) => [c.name, c.category, c.mcpServer, c.mcpTool, c.outputChars]), [
+      ['read_file', 'file', null, null, 4],
+      ['mcp_pi-worker_pi-worker_pi_worker_start', 'mcp', 'pi-worker', 'pi_worker_start', big.length],
+      ['call_mcp_tool', 'mcp', 'code-review', 'code_review_inventory', 2],
+      ['call_mcp_tool', 'mcp', 'home', 'home_run', undefined],
+      ['call_mcp_tool', 'mcp', null, null, undefined],
+      ['mcp_home-connect_comfyui_generate', 'mcp', 'comfyui', 'generate', undefined],
+    ]);
+    assert.deepEqual(s.mcpInvocations, [
+      { server: 'pi-worker', tool: 'pi_worker_start', turnIndex: 0, at: T0 + 1000 },
+      { server: 'code-review', tool: 'code_review_inventory', turnIndex: 0, at: T0 + 1000 },
+      { server: 'home', tool: 'home_run', turnIndex: 0, at: T0 + 1000 },
+      { server: 'comfyui', tool: 'generate', turnIndex: 0, at: T0 + 1000 },
+    ]);
+    assert.equal(s.warnings.length, 1);
+    assert.ok(s.warnings[0].includes('1') && s.warnings[0].includes('截断'), '日志中已截断的工具返回应给出下界告警');
+    assertClean(sessions, 'agy mcp');
+    // 维度 3：回填轮按 tool_call 精确判定大输出，缺行调用计 unknown 而不回退；与无返回行的轮次并存时为 mixed
+    const r = auditTrajectoryEfficiency({ sessions });
+    assert.equal(r.largeOutput.source, 'mixed');
+    assert.equal(r.largeOutput.count, 1);
+    assert.equal(r.largeOutput.toolCallTurns, 1);
+    assert.equal(r.largeOutput.fallbackTurns, 1);
+    assert.equal(r.largeOutput.unknownToolCalls, 3);
+    assert.deepEqual(r.largeOutput.topTools, [{ tool: 'mcp_pi-worker_pi-worker_pi_worker_start', category: 'mcp', count: 1, outputChars: big.length }]);
+    assertClean(r, 'agy dim3');
+    assert.ok(r.warnings.some((w) => w.includes('outputChars') && w.includes('回退')), 'mixed 需显式告警');
+    // 工具返回少于调用数时不得抛错；无 GENERIC 行的轮次保留 undefined → turn_fallback
+    const home2 = mkTmp('agy-nogeneric');
+    writeFile(join(home2, '.gemini', 'antigravity', 'brain', 'b2', '.system_generated', 'logs', 'transcript.jsonl'), [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(T0), content: 'go' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(T0 + 1000), model: 'm', input_tokens: 10, cache_read_tokens: 0, output_tokens: 1, content: 'ok', tool_calls: [{ name: 'run_shell_command', args: {} }, { name: 'read_file', args: {} }] },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const s2 = loadHarnessSessions('agy', { homeDir: home2, sinceMs: T0 - HOUR })[0];
+    assert.deepEqual(s2.turns[0].toolCalls.map((c) => c.outputChars), [undefined, undefined]);
+    assert.equal(s2.mcpInvocations.length, 0);
+    assert.equal(auditTrajectoryEfficiency({ sessions: [s2] }).largeOutput.source, 'turn_fallback');
+  });
+
+  test('Pi：toolResult 无论是否带 durationMs 均按 toolCallId 回填 outputChars（仅字符数），孤儿结果忽略', () => {
+    const home = mkTmp('pi-outchars');
+    const pi = join(home, '.pi', 'agent');
+    const big = 'SECRET_PI_TOOL_OUT_CANARY ' + 'y'.repeat(13000);
+    writeFile(join(pi, 'sessions', 'p', '2026-12-15T10-00-00_s1.jsonl'), [
+      { type: 'session', version: 3, id: 's1', timestamp: iso(T0), cwd: '/p' },
+      { type: 'message', id: 'm1', timestamp: iso(T0), message: { role: 'user', content: [{ type: 'text', text: 'SECRET_PI_USER_CANARY go' }] } },
+      { type: 'message', id: 'm2', timestamp: iso(T0 + 1000), message: { role: 'assistant', content: [
+        { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: '/x' } },
+        { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'cat big' } },
+        { type: 'toolCall', id: 'c3', name: 'grep', arguments: { pattern: 'q' } },
+      ], usage: { input: 900, output: 50, cacheRead: 100, cacheWrite: 0, reasoning: 0, totalTokens: 1050, cost: 0 }, model: 'glm-5.4', provider: 'zai-coding-cn', api: 'openai-completions', stopReason: 'toolUse' } },
+      { type: 'message', id: 'm3', timestamp: iso(T0 + 2000), message: { role: 'toolResult', toolCallId: 'c2', toolName: 'bash', content: [{ type: 'text', text: big }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }], isError: false } },
+      { type: 'message', id: 'm4', timestamp: iso(T0 + 2500), message: { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'line1\nline2' }] } },
+      { type: 'message', id: 'm5', timestamp: iso(T0 + 3000), message: { role: 'toolResult', toolCallId: 'c-orphan', toolName: 'bash', content: [{ type: 'text', text: 'orphan' }] } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const sessions = loadHarnessSessions('pi', { homeDir: home, sinceMs: T0 - HOUR });
+    const calls = sessions[0].turns[0].toolCalls;
+    assert.deepEqual(calls.map((c) => [c.name, c.outputChars, c.durationMs]), [['read', 11, null], ['bash', visibleChars(big), null], ['grep', undefined, null]]);
+    assert.deepEqual(sessions[0].mcpInvocations, []);
+    assertClean(sessions, 'pi outchars');
+    const r = auditTrajectoryEfficiency({ sessions });
+    assert.equal(r.largeOutput.source, 'tool_call');
+    assert.equal(r.largeOutput.count, 1);
+    assert.equal(r.largeOutput.unknownToolCalls, 1);
+    assert.deepEqual(r.largeOutput.topTools, [{ tool: 'bash', category: 'shell', count: 1, outputChars: visibleChars(big) }]);
+    assertClean(r, 'pi dim3');
+  });
+
+  test('Pi：维度 5 由 extensions / packages / mcpServers / pi-worker 档位候选确定性映射，无证据保持 null', () => {
+    const home = mkTmp('pi-resilience');
+    const pi = join(home, '.pi', 'agent');
+    writeFile(join(pi, 'settings.json'), {
+      extensions: ['/x/pi/extensions/security-gates/security-gates.ts', '/x/pi/extensions/tool-timing/index.ts'],
+      packages: ['npm:pi-subagents@1.0.0', 'git:https://github.com/example/pi-dcp.git#v1.0.0', { source: 'npm:@scope/network-recovery@2.0.0' }],
+      permission: {},
+    });
+    writeFile(join(pi, 'mcp.json'), { mcpServers: { 'shared-memory': { command: 'node', args: ['m.js'] } } });
+    writeFile(join(pi, 'pi-worker', 'config.json'), { tiers: { fast: [{ model: 'a' }, { model: 'b' }], heavy: { model: 'c', candidates: [{ model: 'c' }, { model: 'd' }] }, edge: { model: 'e' } } });
+    const c = loadHarnessConfig('pi', { homeDir: home });
+    assert.deepEqual(c.resilience, { hasAutoCompaction: true, hasOnDemandRecall: true, hasSubagentIsolation: true, hasPermissionGate: true, hasHookGuard: true, hasRecovery: true });
+    assert.deepEqual(c.routing.subagentTiers, [{ tier: 'fast', model: 'a' }, { tier: 'heavy', model: 'c' }, { tier: 'edge', model: 'e' }]);
+    // 无证据：仅默认项（compaction 未显式关闭 → true；Pi 无原生 hooks → false）
+    const bare = mkTmp('pi-bare');
+    writeFile(join(bare, '.pi', 'agent', 'settings.json'), { extensions: ['./extensions/local.ts'], packages: ['npm:pi-core@1.0.0'] });
+    assert.deepEqual(loadHarnessConfig('pi', { homeDir: bare }).resilience, { hasAutoCompaction: true, hasOnDemandRecall: null, hasSubagentIsolation: null, hasPermissionGate: null, hasHookGuard: false, hasRecovery: null });
+    // 关键词必须落在条目标识名上：路径目录名含 hook/memory 不算
+    const decoy = mkTmp('pi-decoy');
+    writeFile(join(decoy, '.pi', 'agent', 'settings.json'), { extensions: ['/x/hooks/memory/local.ts'], packages: ['npm:plain@1.0.0'] });
+    const d = loadHarnessConfig('pi', { homeDir: decoy }).resilience;
+    assert.equal(d.hasHookGuard, false);
+    assert.equal(d.hasOnDemandRecall, null);
+    // workerModeExtensions 显式为空 → 沿用 false；有 agents 或 subagents 包 → true
+    const ag = mkTmp('pi-agents');
+    writeFile(join(ag, '.pi', 'agent', 'settings.json'), {});
+    writeFile(join(ag, '.pi', 'agent', 'pi-worker', 'config.json'), { workerModeExtensions: [] });
+    assert.equal(loadHarnessConfig('pi', { homeDir: ag }).resilience.hasSubagentIsolation, false);
+    writeFile(join(ag, '.pi', 'agent', 'agents', 'w.md'), '---\nname: w\n---\nWork.');
+    assert.equal(loadHarnessConfig('pi', { homeDir: ag }).resilience.hasSubagentIsolation, true);
+  });
+
+  test('维度 5 韧性清单：AGY 与 Pi 的 unknown 仅为无配置证据项', () => {
+    const fx = buildHome();
+    const agy = auditResilienceChecklist({ harness: 'agy', homeDir: fx.home });
+    assert.deepEqual(agy.items.map((i) => [i.id, i.status]), [
+      ['hasAutoCompaction', 'unknown'], ['hasOnDemandRecall', true], ['hasSubagentIsolation', true], ['hasPermissionGate', true], ['hasHookGuard', true], ['hasRecovery', 'unknown'],
+    ]);
+    assert.deepEqual(agy.summary, { present: 4, missing: 0, unknown: 2 });
+    const pi = auditResilienceChecklist({ harness: 'pi', homeDir: fx.home });
+    assert.deepEqual(pi.items.map((i) => [i.id, i.status]), [
+      ['hasAutoCompaction', true], ['hasOnDemandRecall', 'unknown'], ['hasSubagentIsolation', true], ['hasPermissionGate', 'unknown'], ['hasHookGuard', false], ['hasRecovery', 'unknown'],
+    ]);
+    assert.deepEqual(pi.summary, { present: 2, missing: 1, unknown: 3 });
+    assertClean(agy, 'resilience agy');
+    assertClean(pi, 'resilience pi');
+    // AGY 无任何插件 / agents / 权限配置：仅 hooks 证据
+    const bare = mkTmp('agy-bare');
+    writeFile(join(bare, '.gemini', 'settings.json'), { hooks: { AfterTool: [{ hooks: [{ type: 'command', command: 'bash /x/a.sh' }] }] } });
+    const r = auditResilienceChecklist({ harness: 'agy', homeDir: bare });
+    assert.deepEqual(r.items.map((i) => [i.id, i.status]), [
+      ['hasAutoCompaction', 'unknown'], ['hasOnDemandRecall', 'unknown'], ['hasSubagentIsolation', 'unknown'], ['hasPermissionGate', 'unknown'], ['hasHookGuard', true], ['hasRecovery', 'unknown'],
+    ]);
+    // AGY 的 PreToolUse 守卫 hook 亦作为权限门禁证据（config/hooks.json 嵌套分组展开后）
+    const guard = mkTmp('agy-guard');
+    writeFile(join(guard, '.gemini', 'config', 'hooks.json'), { 'git-commit-guard': { PreToolUse: [{ matcher: 'bash', hooks: [{ type: 'command', command: 'node /x/guard.js' }] }] } });
+    const g = loadHarnessConfig('agy', { homeDir: guard });
+    assert.deepEqual(g.hooks.map((h) => [h.event, h.source]), [['PreToolUse', 'config/hooks.json#git-commit-guard']]);
+    assert.deepEqual(g.resilience, { hasAutoCompaction: null, hasOnDemandRecall: null, hasSubagentIsolation: null, hasPermissionGate: true, hasHookGuard: true, hasRecovery: null });
   });
 });

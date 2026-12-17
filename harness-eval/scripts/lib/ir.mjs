@@ -240,7 +240,8 @@ const TOOL_SETS = [
  */
 export function classifyToolCategory(name) {
   if (typeof name !== 'string' || !name) return 'other';
-  if (parseMcpToolName(name)) return 'mcp';
+  // AGY 懒加载 MCP 调用 `call_mcp_tool`：server/tool 来自调用参数而非工具名，归类仍为 mcp
+  if (parseMcpToolName(name) || name.toLowerCase() === 'call_mcp_tool') return 'mcp';
   const n = name.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (n.startsWith('todo')) return 'other';
   for (const [cat, set] of TOOL_SETS) if (set.has(n)) return cat;
@@ -254,13 +255,60 @@ export function classifyToolCategory(name) {
 }
 
 /**
- * 解析 `mcp__<server>__<tool>` 形式的工具名。
+ * 解析 MCP 工具名：
+ * - `mcp__<server>__<tool>`（Pi / Claude / Codex / OpenCode）；
+ * - AGY 原生 `mcp_<plugin>_<server>_<tool>`（plugin 与 server 同名时折叠为 `mcp_<X>_<X>_<tool>`；仅两段时视为 `mcp_<server>_<tool>`）。
+ * @param {string|null} name
  * @returns {{server: string, tool: string}|null}
  */
 export function parseMcpToolName(name) {
   if (typeof name !== 'string') return null;
   const m = /^mcp__([A-Za-z0-9._-]+?)__(.+)$/.exec(name);
-  return m ? { server: m[1], tool: m[2] } : null;
+  if (m) return { server: m[1], tool: m[2] };
+  if (!/^mcp_[A-Za-z0-9._-]/.test(name)) return null;
+  const segs = name.slice(4).split('_');
+  if (!segs[0]) return null;
+  if (segs.length >= 3 && segs[0] === segs[1]) return { server: segs[0], tool: segs.slice(2).join('_') };
+  if (segs.length >= 3 && segs[1]) return { server: segs[1], tool: segs.slice(2).join('_') };
+  if (segs.length === 2 && segs[1]) return { server: segs[0], tool: segs[1] };
+  return null;
+}
+
+const IDENTIFIER_RE = /^[A-Za-z0-9._-]+$/;
+
+/** 真实轨迹中 `call_mcp_tool` 的标识符参数常被模型写成 JSON 引号字符串（如 `"home_exec"`）：仅解一层合法 JSON 字符串引号，其余形态返回 null。 */
+function unwrapJsonString(s) {
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const v = JSON.parse(s);
+      return typeof v === 'string' ? v : null;
+    } catch {
+      return null;
+    }
+  }
+  return s;
+}
+
+/**
+ * AGY 懒加载 `call_mcp_tool` 的 `args.ServerName` 形如 `<plugin>_<server>`（单服务器插件亦重复插件名，如 `code-review_code-review`），
+ * 仅提取 server 名；兼容 JSON 引号包裹；非标识符形态（含空白、路径、疑似凭据）一律返回 null。
+ * @param {unknown} serverName
+ * @returns {string|null}
+ */
+export function parseAgyLazyMcpServer(serverName) {
+  if (typeof serverName !== 'string') return null;
+  const s = unwrapJsonString(serverName.trim());
+  if (!s || s.length > 128 || !/^[A-Za-z0-9._-]+(?:_[A-Za-z0-9._-]+)*$/.test(s) || redactString(s) !== s) return null;
+  const i = s.indexOf('_');
+  return i === -1 ? s : s.slice(i + 1);
+}
+
+/** 受限标识符字段（工具名 / 事件名等）：仅接受短标识符（兼容 JSON 引号包裹），且命中敏感模式（如密钥形态）一律拒绝，防止把正文 / 凭据误当作标识符写入 IR。 */
+export function asIdentifier(v, maxLen = 128) {
+  if (typeof v !== 'string') return null;
+  const s = unwrapJsonString(v.trim());
+  if (!s || s.length === 0 || s.length > maxLen || !IDENTIFIER_RE.test(s)) return null;
+  return redactString(s) === s ? s : null;
 }
 
 /** 构造 toolCall IR 条目（不含任何参数正文）。 */
@@ -846,6 +894,42 @@ export function describeSkill(input, overrides = {}) {
   return { name, path: dir, enabled: overrides.enabled ?? true, estimatedTokens: estimateTokens(text) };
 }
 
+/** 评测套件私有目录：绝不能被任何 harness 当作技能扫描。 */
+const FORBIDDEN_SKILL_SEGMENT_RE = /(^|[/\\])harness-eval([/\\]|$)/;
+
+/**
+ * 解析技能路径（可为 `~/` 相对、绝对路径或 SKILL.md 文件）：
+ * - `dir/SKILL.md` 存在 → 单个技能；`dir` 为 SKILL.md 文件 → 单个技能；
+ * - 否则视为技能容器目录，仅展开一级子目录中含 `SKILL.md` 的技能（不递归）；
+ * - `homeDir` 给定时 `~` 严格在该目录下展开（保持 `--home` 隔离）；`harness-eval/` 路径段永不进入结果。
+ * @param {unknown} dir
+ * @param {{homeDir?: string|null, enabled?: boolean}} [opts]
+ * @returns {ReturnType<typeof describeSkill>[]}
+ */
+export function describeSkillPath(dir, opts = {}) {
+  if (typeof dir !== 'string' || !dir.trim()) return [];
+  const homeDir = opts && typeof opts.homeDir === 'string' && opts.homeDir ? opts.homeDir : undefined;
+  const enabled = opts?.enabled ?? true;
+  const full = expandHome(dir, homeDir);
+  if (FORBIDDEN_SKILL_SEGMENT_RE.test(full)) return [];
+  const st = statSafe(full);
+  if (!st) return [];
+  if (st.isFile()) return /^SKILL\.md$/i.test(basename(full)) ? [describeSkill(full, { enabled })] : [];
+  if (existsSync(join(full, 'SKILL.md'))) return [describeSkill(full, { enabled })];
+  const out = [];
+  for (const name of listDirSafe(full)) {
+    const sub = join(full, name);
+    if (FORBIDDEN_SKILL_SEGMENT_RE.test(sub)) continue;
+    if (statSafe(sub)?.isDirectory() && existsSync(join(sub, 'SKILL.md'))) out.push(describeSkill(sub, { enabled }));
+  }
+  return out;
+}
+
+/** 技能路径去重键：解析软链后的真实路径（失败时回退原路径），仅供去重，绝不进入 IR。 */
+export function pathDedupKey(p) {
+  try { return realpathSync(p); } catch { return p; }
+}
+
 /** 子代理定义文件（Markdown + frontmatter）。 */
 export function describeAgentFile(path) {
   const text = readTextSafe(path) ?? '';
@@ -912,6 +996,28 @@ export function collectHooks(hooksObj, source) {
       const inner = Array.isArray(group?.hooks) ? group.hooks : Array.isArray(group) ? group : [];
       for (const hook of inner) if (hook && typeof hook === 'object') out.push(describeHook(event, hook, source));
     }
+  }
+  return out;
+}
+
+const MCP_SERVER_SHAPE_KEYS = ['command', 'commands', 'cmd', 'url', 'type', 'args', 'serverUrl', 'httpUrl'];
+
+/**
+ * 从 MCP 配置对象中取 server 表：优先 `{ mcpServers: { <name>: {...} } }`；缺失时回退为直接映射，
+ * 且直接映射仅收录“长得像 server 定义”（含 command / url / type / args 等键）的对象值，避免把 tools / env 等顶层键误认为 server。
+ * @param {unknown} obj
+ * @returns {Record<string, object>}
+ */
+export function mcpServersOf(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const declared = obj.mcpServers;
+  const useDeclared = declared && typeof declared === 'object' && !Array.isArray(declared);
+  const src = useDeclared ? declared : obj;
+  const out = {};
+  for (const [name, cfg] of Object.entries(src)) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
+    if (!useDeclared && !MCP_SERVER_SHAPE_KEYS.some((k) => k in cfg)) continue;
+    out[name] = cfg;
   }
   return out;
 }

@@ -279,7 +279,9 @@ export function compareContextPrefix(current, baseline) {
 /** [模式名, 正则]。按行匹配，命中仅记录模式名与行号，绝不记录匹配文本。 */
 export const DYNAMIC_INJECTION_PATTERNS = Object.freeze([
   ['shell-date-time-substitution', /\$\(\s*(?:g?date|time|datetime|clock|uptime)\b|`\s*(?:g?date|time|datetime|clock|uptime)\b[^`]*`/],
-  ['git-dynamic-output', /\bgit\s+(?:rev-parse|log|status|branch|describe|diff|rev-list|shortlog|show|reflog|ls-files|name-rev|merge-base)\b/],
+  // 仅匹配真实动态注入形态：命令替换 `$(git …)`、模板插值 `{{…}}` / `{%…%}`、Claude Code `!` 命令执行，以及注入的实时 git 状态快照头；
+  // 普通 Markdown 文档提及（如“核对实际 `git diff` / `git status`”）不命中
+  ['git-dynamic-output', /\$\(\s*git\s+[a-z-]+|\{\{[^}\n]*\bgit\s+[a-z-]+[^}\n]*\}\}|\{%[^%\n]*\bgit\s+[a-z-]+[^%\n]*%\}|!`\s*git\s+[a-z-]+\s*[^\n`]*`|^\s*(?:On branch \S+\s*$|HEAD detached (?:at|from)\s+\S+|Your branch is (?:up to date with|ahead of|behind|based on)\b|Changes not staged for commit:|Untracked files:|gitStatus\s*:)|\bCurrent branch:\s*\S+|\bLatest commit:\s*[0-9a-f]{7,40}\b/i],
   ['env-or-shell-substitution', /\$(?:whoami|hostname|pwd|PWD|HOME|USER|USERNAME|RANDOM|UUID|LINENO|SECONDS|DATE|TIME|NOW|TODAY|TIMESTAMP)\b|`\s*(?:whoami|hostname|pwd|uname|uuidgen)\b/],
   ['date-time-placeholder', /\{\{[^}\n]*\b(?:date|time|day|today|now|timestamp|datetime)\b[^}\n]*\}\}|\{(?:date|time|today|now|timestamp|datetime)\b[^}\n]*\}|<\s*(?:current[_ -]?)?(?:date|time|today|now|timestamp|datetime)\b[^>\n]*>|\[(?:date|time|today|now|timestamp|datetime)\b[^\]\n]*\]/],
   ['clock-keyword', /\b(?:current[_ -]?(?:date|time|timeframe)|today(?:['\u2019]s)?\s+(?:date|time)|new Date\(\)|Date\.now\(\)|dayOfWeek|day of week|ISO ?(?:date|timestamp))\b/],

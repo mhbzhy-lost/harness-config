@@ -4,11 +4,12 @@
 
 import { existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
+import { homedir } from 'node:os';
 
 import {
   createEmptyConfigSnapshot, createEmptySession, makeTurn, makeToolCall, resolveRootDir, statSafe, listDirSafe,
-  readJsonSafe, describeInstruction, describeSkill, describeAgentFile, describeMcpServer, readJsonlSafe, toCount,
-  toMillis, visibleChars, estimateTokens, parseMcpToolName, classifyToolCategory, expandHome, normalizeWindow, sliceSessions,
+  readJsonSafe, describeInstruction, describeSkillPath, pathDedupKey, describeAgentFile, describeMcpServer, mcpServersOf, readJsonlSafe, toCount,
+  toMillis, visibleChars, estimateTokens, parseMcpToolName, classifyToolCategory, normalizeWindow, sliceSessions,
   inWindow, finalizeSession,
 } from '../ir.mjs';
 
@@ -60,6 +61,26 @@ function skillPathsFromSettings(settings) {
   return out;
 }
 
+/**
+ * 扩展 / 包条目 → 小写标识名：路径取 basename 去扩展名；`npm:` / `git:` 取包名或仓库末段并去版本 / ref。
+ * 只读条目的路径 / 包名字符串，绝不执行或读取扩展内容。
+ */
+export function extensionIdentifier(entry) {
+  let s = null;
+  if (typeof entry === 'string') s = entry;
+  else if (entry && typeof entry === 'object') s = asString(entry.source) ?? asString(entry.name) ?? asString(entry.path);
+  if (!s) return null;
+  s = s.trim().replace(/^(?:npm|git):/i, '').replace(/[#@][^#/]*$/, '').replace(/[/\\]+$/, '');
+  return basename(s).replace(/\.(?:mjs|cjs|js|ts|git)$/i, '').toLowerCase() || null;
+}
+
+/** pi-worker 档位：兼容 `{ model, candidates }` 与直接候选列表 `[{ model, provider }]`；返回主模型与候选数。 */
+function tierOf(cfg) {
+  const list = Array.isArray(cfg) ? cfg.filter((c) => c && typeof c === 'object') : [];
+  const candidates = list.length ? list : Array.isArray(cfg?.candidates) ? cfg.candidates.filter((c) => c && typeof c === 'object') : [];
+  return { model: asString(cfg?.model) ?? asString(candidates[0]?.model), candidates: candidates.length };
+}
+
 /** 加载 Pi ConfigSnapshot。 */
 export function loadConfig(opts = {}) {
   const snap = createEmptyConfigSnapshot(HARNESS);
@@ -69,52 +90,72 @@ export function loadConfig(opts = {}) {
   const { rootDir } = resolveDirs(opts);
   snap.rootDir = rootDir;
   const settings = readJsonSafe(join(rootDir, 'settings.json')) ?? {};
+  // `--home` 隔离：`~` 与 <home>/.agents 一律以 homeDir 为基准，未传时才回退真实 $HOME
+  const homeDir = opts.homeDir ?? homedir();
 
   const agentsMd = join(rootDir, 'AGENTS.md');
   if (existsSync(agentsMd)) snap.instructions.push(describeInstruction(agentsMd, 'global'));
 
-  // 技能：settings.skills[] 优先；skills/ 目录下未列出的技能目录补充（不读 SKILL.md 以外文件）
+  // 技能：settings.skills[]（技能目录 / SKILL.md / 技能容器目录）→ <rootDir>/skills/ → <home>/.agents/plugins/*/skills/ → <home>/.agents/skills/；按规范化路径去重，绝不扫描 harness-eval/
   const seen = new Set();
-  for (const { path, enabled } of skillPathsFromSettings(settings)) {
-    const skill = describeSkill(expandHome(path), { enabled });
-    seen.add(skill.path);
-    snap.skills.push(skill);
-  }
-  const skillsDir = join(rootDir, 'skills');
-  for (const d of listDirSafe(skillsDir)) {
-    const full = join(skillsDir, d);
-    if (!statSafe(full)?.isDirectory() || seen.has(full)) continue;
-    if (!existsSync(join(full, 'SKILL.md'))) continue;
-    snap.skills.push(describeSkill(full));
-  }
+  const addSkills = (entries) => {
+    for (const s of entries) {
+      const key = pathDedupKey(s.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      snap.skills.push(s);
+    }
+  };
+  for (const { path, enabled } of skillPathsFromSettings(settings)) addSkills(describeSkillPath(path, { homeDir, enabled }));
+  addSkills(describeSkillPath(join(rootDir, 'skills'), { homeDir }));
 
   const agentsDir = join(rootDir, 'agents');
   for (const f of listDirSafe(agentsDir)) {
     if (/\.md$/i.test(f)) snap.agents.push(describeAgentFile(join(agentsDir, f)));
   }
 
-  // MCP：mcp.json（{ mcpServers } 或直接映射）
-  const mcpJson = readJsonSafe(join(rootDir, 'mcp.json'));
-  const servers = mcpJson?.mcpServers && typeof mcpJson.mcpServers === 'object' ? mcpJson.mcpServers : (mcpJson ?? {});
-  if (mcpJson && typeof mcpJson === 'object') {
-    for (const [name, cfg] of Object.entries(servers)) {
-      if (cfg && typeof cfg === 'object') snap.mcpServers.push(describeMcpServer(name, cfg));
-    }
+  // MCP：<rootDir>/mcp.json（{ mcpServers } 或直接映射）+ <home>/.agents/plugins/<plugin>/(mcp_config.json || mcp.json)，按 server 名去重；凭据不进入 IR
+  const servers = new Map(Object.entries(mcpServersOf(readJsonSafe(join(rootDir, 'mcp.json')))));
+  const agentsHome = join(homeDir, '.agents');
+  const pluginsDir = join(agentsHome, 'plugins');
+  for (const plugin of listDirSafe(pluginsDir)) {
+    const dir = join(pluginsDir, plugin);
+    if (!statSafe(dir)?.isDirectory()) continue;
+    addSkills(describeSkillPath(join(dir, 'skills'), { homeDir }));
+    const mcp = readJsonSafe(join(dir, 'mcp_config.json')) ?? readJsonSafe(join(dir, 'mcp.json'));
+    for (const [name, cfg] of Object.entries(mcpServersOf(mcp))) if (!servers.has(name)) servers.set(name, cfg);
   }
+  for (const [name, cfg] of servers) snap.mcpServers.push(describeMcpServer(name, cfg));
+  addSkills(describeSkillPath(join(agentsHome, 'skills'), { homeDir }));
 
-  // pi-worker：子代理档位与隔离模式
+  // pi-worker：子代理档位（兼容候选列表）与隔离模式
   const workerConfig = readJsonSafe(join(rootDir, 'pi-worker', 'config.json'));
+  let multiCandidateTiers = 0;
+  const workerModeExts = Array.isArray(workerConfig?.workerModeExtensions) ? workerConfig.workerModeExtensions : null;
   if (workerConfig && typeof workerConfig === 'object') {
     const tiers = workerConfig.tiers && typeof workerConfig.tiers === 'object' ? workerConfig.tiers : {};
     for (const [tier, cfg] of Object.entries(tiers)) {
-      snap.routing.subagentTiers.push({ tier, model: asString(cfg?.model) });
+      const t = tierOf(cfg);
+      snap.routing.subagentTiers.push({ tier, model: t.model });
+      if (t.candidates > 1) multiCandidateTiers += 1;
     }
-    if (Array.isArray(workerConfig.workerModeExtensions)) snap.resilience.hasSubagentIsolation = workerConfig.workerModeExtensions.length > 0;
   }
+
+  // 维度 5 静态韧性：由 settings.extensions / packages 标识名、MCP server 名、pi-worker 配置确定性映射；无证据保持 null
+  const identifiers = [...(Array.isArray(settings.extensions) ? settings.extensions : []), ...(Array.isArray(settings.packages) ? settings.packages : [])]
+    .map(extensionIdentifier).filter(Boolean);
+  const hasExt = (re) => identifiers.some((id) => re.test(id));
+  const hasMcp = (re) => snap.mcpServers.some((m) => re.test(m.name.toLowerCase()));
+  if (workerModeExts?.length || snap.agents.length > 0 || hasExt(/subagent/)) snap.resilience.hasSubagentIsolation = true;
+  else if (workerModeExts) snap.resilience.hasSubagentIsolation = false; // 显式空列表：沿用既有判定
+  if ((settings.permission && typeof settings.permission === 'object') || hasExt(/security-gates|permission/)) snap.resilience.hasPermissionGate = true;
+  if (snap.hooks.length > 0 || hasExt(/security-gates|guard|hook/)) snap.resilience.hasHookGuard = true;
+  else snap.resilience.hasHookGuard = false; // Pi 无原生 hooks，无守卫类扩展时不计为守卫
+  if (hasExt(/shared-memory|memory|recall|compact-tools|dcp/) || hasMcp(/shared-memory|memory|recall/)) snap.resilience.hasOnDemandRecall = true;
+  if (hasExt(/network-recovery|endpoint-fallback|recovery/) || multiCandidateTiers > 0) snap.resilience.hasRecovery = true;
+
   const compaction = settings.compaction;
   snap.resilience.hasAutoCompaction = compaction && typeof compaction === 'object' && compaction.enabled === false ? false : true;
-  if (settings.permission && typeof settings.permission === 'object') snap.resilience.hasPermissionGate = true;
-  snap.resilience.hasHookGuard = false; // Pi 无原生 hooks，扩展事件不计为守卫
   return snap;
 }
 
@@ -158,8 +199,9 @@ export function normalizePiUsage(u) {
   return { tokenSource: 'provider', inputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, outputTokens: output, reasoningTokens: reasoning };
 }
 
-/** 消息可见文本长度（仅 text 片段）。 */
+/** 消息可见文本长度（仅 text 片段；顶层字符串亦按可见字符计）。 */
 function messageChars(content) {
+  if (typeof content === 'string') return visibleChars(content);
   let n = 0;
   for (const part of Array.isArray(content) ? content : []) {
     if (typeof part === 'string') n += visibleChars(part);
@@ -237,10 +279,13 @@ function parseSession(path, tasks) {
         }
         return;
       }
-      // toolResult / 其他角色：仅用于 toolCall 时长回填，不读取正文
-      if (msg.role === 'toolResult' && current && toCount(msg.durationMs) !== null) {
+      // toolResult：按 toolCallId 回填到紧邻的前一个 assistant 轮；无论是否带 durationMs 都回填 outputChars（仅整数字符数，正文不进入 IR）
+      if (msg.role === 'toolResult' && current) {
         const call = current.toolCalls.find((t) => t.callId === msg.toolCallId);
-        if (call) call.durationMs = toCount(msg.durationMs);
+        if (!call) return;
+        call.outputChars = messageChars(msg.content);
+        const durationMs = toCount(msg.durationMs);
+        if (durationMs !== null) call.durationMs = durationMs;
       }
     },
   });

@@ -89,8 +89,8 @@ node "<EVAL_ROOT>/scripts/leverage-roi-audit.mjs" --home /tmp/fake-home --json
 
 | Harness | 能力来源 | 整改建议 |
 |---|---|---|
-| AGY | `~/.gemini/config/skills.json`、`settings.json.mcpServers`、`config/mcp_config.json`、`config/rules/*.md`、`settings.json.hooks` | 清理 `low_reuse` 技能；MCP 按需拆分；Hook 超时 ≤ 10 s |
-| Pi | `~/.pi/agent/skills/`、`settings.json` 的 MCP 与社区包、`AGENTS.md`、pi-worker `config.json` | `pi/settings.json` 只放锁版通用包；本机临时包不进模板；`AGENTS.md` 下沉为 skill |
+| AGY | `~/.gemini/config/skills.json`（技能目录 / `SKILL.md` / 技能容器目录）、`config/plugins/<plugin>/skills/`、`~/.agents/skills/`、`settings.json.mcpServers`、`config/mcp_config.json`、`config/plugins/<plugin>/(mcp_config.json \|\| mcp.json)`（`config.json.plugins[<name>].enabled=false` 标记停用）、`config/rules/*.md`、`settings.json.hooks`、`config/hooks.json` 与插件 `hooks.json`（支持按 hook 名分组嵌套） | 清理 `low_reuse` 技能；MCP 按需拆分；Hook 超时 ≤ 10 s |
+| Pi | `~/.pi/agent/settings.json` 的 `skills[]`（技能目录 / `SKILL.md` / 技能容器目录）、`<rootDir>/skills/`、`~/.agents/plugins/*/skills/`、`~/.agents/skills/`、`mcp.json`、`~/.agents/plugins/<plugin>/(mcp_config.json \|\| mcp.json)`、社区包、`AGENTS.md`、pi-worker `config.json` | `pi/settings.json` 只放锁版通用包；本机临时包不进模板；`AGENTS.md` 下沉为 skill |
 | Qwen Code | `~/.qwen/settings.json` 的 MCP、`QWEN.md`、`agents/*.md` | 同上；`review-agent` 的模型依赖在目标机器自配，不扩大同步范围 |
 | Claude Code | `~/.claude/skills/`、`agents/`、`~/.claude.json` 的 `mcpServers`、`settings.json` hooks | MCP 工具 > 64 的服务器改为按需启用；`CLAUDE.md` 与 skills 去重 |
 | Codex | `~/.codex/skills/`、`config.toml` 的 `mcp_servers`、`hooks.json` | 同上 |
