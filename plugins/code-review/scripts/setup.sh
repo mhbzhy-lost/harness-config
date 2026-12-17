@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# setup.sh — 幂等安装 code-review 插件锁定的 AST 运行时（web-tree-sitter + tree-sitter-wasms）。
+# setup.sh — 幂等安装 code-review 插件锁定的 AST 运行时（web-tree-sitter + tree-sitter-wasm）。
 # 只用 package-lock.json 锁定版本；--ignore-scripts 不执行任何安装脚本，除 npm 包外不下载其他资源。
 # 跳过条件（三者全部满足）：Node >= engines.node 下限、两个包已安装且为精确锁定版本、关键 .wasm 可读且魔数正确。
 # 用法: bash scripts/setup.sh [--force]
@@ -49,7 +49,7 @@ const path = require("node:path");
 const root = process.env.PLUGIN_ROOT;
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const deps = pkg.dependencies || {};
-const expected = { "web-tree-sitter": deps["web-tree-sitter"], "tree-sitter-wasms": deps["tree-sitter-wasms"] };
+const expected = { "web-tree-sitter": deps["web-tree-sitter"], "tree-sitter-wasm": deps["tree-sitter-wasm"] };
 const problems = [];
 for (const [name, spec] of Object.entries(expected)) {
   if (!/^\d+\.\d+\.\d+$/.test(String(spec || ""))) {
@@ -66,8 +66,12 @@ for (const name of Object.keys(expected)) {
     problems.push(`${name} 未安装`);
   }
 }
-// 运行时入口：ast.ts 以 ESM 方式导入 web-tree-sitter/tree-sitter.js（tree-sitter-wasms 为纯 wasm 包，无入口）
-const entries = ["node_modules/web-tree-sitter/tree-sitter.js"];
+// 运行时入口：ast.ts 经 createRequire 走 web-tree-sitter 的 CJS 入口 web-tree-sitter.cjs（ESM 入口为 web-tree-sitter.js，同一份代码）；
+// tree-sitter-wasm 为纯 wasm 包（入口 index.js 仅导出清单，无运行时逻辑）
+const entries = [
+  "node_modules/web-tree-sitter/web-tree-sitter.cjs",
+  "node_modules/web-tree-sitter/web-tree-sitter.js",
+];
 for (const rel of entries) {
   try {
     fs.accessSync(path.join(root, rel), fs.constants.R_OK);
@@ -75,11 +79,22 @@ for (const rel of entries) {
     problems.push(`${rel} 不可读`);
   }
 }
-// 关键 .wasm：tree-sitter 核心 + 采样语言文法，须可读且为合法 WebAssembly（魔数 \0asm）
+// tree-sitter-wasm@2.x 的文法布局为 out/<lang>/tree-sitter-<lang>.wasm；入口缺失视为未安装
+const wasmManifest = path.join(root, "node_modules", "tree-sitter-wasm", "out");
+try {
+  if (!fs.statSync(wasmManifest).isDirectory()) problems.push("node_modules/tree-sitter-wasm/out 不是目录");
+} catch {
+  problems.push("node_modules/tree-sitter-wasm/out 不存在");
+}
+// 关键 .wasm：tree-sitter 核心 + 采样语言文法（web-tree-sitter@0.27.3 自带核心；语法 ABI 15），须可读且为合法 WebAssembly（魔数 \0asm）
 const wasms = [
-  "node_modules/web-tree-sitter/tree-sitter.wasm",
-  "node_modules/tree-sitter-wasms/out/tree-sitter-typescript.wasm",
-  "node_modules/tree-sitter-wasms/out/tree-sitter-objc.wasm",
+  "node_modules/web-tree-sitter/web-tree-sitter.wasm",
+  "node_modules/tree-sitter-wasm/out/typescript/tree-sitter-typescript.wasm",
+  "node_modules/tree-sitter-wasm/out/objc/tree-sitter-objc.wasm",
+  "node_modules/tree-sitter-wasm/out/dart/tree-sitter-dart.wasm",
+  "node_modules/tree-sitter-wasm/out/bash/tree-sitter-bash.wasm",
+  "node_modules/tree-sitter-wasm/out/groovy/tree-sitter-groovy.wasm",
+  "node_modules/tree-sitter-wasm/out/vue/tree-sitter-vue.wasm",
 ];
 for (const rel of wasms) {
   const file = path.join(root, rel);
@@ -111,4 +126,5 @@ fi
 
 cd "$ROOT"
 npm ci --ignore-scripts --no-audit --no-fund
-echo "code-review 依赖已安装: $ROOT/node_modules（web-tree-sitter@0.24.2 + tree-sitter-wasms@0.1.13，已忽略安装脚本）"
+VERSIONS="$(PLUGIN_ROOT="$ROOT" node --input-type=commonjs -e 'const deps = require(process.env.PLUGIN_ROOT + "/package.json").dependencies; console.log(`web-tree-sitter@${deps["web-tree-sitter"]} + tree-sitter-wasm@${deps["tree-sitter-wasm"]}`)')"
+echo "code-review 依赖已安装: $ROOT/node_modules（${VERSIONS}，已忽略安装脚本）"

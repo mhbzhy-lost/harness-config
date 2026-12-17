@@ -34,7 +34,7 @@ export type AstMode = "wasm" | "fallback";
 /**
  * AST 降级原因：
  * - `missing_runtime`：web-tree-sitter / 语法 wasm 未安装（附 setupHint 指引 setup.sh）；
- * - `unsupported_language`：文件类型不在语言映射内，或锁版运行时已知无法解析该语法（如 bash）；
+ * - `unsupported_language`：文件类型不在语言映射内（描述性 / 数据 / 纯配置语言，如 .md / .yaml / .json / .html）；锁版的 web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5 已无已知不兼容语法；
  * - `load_error`：运行时 / 语法 wasm 加载阶段失败（附 setupHint 指引 setup.sh --force）；
  * - `traversal_error`：语法已加载，但 parser.parse 或树遍历 / 规则执行阶段抛错，属插件缺陷或语法运行时不兼容，不引导重装依赖。
  */
@@ -160,7 +160,7 @@ export const SETUP_SCRIPT = "scripts/setup.sh";
 export function setupHintFor(reason: FallbackReason): string | undefined {
   switch (reason) {
     case "missing_runtime":
-      return `AST 运行时未安装：请在插件目录执行 bash ${SETUP_SCRIPT}（安装 web-tree-sitter@0.24.2 + tree-sitter-wasms@0.1.13）`;
+      return `AST 运行时未安装：请在插件目录执行 bash ${SETUP_SCRIPT}（安装 web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5）`;
     case "load_error":
       return `AST 运行时加载失败：请在插件目录重新执行 bash ${SETUP_SCRIPT} --force 修复依赖`;
     default:

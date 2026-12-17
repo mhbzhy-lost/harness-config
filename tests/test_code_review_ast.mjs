@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -75,18 +75,126 @@ test("test_detect_language_mappings", () => {
     ["scripts/tool.py", "python"],
     ["lib/handler.rb", "ruby"],
     ["web/index.php", "php"],
-    ["scripts/deploy.sh", "bash"], // 仍识别为 bash；运行时按不兼容语法降级，见第 8 节
+    ["scripts/deploy.sh", "bash"],
     ["scripts/deploy.bash", "bash"],
     ["scripts/deploy.zsh", "bash"],
     ["lib/app.dart", "dart"],
     ["lib/App.scala", "scala"],
-    // 不支持的语言一律 null
+    ["src/main.sc", "scala"],
+    // Spec 3.1 已有语言的补齐扩展名
+    ["src/app.mts", "typescript"],
+    ["src/app.cts", "typescript"],
+    ["types/stubs.pyi", "python"],
+    ["gui/app.pyw", "python"],
+    ["legacy/foo.inl", "cpp"],
+    ["legacy/foo.ipp", "cpp"],
+    ["legacy/foo.tpp", "cpp"],
+    ["Demo.podspec", "ruby"],
+    ["tasks/db.rake", "ruby"],
+    ["demo.gemspec", "ruby"],
+    ["web/view.phtml", "php"],
+    // 三客户端 + 前后端新增的编程语言（tree-sitter-wasm@2.0.5）
+    ["app/build.gradle", "groovy"],
+    ["app/build.gradle.kts", "kotlin"], // kts 仍优先按 Kotlin 识别
+    ["scripts/hooks.gradle", "groovy"],
+    ["kernel/launch.cu", "cuda"],
+    ["shaders/post.frag", "glsl"],
+    ["pages/Main.qml", "qmljs"],
+    ["game/player.gd", "gdscript"],
+    ["firmware/sketch.ino", "arduino"],
+    ["src/App.vue", "vue"],
+    ["src/App.svelte", "svelte"],
+    ["src/pages/index.astro", "astro"],
+    ["src/Widget.res", "rescript"],
+    ["src/Widget.resi", "rescript"],
+    ["src/Main.elm", "elm"],
+    ["web/page.templ", "templ"],
+    ["api/schema.graphql", "graphql"],
+    ["api/schema.gql", "graphql"],
+    ["plugins/init.lua", "lua"],
+    ["src/main.zig", "zig"],
+    ["lib/service.ex", "elixir"],
+    ["lib/service.exs", "elixir"],
+    ["src/service.erl", "erlang"],
+    ["include/service.hrl", "erlang"],
+    ["src/Service.hs", "haskell"],
+    ["src/core.clj", "clojure"],
+    ["src/core.cljs", "clojure"],
+    ["src/service.ml", "ocaml"],
+    ["src/service.mli", "ocaml_interface"],
+    ["contracts/Token.sol", "solidity"],
+    ["scripts/deploy.ps1", "powershell"],
+    ["scripts/deploy.psm1", "powershell"],
+    ["scripts/deploy.psd1", "powershell"],
+    ["scripts/tool.pl", "perl"],
+    ["lib/Helper.pm", "perl"],
+    ["analysis/plot.r", "r"],
+    ["notebooks/run.jl", "julia"],
+    ["src/tool.nim", "nim"],
+    ["src/config.nims", "nim"],
+    ["src/tool.d", "d"],
+    ["src/app.gleam", "gleam"],
+    ["legacy/num.f", "fortran"],
+    ["legacy/num.for", "fortran"],
+    ["legacy/num.f90", "fortran"],
+    ["legacy/num.f95", "fortran"],
+    ["legacy/num.f03", "fortran"],
+    ["legacy/num.f08", "fortran"],
+    ["ada/service.adb", "ada"],
+    ["ada/service.ads", "ada"],
+    ["kernel/startup.s", "asm"],
+    ["kernel/startup.asm", "asm"],
+    ["emacs/init.el", "elisp"],
+    ["src/core.lisp", "commonlisp"],
+    ["src/core.lsp", "commonlisp"],
+    ["src/main.scm", "scheme"],
+    ["src/main.ss", "scheme"],
+    ["src/main.rkt", "racket"],
+    ["vim/plugin.vim", "vim"],
+    ["flake.nix", "nix"],
+    ["db/migration.sql", "sql"],
+    ["api/demo.proto", "proto"],
+    ["db/schema.prisma", "prisma"],
+    ["infra/main.tf", "terraform"],
+    ["infra/vars.tfvars", "terraform"],
+    ["infra/policy.hcl", "hcl"],
+    ["cmake/FindFoo.cmake", "cmake"],
+    ["Makefile", "make"],
+    ["makefile", "make"],
+    ["GNUmakefile", "make"],
+    ["build/tools.mk", "make"],
+    ["Dockerfile", "dockerfile"],
+    ["app.dockerfile", "dockerfile"],
+    ["Dockerfile.prod", "dockerfile"],
+    ["Justfile", "just"],
+    ["justfile", "just"],
+    ["recipes/build.just", "just"],
+    ["CMakeLists.txt", "cmake"],
+    ["ios/Podfile", "ruby"],
+    ["Gemfile", "ruby"],
+    ["Rakefile", "ruby"],
+    ["ci/Jenkinsfile", "groovy"],
+    // 描述性 / 数据 / 纯配置语言保持 unsupported_language（即使 tree-sitter-wasm 包内含其文法）
     ["api/foo.idl", null],
     ["config/app.yaml", null],
     ["config/app.yml", null],
     ["README.md", null],
-    ["Makefile", null],
+    ["index.html", null],
+    ["app.css", null],
+    ["app.ini", null],
+    ["data.csv", null],
+    ["data.tsv", null],
+    ["package.json", null],
+    ["pyproject.toml", null],
+    ["res/layout.xml", null],
+    ["res/drawable.svg", null],
+    ["config.kdl", null],
+    ["doc.tex", null],
     ["src/noext", null],
+    ["src/.hidden", null],
+    ["Makefile.bak", "make"],
+    ["Makefile.am", "make"],
+    ["Dockerfile.dev", "dockerfile"],
   ];
   for (const [file, expected] of cases) {
     assert.equal(ast.detectLanguage(file), expected, `detectLanguage(${file})`);
@@ -94,6 +202,18 @@ test("test_detect_language_mappings", () => {
   // 大小写不敏感；目录中的点号不干扰
   assert.equal(ast.detectLanguage("/a.b/Service.M"), "objc");
   assert.equal(ast.detectLanguage("x.TS"), "typescript");
+  assert.equal(ast.detectLanguage("DOCKERFILE"), "dockerfile");
+  assert.equal(ast.detectLanguage("src/Makefile"), "make");
+  // `.m` 归 ObjC（matlab 未开启）；`.html` 不被 angular 误占
+  assert.equal(ast.detectLanguage("matlab/plot.m"), "objc");
+  assert.equal(ast.detectLanguage("src/app.component.html"), null);
+  // 映射表自身约束：值必须是 LANGUAGE_PROFILES 中已登记的语言，或明确走无符号规则 FALLBACK_PROFILE 的 SFC / 纯脚本语言
+  const registered = new Set(Object.keys(ast.LANGUAGE_PROFILES));
+  const fallbackOnly = new Set(["vue", "svelte", "astro", "dockerfile", "asm"]);
+  for (const [key, language] of [...Object.entries(ast.LANGUAGE_BY_EXTENSION), ...Object.entries(ast.LANGUAGE_BY_BASENAME)]) {
+    assert.ok(registered.has(language) || fallbackOnly.has(language), `LANGUAGE_BY_EXTENSION[${key}] = ${language} 未在 LANGUAGE_PROFILES 登记`);
+    assert.notEqual(registered.has(language), fallbackOnly.has(language), `${language} 只能二选一：登记规则或 FALLBACK_PROFILE`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -747,7 +867,7 @@ test("test_real_missing_runtime_vs_unsupported_language_fallback", async (t) => 
       // 静态守卫：web-tree-sitter 绝不顶层静态导入（否则冷机器导入即崩溃）
       const source = readFileSync(AST_SOURCE, "utf8");
       assert.ok(!/^\s*import\s[^;]*web-tree-sitter/m.test(source), "ast.ts 不得静态 import web-tree-sitter");
-      assert.ok(!/^\s*import\s[^;]*tree-sitter-wasms/m.test(source), "ast.ts 不得静态 import tree-sitter-wasms");
+      assert.ok(!/^\s*import\s[^;]*tree-sitter-wasm/m.test(source), "ast.ts 不得静态 import tree-sitter-wasm（含旧包名 tree-sitter-wasms）");
       assert.ok(source.includes('require("web-tree-sitter")'), "应通过 createRequire 懒加载 web-tree-sitter");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -815,12 +935,15 @@ test("test_real_missing_runtime_vs_unsupported_language_fallback", async (t) => 
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // 3) 锁定的 tree-sitter-wasms@0.1.13 中 dart 文法 ABI(15) 高于 web-tree-sitter@0.24.2 支持范围(13-14)，
-    //    .dart 可识别但无法加载 → load_error（升级锁版依赖时需同步复核本断言）
+    // 3) 锁定的 tree-sitter-wasm@2.0.5 语法（ABI 15）与 web-tree-sitter@0.27.3 兼容：.dart 正常按 wasm 解析
+    //    （旧版 tree-sitter-wasms@0.1.13 的 dart 文法 ABI 高于 web-tree-sitter@0.24.2 的支持范围，曾报 load_error；升级锁版依赖时需同步复核本断言）
     const dart = await ast.extractSymbols("app.dart", "class A {}\n");
-    assert.equal(dart.astMode, "fallback");
-    assert.equal(dart.fallbackReason, "load_error");
-    assert.ok(dart.setupHint?.includes("--force"));
+    assert.equal(dart.astMode, "wasm");
+    assert.equal(dart.fallbackReason, undefined);
+    assert.equal(dart.setupHint, undefined);
+    assert.deepEqual(dart.symbols.map((s) => [s.qualifiedName, s.kind]), [["A", "class"]]);
+    // 锁版运行时不再存在已知不兼容的语法
+    assert.equal(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.size, 0);
 
     // 4) load_error 不污染默认缓存：随后不注入 loader 的调用仍然走 wasm
     const healthy = await ast.expandHunksToAstRanges("x.ts", tsCode, hunks);
@@ -830,7 +953,7 @@ test("test_real_missing_runtime_vs_unsupported_language_fallback", async (t) => 
 });
 
 // ---------------------------------------------------------------------------
-// 7. Spec 3.1 其余语言的规则表冒烟（非 7 大重点语言，仅校验核心符号；bash 因运行时不兼容改由第 8 节覆盖降级行为）
+// 7. Spec 3.1 其余语言的规则表冒烟（非 7 大重点语言，仅校验核心符号；bash 的 `[[ ]]` 兼容性见第 11 节）
 // ---------------------------------------------------------------------------
 
 test("test_secondary_language_rules_extract_core_symbols", async () => {
@@ -1174,7 +1297,7 @@ test("test_unicode_crlf_and_bom_sources_are_offset_safe", async () => {
 // ---------------------------------------------------------------------------
 // 8. 实战加固（12 份真实台账 / 319 次调用轨迹定位）：
 //    a) 类 / struct 方法体内的注释不得让 bodyHash 的空白填充抛 RangeError（TS / Kotlin / Swift / ObjC / C++ / Java）；
-//    b) shell 脚本因 tree-sitter-bash.wasm 与 web-tree-sitter@0.24.2 运行时不兼容，按 unsupported_language 降级而非假 load_error；
+//    b) shell 脚本：锁定的 web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5 已修复 `[[ ]]` 解析，不得再报假 load_error / unsupported_language（见第 11 节）；
 //    c) 语法已加载后的解析 / 遍历阶段异常归类为 traversal_error，不得误导用户执行 setup.sh --force。
 // ---------------------------------------------------------------------------
 
@@ -1339,50 +1462,81 @@ class TraversalBreakingParser {
 
 const SHELL_TRIGGER = 'if [[ "$FORCE" == 0 ]] && dependencies_ready; then\n  echo "$FORCE"\nfi\n';
 
-test("test_shell_scripts_degrade_to_unsupported_language_instead_of_fake_load_error", async () => {
-  // 根因复现：tree-sitter-bash.wasm（tree-sitter-wasms@0.1.13）在 web-tree-sitter@0.24.2 下解析 `[[ "$X" == 0 ]]` 时，
-  // 外部扫描器调用运行时未导出的 env 符号（isalpha / __assert_fail），惰性桩抛 `resolved is not a function`。
-  // 该断言开始通过即说明锁版运行时已修复，可同步解除 RUNTIME_INCOMPATIBLE_LANGUAGES 中的 bash 条目。
+/** shell 脚本样例：函数 / `[[ ]]` 条件 / case 语句 / 行尾注释，用于 wasm 解析与引用过滤断言。 */
+const SHELL_SCRIPT = [
+  "#!/usr/bin/env bash",
+  "set -euo pipefail",
+  "",
+  "# deploy is documented here",
+  "deploy() {",
+  '  if [[ "$FORCE" == 0 ]] && dependencies_ready; then',
+  '    echo "$FORCE"  # deploy',
+  "  fi",
+  "}",
+  "",
+  'case "$1" in',
+  "  --help) deploy ;;",
+  "esac",
+].join("\n") + "\n";
+
+test("test_shell_scripts_parse_with_real_wasm_runtime", async () => {
+  // 历史：tree-sitter-bash.wasm（tree-sitter-wasms@0.1.13）在 web-tree-sitter@0.24.2 下解析 `[[ "$X" == 0 ]]` 时，
+  // 外部扫描器调用运行时未导出的 env 符号，惰性桩抛 `resolved is not a function`，当时按 unsupported_language 降级。
+  // 现在锁定的 web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5 已修复：`[[ ]]` 正常解析，bash 按真实 wasm 处理。
   const runtime = await ast.loadDefaultWasmRuntime();
   const RealParser = runtime.Parser;
-  const bashGrammar = new Uint8Array(readFileSync(join(runtime.wasmsDir, "tree-sitter-bash.wasm")));
-  const bashLanguage = await RealParser.Language.load(bashGrammar);
+  const LanguageClass = runtime.Language ?? RealParser.Language;
+  assert.equal(typeof LanguageClass, "function", "运行时应暴露 Language 加载器");
+  const bashGrammarPath = ast.grammarFilePath(runtime, "bash");
+  assert.ok(bashGrammarPath.endsWith("tree-sitter-bash.wasm"), bashGrammarPath);
+  const bashLanguage = await LanguageClass.load(new Uint8Array(readFileSync(bashGrammarPath)));
+  assert.equal(bashLanguage.abiVersion, 15, "tree-sitter-wasm@2.0.5 的语法 ABI 应为 15");
   const rawParser = new RealParser();
   rawParser.setLanguage(bashLanguage);
-  assert.throws(() => rawParser.parse(SHELL_TRIGGER), /resolved is not a function/, "根因假设变化：需复核 bash 降级策略");
+  assert.doesNotThrow(() => rawParser.parse(SHELL_TRIGGER), "`[[ \"$X\" == 0 ]]` 不得再触发运行时不兼容");
   rawParser.delete();
 
-  // Spec 3.1 的扩展名映射保持不变：.sh/.bash/.zsh 仍识别为 bash，但运行时按不兼容语法显式降级
+  // Spec 3.1 的扩展名映射保持不变，且运行时不再有任何已知不兼容语法
   for (const extension of ["sh", "bash", "zsh"]) assert.equal(ast.detectLanguage(`scripts/deploy.${extension}`), "bash");
-  assert.ok(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.has("bash"));
-  assert.equal(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.has("typescript"), false);
+  assert.equal(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.size, 0);
+  assert.equal(ast.RUNTIME_INCOMPATIBLE_LANGUAGES.has("bash"), false);
 
   for (const file of ["scripts/deploy.sh", "scripts/deploy.bash", "scripts/deploy.zsh"]) {
-    const extracted = await ast.extractSymbols(file, SHELL_TRIGGER);
-    assert.equal(extracted.astMode, "fallback", file);
-    assert.equal(extracted.fallbackReason, "unsupported_language", `${file} 不得报假 load_error`);
-    assert.equal(extracted.setupHint, undefined, `${file} 不得引导 setup.sh --force`);
-    assert.match(extracted.detail ?? "", /bash/i, `${file} 应说明降级原因`);
-    assert.deepEqual(extracted.symbols, []);
+    const extracted = await ast.extractSymbols(file, SHELL_SCRIPT);
+    assert.equal(extracted.astMode, "wasm", file);
+    assert.equal(extracted.fallbackReason, undefined, `${file} 不得降级`);
+    assert.equal(extracted.setupHint, undefined);
+    assert.deepEqual(
+      extracted.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature, s.exported]),
+      [["deploy", "function", 5, 9, "deploy()", true]],
+      `${file} 应按 bash 文法提取函数`,
+    );
 
-    const changed = await ast.analyzeChangedSymbols(file, SHELL_TRIGGER, `${SHELL_TRIGGER}echo done\n`, [4]);
-    assert.equal(changed.fallbackReason, "unsupported_language", file);
-    assert.equal(changed.setupHint, undefined, file);
-    assert.deepEqual(changed.changedSymbols, []);
+    // 函数体变更：只报告 deploy 本身，签名不变
+    const changed = await ast.analyzeChangedSymbols(file, SHELL_SCRIPT, SHELL_SCRIPT.replace('echo "$FORCE"', 'echo "$FORCE" "$1"'), [7]);
+    assert.equal(changed.astMode, "wasm", file);
+    assert.deepEqual(changed.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged]), [["deploy", "modified", false]], file);
 
-    const expanded = await ast.expandHunksToAstRanges(file, SHELL_TRIGGER, [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 1 }]);
-    assert.equal(expanded.fallbackReason, "unsupported_language", file);
-    assert.equal(expanded.setupHint, undefined, file);
-    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine]), [[2, 2]], `${file} 退化为文本行号区间`);
+    // hunk 落在函数体内：扩展到完整 shell 函数
+    const expanded = await ast.expandHunksToAstRanges(file, SHELL_SCRIPT, [{ oldStart: 7, oldLines: 1, newStart: 7, newLines: 1 }]);
+    assert.equal(expanded.astMode, "wasm", file);
+    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine, range.enclosingSymbol]), [[5, 9, "deploy"]], `${file} 应扩展到完整函数`);
 
-    const refs = await ast.filterReferencesWithAst(file, SHELL_TRIGGER, "echo", [2]);
-    assert.equal(refs.fallbackReason, "unsupported_language", file);
-    assert.equal(refs.setupHint, undefined, file);
-    assert.equal(refs.filteredOutCount, 0, file);
-    assert.equal(refs.matches[0]?.line, 2, `${file} 降级时命中全部保留`);
+    // 引用过滤：注释行（第 4 / 7 行）为噪声，case 分支中的真实调用（第 12 行）保留并附所在函数
+    const refs = await ast.filterReferencesWithAst(file, SHELL_SCRIPT, "deploy", [4, 5, 7, 12]);
+    assert.equal(refs.astMode, "wasm", file);
+    assert.equal(refs.filteredOutCount, 2, `${file} 应剔除两处注释命中`);
+    assert.deepEqual(
+      refs.matches.map((match) => [match.line, match.enclosingSymbol ?? ""]),
+      [
+        [5, "deploy"],
+        [12, ""],
+      ],
+      `${file} 真实调用保留`,
+    );
   }
 
-  // 文件级降级不影响运行时全局状态，也不影响其他语言
+  // 文件级处理不影响运行时全局状态，也不影响其他语言
   assert.deepEqual(await ast.getAstRuntimeStatus(), { astMode: "wasm" });
   const healthy = await ast.extractSymbols("ok.ts", "export function ok(): void {}\n");
   assert.equal(healthy.astMode, "wasm");
@@ -1393,7 +1547,8 @@ test("test_traversal_stage_exception_is_traversal_error_without_setup_hint", asy
   const tsCode = "export function alpha(a: number): number {\n  // alpha\n  return a;\n}\n";
   const hunks = [{ oldStart: 1, oldLines: 1, newStart: 2, newLines: 1 }];
   const runtime = await ast.loadDefaultWasmRuntime();
-  TraversalBreakingParser.Language = runtime.Parser.Language;
+  // web-tree-sitter@0.27.3 的 Language 为独立具名导出（runtime.Language）；兼容旧版挂在 Parser 上的形态
+  TraversalBreakingParser.Language = runtime.Language ?? runtime.Parser.Language;
   TraversalBreakingParser.RealParser = runtime.Parser;
   // 语法 wasm 正常加载与绑定（Language.load / setLanguage 成功），仅 parser.parse 阶段抛错 → traversal_error
   const options = { runtimeLoader: async () => ({ Parser: TraversalBreakingParser, wasmsDir: runtime.wasmsDir }) };
@@ -1439,4 +1594,1317 @@ test("test_traversal_stage_exception_is_traversal_error_without_setup_hint", asy
   // 异常运行时不污染默认缓存
   const healthy = await ast.extractSymbols("x.ts", tsCode);
   assert.equal(healthy.astMode, "wasm");
+});
+
+// ---------------------------------------------------------------------------
+// 12. tree-sitter-wasm@2.0.5 全部已映射语言：真实 wasm 冒烟加载与解析
+// ---------------------------------------------------------------------------
+
+/** 每种已开启语法的最小真实样例：保证 load + setLanguage + parse 走到真实文法节点（含外部扫描器），而非空文本。 */
+const SMOKE_SNIPPETS = Object.freeze({
+  typescript: "export function ping(x: number): number { return x; }\n",
+  tsx: "export const App = () => <div />;\n",
+  javascript: "export function ping(x) { return x; }\n",
+  python: "def ping(x):\n    return x\n",
+  kotlin: "fun ping(x: Int): Int = x\n",
+  swift: "func ping(_ x: Int) -> Int { return x }\n",
+  objc: "@interface Service : NSObject\n- (NSInteger)ping:(NSInteger)x;\n@end\n",
+  c_sharp: "namespace Demo { public class Service { public int Ping(int x) => x; } }\n",
+  rust: "pub fn ping(x: i32) -> i32 { x }\n",
+  c: "int ping(int x) { return x; }\n",
+  cpp: "namespace demo { int ping(int x) { return x; } }\n",
+  java: "package demo; public class Service { public static int ping(int x) { return x; } }\n",
+  go: "package main\n\nfunc Ping(x int) int { return x }\n",
+  ruby: "def ping(x)\n  x\nend\n",
+  php: "<?php\nfunction ping($x) { return $x; }\n",
+  scala: "object Service { def ping(x: Int): Int = x }\n",
+  bash: 'deploy() {\n  if [[ "$X" == 0 ]]; then echo "$X"; fi\n}\n',
+  dart: "int ping(int x) => x;\n",
+  groovy: "def ping(x) { return x }\n",
+  lua: "local function ping(x) return x end\n",
+  zig: "pub fn ping(x: u32) u32 { return x; }\n",
+  elixir: "defmodule Demo do\n  def ping(x), do: x\nend\n",
+  elm: "module Main exposing (ping)\n\nping : Int -> Int\nping x = x\n",
+  ocaml: "let ping x = x\n",
+  ocaml_interface: "val ping : int -> int\n",
+  rescript: "let ping = x => x\n",
+  haskell: "module Main where\n\nping :: Int -> Int\nping x = x\n",
+  erlang: "-module(service).\n-export([ping/1]).\nping(X) -> X.\n",
+  clojure: "(defn ping [x] x)\n",
+  powershell: "function Ping($x) { return $x }\n",
+  perl: "sub ping { my ($x) = @_; return $x; }\n1;\n",
+  solidity: "pragma solidity ^0.8.0;\ncontract C { function ping(uint256 x) public pure returns (uint256) { return x; } }\n",
+  graphql: "type Query { ping(x: ID!): String }\n",
+  proto: 'syntax = "proto3";\npackage demo;\nmessage Ping { string id = 1; }\n',
+  sql: "CREATE TABLE ping (id TEXT);\n",
+  prisma: 'generator client {\n  provider = "prisma-client-js"\n}\nmodel Ping {\n  id String @id\n}\n',
+  terraform: 'variable "ping" {\n  default = 1\n}\n',
+  hcl: 'variable "ping" {\n  default = 1\n}\n',
+  cmake: 'function(ping x)\n  set(RESULT "${x}" PARENT_SCOPE)\nendfunction()\n',
+  make: ".PHONY: ping\nping:\n\t@echo ping\n",
+  dockerfile: "FROM node:22\nRUN echo ping\n",
+  just: "ping:\n  echo ping\n",
+  nix: "{ ping = x: x; }\n",
+  r: "ping <- function(x) x\n",
+  julia: "function ping(x)\n    x\nend\n",
+  nim: "proc ping*(x: int): int = x\n",
+  d: "int ping(int x) { return x; }\n",
+  gleam: "pub fn ping(x: Int) -> Int { x }\n",
+  fortran: "function ping(x)\n  integer :: ping, x\n  ping = x\nend function ping\n",
+  ada: "package body Ping is\n   function Ping (X : Integer) return Integer is\n   begin\n      return X;\n   end Ping;\nend Ping;\n",
+  asm: ".globl ping\nping:\n  ret\n",
+  elisp: "(defun ping (x) x)\n",
+  commonlisp: "(defun ping (x) x)\n",
+  scheme: "(define (ping x) x)\n",
+  racket: "#lang racket\n(define (ping x) x)\n",
+  vim: "function! Ping(x)\n  return a:x\nendfunction\n",
+  glsl: "#version 330 core\nuniform mat4 u_mvp;\nvoid main() { gl_Position = u_mvp * vec4(0.0); }\n",
+  gdshader: "shader_type spatial;\nuniform mat4 u_mvp;\nvoid vertex() { POSITION = u_mvp * POSITION; }\n",
+  gdscript: "class_name Service\nextends Node\nfunc ping(x: int) -> int:\n\treturn x\n",
+  cuda: "__global__ void ping(float* x) { x[0] = 1.0f; }\n",
+  arduino: "void setup() { pinMode(LED_BUILTIN, OUTPUT); }\n",
+  qmljs: "import QtQuick 2.15\nItem { function ping(x) { return x; } }\n",
+  vue: '<template><p /></template>\n<script lang="ts">\nexport function ping(x: number) { return x; }\n</script>\n',
+  svelte: '<script lang="ts">\n  export function ping(x: number) { return x; }\n</script>\n',
+  astro: "---\nexport function ping(x: number) { return x; }\n---\n<p>{ping(1)}</p>\n",
+  templ: "package main\n\nfunc Ping(name string) templ.Component {\n\treturn templ.ComponentFunc(func(ctx context.Context, w io.Writer) error { return nil })\n}\n",
+});
+
+test("test_every_mapped_language_loads_and_parses_with_real_wasm", async () => {
+  const runtime = await ast.loadDefaultWasmRuntime();
+  const languages = new Set([...Object.values(ast.LANGUAGE_BY_EXTENSION), ...Object.values(ast.LANGUAGE_BY_BASENAME)]);
+  assert.ok(languages.size >= 60, `已开启语言数 ${languages.size}`);
+  // 扩展名 / 文件名 → 语言的倒排表：每种语言下每个扩展名都要能识别并解析
+  const filesByLanguage = new Map();
+  for (const [extension, language] of Object.entries(ast.LANGUAGE_BY_EXTENSION)) filesByLanguage.set(language, [...(filesByLanguage.get(language) ?? []), `src/x.${extension}`]);
+  for (const [basename, language] of Object.entries(ast.LANGUAGE_BY_BASENAME)) filesByLanguage.set(language, [...(filesByLanguage.get(language) ?? []), `src/${basename}`]);
+  assert.deepEqual([...languages].filter((language) => !SMOKE_SNIPPETS[language]), [], "每种已映射语言都应提供冒烟样例");
+
+  for (const language of [...languages].sort()) {
+    // 1) 文法文件随 tree-sitter-wasm@2.0.5 发布（out/<lang>/tree-sitter-<lang>.wasm）且为合法 WebAssembly
+    const grammar = ast.grammarFilePath(runtime, language);
+    assert.match(grammar, new RegExp(`tree-sitter-wasm/out/${language}/tree-sitter-${language}\\.wasm$`), `${language} 文法路径`);
+    const head = readFileSync(grammar).subarray(0, 4);
+    assert.equal(head.readUInt32BE(0), 0x0061736d, `${language}: ${grammar} 应为合法 WebAssembly`);
+    // 2) 每个映射到该语言的扩展名 / 文件名都能识别，且不降级
+    for (const file of filesByLanguage.get(language) ?? []) {
+      assert.equal(ast.detectLanguage(file), language, `detectLanguage(${file})`);
+      const extracted = await ast.extractSymbols(file, SMOKE_SNIPPETS[language]);
+      assert.equal(extracted.astMode, "wasm", `${file} → ${language}${extracted.detail ? `: ${extracted.detail}` : ""}`);
+      assert.equal(extracted.fallbackReason, undefined, `${file} → ${language} 不得降级`);
+      assert.equal(extracted.setupHint, undefined);
+    }
+  }
+
+  // 有符号规则的语言应至少从冒烟样例中提取到核心符号；仅 hunk 扩展 / 引用过滤的语言（FALLBACK_PROFILE）允许为空
+  const symbolless = new Set(["dockerfile", "asm", "vue", "svelte", "astro"]);
+  for (const language of [...languages].sort()) {
+    if (symbolless.has(language)) continue;
+    const extracted = await ast.extractSymbols(`x.${(filesByLanguage.get(language) ?? [])[0]?.split(".").pop() ?? "x"}`, SMOKE_SNIPPETS[language]);
+    assert.ok(extracted.symbols.length > 0, `${language} 冒烟样例应提取到符号: ${JSON.stringify(extracted.symbols.map((s) => s.qualifiedName))}`);
+  }
+
+  // 文件级处理不污染运行时全局状态
+  assert.deepEqual(await ast.getAstRuntimeStatus(), { astMode: "wasm" });
+});
+
+// ---------------------------------------------------------------------------
+// 13. 描述性 / 数据 / 纯配置语言保持 unsupported_language（即使文法随包发布也不开启）
+// ---------------------------------------------------------------------------
+
+test("test_descriptive_and_data_languages_remain_unsupported_language", async () => {
+  const runtime = await ast.loadDefaultWasmRuntime();
+  // 负对照：这些文法确实随 tree-sitter-wasm@2.0.5 发布，但按设计不开启（html / css / xml / json / yaml / toml / ini / markdown / csv / kdl / latex）
+  for (const grammar of ["html", "css", "xml", "json", "yaml", "toml", "ini", "markdown", "csv", "kdl", "latex", "angular", "matlab"]) {
+    assert.ok(existsSync(ast.grammarFilePath(runtime, grammar)), `tree-sitter-wasm@2.0.5 应包含 ${grammar} 文法（负对照）`);
+    assert.equal(ast.detectLanguage(`x.${grammar}`), null, `.${grammar} 不得被识别为已开启语言`);
+  }
+
+  const samples = [
+    ["index.html", '<html><body><a href="#top">a</a><script>function f() { return 1; }</script></body></html>\n'],
+    ["app.component.html", "<div>{{ find() }} a</div>\n"],
+    ["data.json", '{"a": 1}\n'],
+    ["config.yaml", "a: 1\n"],
+    ["config.yml", "a: 1\n"],
+    ["pyproject.toml", 'a = 1\n'],
+    ["style.css", "a { color: red; }\n"],
+    ["README.md", "# a\n"],
+    ["layout.xml", "<a><b /></a>\n"],
+    ["app.ini", "[a]\nb=1\n"],
+    ["data.csv", "a,b\n1,2\n"],
+    ["data.tsv", "a\tb\n"],
+    ["config.kdl", "a 1\n"],
+    ["doc.tex", "% a\n\\documentclass{article}\n"],
+    ["index.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>\n'],
+    ["requirements.txt", "# a\nrequests==2.0.0\n"],
+    ["CMakeLists.cmake.bak", "set(a b)\n"],
+  ];
+  for (const [file, content] of samples) {
+    assert.equal(ast.detectLanguage(file), null, `detectLanguage(${file})`);
+    const extracted = await ast.extractSymbols(file, content);
+    assert.equal(extracted.astMode, "fallback", file);
+    assert.equal(extracted.fallbackReason, "unsupported_language", file);
+    assert.equal(extracted.setupHint, undefined, `${file} 不得附 setupHint`);
+    assert.deepEqual(extracted.symbols, [], file);
+
+    const expanded = await ast.expandHunksToAstRanges(file, content, [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1 }]);
+    assert.equal(expanded.fallbackReason, "unsupported_language", file);
+    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine]), [[1, 1]], `${file} 退化为文本行号区间`);
+
+    const refs = await ast.filterReferencesWithAst(file, content, "a", [1]);
+    assert.equal(refs.fallbackReason, "unsupported_language", file);
+    assert.equal(refs.filteredOutCount, 0, `${file} 降级时命中全部保留`);
+
+    const changed = await ast.analyzeChangedSymbols(file, content, `${content}# x\n`, [2]);
+    assert.equal(changed.fallbackReason, "unsupported_language", file);
+    assert.deepEqual(changed.changedSymbols, [], file);
+  }
+  // 运行时本身健康
+  assert.deepEqual(await ast.getAstRuntimeStatus(), { astMode: "wasm" });
+});
+
+// ---------------------------------------------------------------------------
+// 14. 新增语言的符号规则（tree-sitter-wasm@2.0.5 实测 AST 节点；期望值经真实 wasm 核对）
+// ---------------------------------------------------------------------------
+
+test("test_new_language_profiles_extract_core_symbols", async () => {
+  const cases = [
+    {
+      file: "app.dart",
+      code: [
+        "import 'dart:math';",
+        "",
+        "const kMaxRetries = 3;",
+        "",
+        "abstract class Repo {",
+        "  Future<Item> find(String id);",
+        "}",
+        "",
+        "class Service extends Repo {",
+        "  static const hidden = 1;",
+        "  int _count = 0;",
+        "",
+        "  Service();",
+        "",
+        "  @override",
+        "  Future<Item> find(String id) async {",
+        "    return Item(id);",
+        "  }",
+        "",
+        "  void _reset() {",
+        "    _count = 0;",
+        "  }",
+        "}",
+        "",
+        "Future<Item> topLevel(String id) => Item(id);",
+        "",
+        "void main() {",
+        "  final s = Service();",
+        "  print(s);",
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        ["kMaxRetries", "constant", 3, 3, "const kMaxRetries", true],
+        ["Repo", "class", 5, 7, "abstract class Repo", true],
+        ["Repo.find", "method", 6, 6, "Future<Item> find(String id)", true],
+        ["Service", "class", 9, 23, "class Service extends Repo", true],
+        ["Service.hidden", "constant", 10, 10, "static const hidden", true],
+        ["Service.Service", "method", 13, 13, "Service()", true],
+        ["Service.find", "method", 16, 18, "Future<Item> find(String id)", true],
+        ["Service._reset", "method", 20, 22, "void _reset()", false],
+        ["topLevel", "function", 25, 25, "Future<Item> topLevel(String id)", true],
+        ["main", "function", 27, 30, "void main()", true],
+      ],
+    },
+    {
+      // Gradle 构建脚本按 groovy 文法解析
+      file: "build.gradle",
+      code: [
+        "plugins {",
+        "    id 'java'",
+        "}",
+        "",
+        "ext.maxRetries = 3",
+        "",
+        "class Service {",
+        '    private static final String SECRET = "s"',
+        "    String name",
+        "    def find(String id) {",
+        "        return id",
+        "    }",
+        "    private void reset() { }",
+        "}",
+        "",
+        "interface Repo {",
+        "    def find(String id)",
+        "}",
+        "",
+        "def topLevel(a) { return a }",
+      ].join("\n") + "\n",
+      expected: [
+        ["Service", "class", 7, 14, "class Service", true],
+        ["Service.SECRET", "constant", 8, 8, "private static final String SECRET", false],
+        ["Service.find", "method", 10, 12, "def find(String id)", true],
+        ["Service.reset", "method", 13, 13, "private void reset()", false],
+        ["Repo", "interface", 16, 18, "interface Repo", true],
+        ["Repo.find", "method", 17, 17, "def find(String id)", true],
+        ["topLevel", "function", 20, 20, "def topLevel(a)", true],
+      ],
+    },
+    {
+      file: "service.lua",
+      code: [
+        "local M = {}",
+        "",
+        "local MAX_RETRIES = 3",
+        "",
+        "function M.find(id)",
+        "  -- find comment",
+        "  return id",
+        "end",
+        "",
+        "function M.Service:reset()",
+        "  self.count = 0",
+        "end",
+        "",
+        "local function helper(a)",
+        "  return a",
+        "end",
+        "",
+        "return M",
+      ].join("\n") + "\n",
+      expected: [
+        // 顶层 `local M = {}` 视为模块表（导出）；`local function` 为文件私有
+        ["M", "constant", 1, 1, "local M", true],
+        ["MAX_RETRIES", "constant", 3, 3, "local MAX_RETRIES", false],
+        ["M.find", "function", 5, 8, "function M.find(id)", true],
+        ["M.Service.reset", "function", 10, 12, "function M.Service:reset()", true],
+        ["helper", "function", 14, 16, "local function helper(a)", false],
+      ],
+    },
+    {
+      file: "service.zig",
+      code: [
+        'const std = @import("std");',
+        "",
+        "pub const MAX_RETRIES: u32 = 3;",
+        "",
+        "pub fn find(id: []const u8) []const u8 {",
+        "    return id;",
+        "}",
+        "",
+        "fn helper(a: u32) u32 {",
+        "    return a;",
+        "}",
+        "",
+        "pub const Service = struct {",
+        "    count: u32 = 0,",
+        "",
+        "    pub fn reset(self: *Service) void {",
+        "        self.count = 0;",
+        "    }",
+        "};",
+      ].join("\n") + "\n",
+      expected: [
+        ["MAX_RETRIES", "constant", 3, 3, "pub const MAX_RETRIES: u32", true],
+        ["find", "function", 5, 7, "pub fn find(id: []const u8) []const u8", true],
+        ["helper", "function", 9, 11, "fn helper(a: u32) u32", false],
+        ["Service", "struct", 13, 19, "pub const Service", true],
+        ["Service.reset", "method", 16, 18, "pub fn reset(self: *Service) void", true],
+      ],
+    },
+    {
+      file: "service.ex",
+      code: [
+        "defmodule Demo.Service do",
+        "  @max_retries 3",
+        '  @moduledoc "Service"',
+        "",
+        "  def find(id) do",
+        "    # find comment",
+        "    id",
+        "  end",
+        "",
+        "  defp helper(a), do: a",
+        "",
+        "  def reset(), do: :ok",
+        "end",
+      ].join("\n") + "\n",
+      expected: [
+        ["Demo.Service.max_retries", "constant", 2, 2, "@max_retries", false],
+        ["Demo.Service.find", "function", 5, 8, "def find(id)", true],
+        ["Demo.Service.helper", "function", 10, 10, "defp helper(a), do: a", false],
+        ["Demo.Service.reset", "function", 12, 12, "def reset(), do: :ok", true],
+      ],
+    },
+    {
+      file: "Service.elm",
+      code: [
+        "module Demo.Service exposing (find, maxRetries)",
+        "",
+        "import Html",
+        "",
+        "maxRetries : Int",
+        "maxRetries =",
+        "    3",
+        "",
+        "{-| find comment -}",
+        "find : String -> String",
+        "find id =",
+        "    id",
+        "",
+        "hidden : String -> String",
+        "hidden a =",
+        "    a",
+        "",
+        "type alias Item =",
+        "    { id : String }",
+      ].join("\n") + "\n",
+      expected: [
+        // 前置类型标注作为签名头；未在 exposing 列表中的声明不导出
+        ["Demo.Service.maxRetries", "constant", 6, 7, "maxRetries : Int", true],
+        ["Demo.Service.find", "function", 11, 12, "find : String -> String", true],
+        ["Demo.Service.hidden", "function", 15, 16, "hidden : String -> String", false],
+        ["Demo.Service.Item", "type_alias", 18, 19, "type alias Item", false],
+      ],
+    },
+    {
+      file: "demo.proto",
+      code: [
+        'syntax = "proto3";',
+        "",
+        "package demo;",
+        "",
+        'option java_package = "com.demo";',
+        "",
+        "enum Status {",
+        "  STATUS_UNKNOWN = 0;",
+        "}",
+        "",
+        "message Item {",
+        "  string id = 1;",
+        "  int32 count = 2;",
+        "}",
+        "",
+        "service ItemService {",
+        "  rpc FindItem (FindItemRequest) returns (Item);",
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        ["Status", "enum", 7, 9, "enum Status", true],
+        ["Status.STATUS_UNKNOWN", "constant", 8, 8, "STATUS_UNKNOWN = 0", true],
+        ["Item", "struct", 11, 14, "message Item", true],
+        ["Item.id", "constant", 12, 12, "string id = 1", true],
+        ["Item.count", "constant", 13, 13, "int32 count = 2", true],
+        ["ItemService", "interface", 16, 18, "service ItemService", true],
+        ["ItemService.FindItem", "method", 17, 17, "rpc FindItem (FindItemRequest) returns (Item)", true],
+      ],
+    },
+    {
+      file: "schema.sql",
+      code: [
+        "CREATE TABLE items (",
+        "  id TEXT PRIMARY KEY,",
+        "  count INTEGER NOT NULL",
+        ");",
+        "",
+        "CREATE INDEX idx_items_count ON items (count);",
+        "",
+        "CREATE VIEW active_items AS",
+        "SELECT * FROM items WHERE count > 0;",
+        "",
+        "CREATE FUNCTION find_item(item_id TEXT) RETURNS TEXT AS $$",
+        "BEGIN",
+        "  RETURN item_id;",
+        "END;",
+        "$$ LANGUAGE plpgsql;",
+        "",
+        "CREATE TYPE status AS ENUM ('active', 'inactive');",
+      ].join("\n") + "\n",
+      expected: [
+        ["items", "struct", 1, 4, "CREATE TABLE items", true],
+        ["items.id", "constant", 2, 2, "id TEXT PRIMARY KEY", true],
+        ["items.count", "constant", 3, 3, "count INTEGER NOT NULL", true],
+        ["idx_items_count", "constant", 6, 6, "CREATE INDEX idx_items_count ON items (count)", true],
+        ["active_items", "struct", 8, 9, "CREATE VIEW active_items AS", true],
+        ["find_item", "function", 11, 15, "CREATE FUNCTION find_item(item_id TEXT) RETURNS TEXT", true],
+        ["status", "type_alias", 17, 17, "CREATE TYPE status AS ENUM ('active', 'inactive')", true],
+      ],
+    },
+    {
+      file: "Item.sol",
+      code: [
+        "// SPDX-License-Identifier: MIT",
+        "pragma solidity ^0.8.0;",
+        "",
+        "contract Item {",
+        "    uint256 public constant MAX_RETRIES = 3;",
+        "    uint256 private hidden;",
+        "",
+        "    constructor() {}",
+        "",
+        "    function find(string calldata id) external pure returns (string memory) {",
+        "        return id;",
+        "    }",
+        "",
+        "    function _reset() internal {",
+        "        hidden = 0;",
+        "    }",
+        "}",
+        "",
+        "interface IRepo {",
+        "    function find(string calldata id) external returns (string memory);",
+        "}",
+        "",
+        "library Math {",
+        "    function add(uint256 a, uint256 b) internal pure returns (uint256) {",
+        "        return a + b;",
+        "    }",
+        "}",
+        "",
+        "abstract contract Base {",
+        "    function render() public virtual;",
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        ["Item", "class", 4, 17, "contract Item", true],
+        ["Item.MAX_RETRIES", "constant", 5, 5, "uint256 public constant MAX_RETRIES", true],
+        ["Item.constructor", "method", 8, 8, "constructor()", false],
+        ["Item.find", "method", 10, 12, "function find(string calldata id) external pure returns (string memory)", true],
+        ["Item._reset", "method", 14, 16, "function _reset() internal", false],
+        ["IRepo", "interface", 19, 21, "interface IRepo", true],
+        ["IRepo.find", "method", 20, 20, "function find(string calldata id) external returns (string memory)", true],
+        ["Math", "class", 23, 27, "library Math", true],
+        ["Math.add", "method", 24, 26, "function add(uint256 a, uint256 b) internal pure returns (uint256)", false],
+        ["Base", "class", 29, 31, "abstract contract Base", true],
+        ["Base.render", "method", 30, 30, "function render() public virtual", true],
+      ],
+    },
+    {
+      file: "service.ml",
+      code: [
+        "let max_retries = 3",
+        "",
+        "let hidden = 0",
+        "",
+        "let find id =",
+        "  (* find comment *)",
+        "  id",
+        "",
+        'let () = print_endline "init"',
+        "",
+        "module Service = struct",
+        "  type t = { count : int }",
+        "",
+        "  let make () = { count = 0 }",
+        "",
+        "  let reset t = { t with count = 0 }",
+        "end",
+        "",
+        'type item = { id : string }',
+        "",
+        "exception Not_found_item of string",
+      ].join("\n") + "\n",
+      expected: [
+        ["max_retries", "constant", 1, 1, "let max_retries", true],
+        ["hidden", "constant", 3, 3, "let hidden", true],
+        ["find", "function", 5, 7, "let find id", true],
+        // `let () = ...` 为副作用表达式，不产出符号
+        ["Service.t", "struct", 12, 12, "t", true],
+        ["Service.make", "function", 14, 14, "let make ()", true],
+        ["Service.reset", "function", 16, 16, "let reset t", true],
+        ["item", "struct", 19, 19, "item", true],
+        ["Not_found_item", "enum", 21, 21, "exception Not_found_item of string", true],
+      ],
+    },
+    {
+      // .mli 接口文件复用 ocaml 规则：val / type 为签名声明
+      file: "service.mli",
+      code: ["val find : string -> string", "", "type t = { count : int }", "", "module Service : sig", "  val make : unit -> t", "end"].join("\n") + "\n",
+      expected: [
+        // `module Service : sig ... end` 仅作作用域（同 .ml）
+        ["find", "function", 1, 1, "val find : string -> string", true],
+        ["t", "struct", 3, 3, "t", true],
+        ["Service.make", "function", 6, 6, "val make : unit -> t", true],
+      ],
+    },
+    {
+      file: "Service.res",
+      code: [
+        "let maxRetries = 3",
+        "",
+        "let hidden = 0",
+        "",
+        "let find = id => {",
+        "  // find comment",
+        "  id",
+        "}",
+        "",
+        "type item = {id: string}",
+        "",
+        "module Service = {",
+        "  type t = {count: int}",
+        "  let make = () => {count: 0}",
+        "  let reset = t => {count: 0}",
+        "}",
+        "",
+        "@react.component",
+        'let make = () => React.string("hello")',
+      ].join("\n") + "\n",
+      expected: [
+        ["maxRetries", "constant", 1, 1, "maxRetries", true],
+        ["hidden", "constant", 3, 3, "hidden", true],
+        // 箭头函数：签名截止到函数体之前
+        ["find", "function", 5, 8, "find = id =>", true],
+        ["item", "type_alias", 10, 10, "item = {id: string}", true],
+        ["Service.t", "type_alias", 13, 13, "t = {count: int}", true],
+        ["Service.make", "function", 14, 14, "make = () =>", true],
+        ["Service.reset", "function", 15, 15, "reset = t =>", true],
+        ["make", "function", 19, 19, "make = () =>", true],
+      ],
+    },
+    {
+      file: "Service.hs",
+      code: [
+        "module Demo.Service (find, maxRetries) where",
+        "",
+        "maxRetries :: Int",
+        "maxRetries = 3",
+        "",
+        "{- find comment -}",
+        "find :: String -> String",
+        "find id = id",
+        "",
+        "hidden :: a -> a",
+        "hidden a = a",
+        "",
+        "data Item = Item { itemId :: String }",
+        "",
+        "newtype Wrapper = Wrapper Int",
+        "",
+        "type Alias = String",
+        "",
+        "class Repo a where",
+        "  load :: a -> Int",
+      ].join("\n") + "\n",
+      expected: [
+        // 导出列表 (find, maxRetries) 之外的顶层声明不导出；类方法继承所在类的导出性
+        ["maxRetries", "constant", 4, 4, "maxRetries :: Int", true],
+        ["find", "function", 8, 8, "find :: String -> String", true],
+        ["hidden", "function", 11, 11, "hidden :: a -> a", false],
+        ["Item", "struct", 13, 13, "data Item", false],
+        ["Wrapper", "struct", 15, 15, "newtype Wrapper", false],
+        ["Alias", "type_alias", 17, 17, "type Alias", false],
+        ["Repo", "interface", 19, 20, "class Repo a where", false],
+        ["Repo.load", "method", 20, 20, "load :: a -> Int", false],
+      ],
+    },
+    {
+      file: "service.erl",
+      code: [
+        "-module(service).",
+        "-behaviour(gen_server).",
+        "-export([find/1, init/1]).",
+        "",
+        "-define(MAX_RETRIES, 3).",
+        "",
+        "max_retries() -> ?MAX_RETRIES.",
+        "",
+        "find(Id) ->",
+        "  %% find comment",
+        "  Id.",
+        "",
+        "hidden(A) -> A.",
+        "",
+        "-record(item, {id = undefined :: string()}).",
+        "",
+        "-type result() :: {ok, term()} | {error, term()}.",
+      ].join("\n") + "\n",
+      expected: [
+        // 仅 -export([...]) 列出的函数导出；签名截止到 `->` 之前
+        ["MAX_RETRIES", "constant", 5, 5, "-define(MAX_RETRIES", true],
+        ["max_retries", "function", 7, 7, "max_retries()", false],
+        ["find", "function", 9, 11, "find(Id)", true],
+        ["hidden", "function", 13, 13, "hidden(A)", false],
+        ["item", "struct", 15, 15, "-record(item, {id = undefined :: string()}).", true],
+        ["result", "type_alias", 17, 17, "-type result() ::", true],
+      ],
+    },
+    {
+      file: "service.clj",
+      code: [
+        "(ns demo.service",
+        "  (:require [clojure.string :as str]))",
+        "",
+        "(def max-retries 3)",
+        "",
+        "(def ^:private hidden 0)",
+        "",
+        "(defn find",
+        '  "docstring"',
+        "  [id]",
+        "  ; find comment",
+        "  id)",
+        "",
+        "(defn- helper [a] a)",
+        "",
+        "(defn reset []",
+        "  nil)",
+        "",
+        "(defmulti render :type)",
+        "",
+        "(defmethod render :default [_] nil)",
+        "",
+        "(defrecord Item [id])",
+        "",
+        "(deftype Wrapper [v])",
+        "",
+        "(defprotocol Repo",
+        "  (load [this] [this n]))",
+        "",
+        "(definterface IService",
+        "  (^String name []))",
+      ].join("\n") + "\n",
+      expected: [
+        ["max-retries", "constant", 4, 4, "def max-retries", true],
+        ["hidden", "constant", 6, 6, "def ^:private hidden", false],
+        ["find", "function", 8, 12, 'defn find "docstring" [id]', true],
+        ["helper", "function", 14, 14, "defn- helper [a]", false],
+        ["reset", "function", 16, 17, "defn reset []", true],
+        ["render", "function", 19, 19, "defmulti render", true],
+        ["render/:default", "function", 21, 21, "defmethod render :default", true],
+        ["Item", "struct", 23, 23, "defrecord Item", true],
+        ["Wrapper", "struct", 25, 25, "deftype Wrapper", true],
+        ["Repo", "interface", 27, 28, "defprotocol Repo", true],
+        ["Repo.load", "function", 28, 28, "load [this] [this n])", true],
+        ["IService", "interface", 30, 31, "definterface IService", true],
+        ["IService.name", "function", 31, 31, "^String name [])", true],
+      ],
+    },
+    {
+      file: "deploy.ps1",
+      code: [
+        "param(",
+        '    [string]$Name = "x"',
+        ")",
+        "",
+        "$script:MaxRetries = 3",
+        "",
+        "function Find-Item {",
+        "    param([string]$Id)",
+        "    # find comment",
+        "    return $Id",
+        "}",
+        "",
+        "function Reset-Item {",
+        "    param()",
+        "}",
+        "",
+        "class Service {",
+        '    [string]$Name',
+        "    hidden [int]$Count",
+        "    static [int]$Max = 3",
+        "",
+        "    Service([string]$name) {",
+        "        $this.Name = $name",
+        "    }",
+        "",
+        "    [string] Find([string]$id) {",
+        "        return $id",
+        "    }",
+        "",
+        "    hidden [void] Reset() {",
+        "        $this.Count = 0",
+        "    }",
+        "}",
+        "",
+        "enum Status {",
+        "    Active",
+        "    Inactive",
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        // 有 param 块时签名 = `function Name param(...)`
+        ["Find-Item", "function", 7, 11, "function Find-Item param([string]$Id)", true],
+        ["Reset-Item", "function", 13, 15, "function Reset-Item param()", true],
+        ["Service", "class", 17, 33, "class Service", true],
+        ["Service.Max", "constant", 20, 20, "static [int]$Max", true],
+        ["Service.Service", "method", 22, 24, "Service([string]$name)", true],
+        ["Service.Find", "method", 26, 28, "[string] Find([string]$id)", true],
+        ["Service.Reset", "method", 30, 32, "hidden [void] Reset()", false],
+        ["Status", "enum", 35, 38, "enum Status", true],
+      ],
+    },
+    {
+      file: "service.pm",
+      code: [
+        "package Demo::Service;",
+        "use strict;",
+        "use warnings;",
+        "",
+        "use constant MAX_RETRIES => 3;",
+        "",
+        "our $HIDDEN = 0;",
+        "",
+        "sub find {",
+        "    my ($self, $id) = @_;",
+        "    # find comment",
+        "    return $id;",
+        "}",
+        "",
+        "sub _helper {",
+        "    my ($a) = @_;",
+        "    return $a;",
+        "}",
+        "",
+        "sub reset { }",
+        "",
+        "1;",
+      ].join("\n") + "\n",
+      expected: [
+        ["MAX_RETRIES", "constant", 5, 5, "use constant MAX_RETRIES =>", true],
+        ["HIDDEN", "constant", 7, 7, "our $HIDDEN", true],
+        ["find", "function", 9, 13, "sub find", true],
+        ["_helper", "function", 15, 18, "sub _helper", false],
+        ["reset", "function", 20, 20, "sub reset", true],
+      ],
+    },
+    {
+      file: "schema.graphql",
+      code: [
+        "type Query {",
+        '  """doc"""',
+        "  find(id: ID!): Item",
+        "}",
+        "",
+        "schema {",
+        "  query: Query",
+        "}",
+        "",
+        "interface Node {",
+        "  id: ID!",
+        "}",
+        "",
+        "enum Status {",
+        "  ACTIVE",
+        "  INACTIVE",
+        "}",
+        "",
+        "input FindInput {",
+        "  id: ID!",
+        "}",
+        "",
+        "scalar DateTime",
+        "",
+        "union Result = Item | Node",
+        "",
+        "fragment ItemFields on Item {",
+        "  id",
+        "}",
+        "",
+        "mutation Like {",
+        "  like(id: ID!): Item",
+        "}",
+        "",
+        "directive @auth(role: String!) on FIELD_DEFINITION",
+      ].join("\n") + "\n",
+      expected: [
+        ["Query", "class", 1, 4, "type Query", true],
+        ["Query.find", "function", 2, 3, "find(id: ID!): Item", true],
+        ["schema", "interface", 6, 8, "schema { query: Query }", true],
+        ["Node", "interface", 10, 12, "interface Node", true],
+        ["Node.id", "constant", 11, 11, "id: ID!", true],
+        ["Status", "enum", 14, 17, "enum Status", true],
+        ["Status.ACTIVE", "constant", 15, 15, "ACTIVE", true],
+        ["Status.INACTIVE", "constant", 16, 16, "INACTIVE", true],
+        ["FindInput", "struct", 19, 21, "input FindInput", true],
+        ["DateTime", "type_alias", 23, 23, "scalar DateTime", true],
+        ["Result", "interface", 25, 25, "union Result", true],
+        ["Like", "function", 31, 33, "mutation Like { like(id: ID!): Item }", true],
+        ["auth", "function", 35, 35, "directive @auth(role: String!) on FIELD_DEFINITION", true],
+      ],
+    },
+    {
+      file: "schema.prisma",
+      code: [
+        "generator client {",
+        '  provider = "prisma-client-js"',
+        "}",
+        "",
+        "datasource db {",
+        '  provider = "postgresql"',
+        '  url      = env("DATABASE_URL")',
+        "}",
+        "",
+        "model Item {",
+        "  id        String   @id",
+        "  count     Int      @default(0)",
+        "}",
+        "",
+        "enum Role {",
+        "  USER",
+        "  ADMIN",
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        ["client", "struct", 1, 3, "generator client", true],
+        ["db", "struct", 5, 8, "datasource db", true],
+        ["Item", "class", 10, 13, "model Item", true],
+        ["Item.id", "constant", 11, 11, "id String @id", true],
+        ["Item.count", "constant", 12, 12, "count Int @default(0)", true],
+        ["Role", "enum", 15, 18, "enum Role", true],
+      ],
+    },
+    {
+      file: "main.tf",
+      code: [
+        "terraform {",
+        '  required_version = ">= 1.5"',
+        "}",
+        "",
+        'variable "max_retries" {',
+        "  default = 3",
+        "}",
+        "",
+        "locals {",
+        '  service_name = "demo"',
+        "}",
+        "",
+        'resource "aws_instance" "web" {',
+        '  ami           = "ami-123"',
+        '  instance_type = "t3.micro"',
+        "}",
+        "",
+        'data "aws_ami" "ubuntu" {',
+        "  most_recent = true",
+        "}",
+        "",
+        'module "network" {',
+        '  source = "./network"',
+        "}",
+        "",
+        'output "instance_id" {',
+        "  value = aws_instance.web.id",
+        "}",
+        "",
+        'provider "aws" {',
+        '  region = "us-east-1"',
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        // 块名 + 标签构成限定名；属性为常量成员
+        ["terraform", "class", 1, 3, "terraform", true],
+        ["terraform.required_version", "constant", 2, 2, "required_version", true],
+        ["variable.max_retries", "class", 5, 7, 'variable "max_retries"', true],
+        ["variable.max_retries.default", "constant", 6, 6, "default", true],
+        ["locals", "class", 9, 11, "locals", true],
+        ["locals.service_name", "constant", 10, 10, "service_name", true],
+        ["resource.aws_instance.web", "class", 13, 16, 'resource "aws_instance" "web"', true],
+        ["data.aws_ami.ubuntu", "class", 18, 20, 'data "aws_ami" "ubuntu"', true],
+        ["module.network", "class", 22, 24, 'module "network"', true],
+        ["module.network.source", "constant", 23, 23, "source", true],
+        ["output.instance_id", "class", 26, 28, 'output "instance_id"', true],
+        ["output.instance_id.value", "constant", 27, 27, "value", true],
+        ["provider.aws", "class", 30, 32, 'provider "aws"', true],
+        ["provider.aws.region", "constant", 31, 31, "region", true],
+      ],
+    },
+    {
+      file: "CMakeLists.txt",
+      code: ["cmake_minimum_required(VERSION 3.20)", "project(demo)", "", "set(MAX_RETRIES 3)", "", "function(find_item id)", "  # find comment", '  set(RESULT "${id}" PARENT_SCOPE)', "endfunction()", "", "macro(install_item)", "endmacro()", "", "add_library(demo STATIC src/a.c)"].join(
+        "\n",
+      ) + "\n",
+      expected: [
+        ["demo", "constant", 2, 2, "project(demo)", true],
+        ["MAX_RETRIES", "constant", 4, 4, "set(MAX_RETRIES 3)", true],
+        ["find_item", "function", 6, 9, "function(find_item id)", true],
+        ["install_item", "function", 11, 12, "macro(install_item)", true],
+      ],
+    },
+    {
+      // make 文法的节点会吞入尾部空行：符号行范围应剔除空行
+      file: "Makefile",
+      code: ["MAX_RETRIES := 3", "", ".PHONY: all", "all: build", "", "build:", "\t@echo \"build\"", "", "deploy: build", "\t@echo \"deploy\"", ""].join("\n") + "\n",
+      expected: [
+        ["MAX_RETRIES", "constant", 1, 1, "MAX_RETRIES", true],
+        ["all", "function", 4, 4, "all: build", true],
+        ["build", "function", 6, 7, "build:", true],
+        ["deploy", "function", 9, 10, "deploy: build", true],
+      ],
+    },
+    {
+      file: "flake.nix",
+      code: ["{", "  maxRetries = 3;", "", "  findItem = id: id;", "", "  hidden = a: a;", "", "  pkgs = import <nixpkgs> { };", "}"].join("\n") + "\n",
+      expected: [
+        ["maxRetries", "constant", 2, 2, "maxRetries", true],
+        ["findItem", "function", 4, 4, "findItem", true],
+        ["hidden", "function", 6, 6, "hidden", true],
+        ["pkgs", "constant", 8, 8, "pkgs", true],
+      ],
+    },
+    {
+      file: "player.gd",
+      code: [
+        "class_name Player",
+        "extends Node2D",
+        "",
+        "const MAX_RETRIES = 3",
+        "",
+        "var health: int = 100",
+        "",
+        "@onready var sprite: Sprite2D = $Sprite",
+        "",
+        "func _ready() -> void:",
+        "    # find comment",
+        "    pass",
+        "",
+        "func find(id: String) -> String:",
+        "    return id",
+        "",
+        "func _helper(a: int) -> int:",
+        "    return a",
+        "",
+        "static func create() -> Player:",
+        "    return Player.new()",
+        "",
+        "signal died(amount: int)",
+      ].join("\n") + "\n",
+      expected: [
+        // class_name 作为文件级作用域：成员限定名为 Player.xxx；下划线开头为私有
+        ["Player.MAX_RETRIES", "constant", 4, 4, "const MAX_RETRIES", true],
+        ["Player._ready", "function", 10, 12, "func _ready() -> void:", false],
+        ["Player.find", "function", 14, 15, "func find(id: String) -> String:", true],
+        ["Player._helper", "function", 17, 18, "func _helper(a: int) -> int:", false],
+        ["Player.create", "function", 20, 21, "static func create() -> Player:", true],
+        ["Player.died", "function", 23, 23, "signal died", true],
+      ],
+    },
+    {
+      file: "page.templ",
+      code: [
+        "package main",
+        "",
+        'import "strings"',
+        "",
+        "const MaxRetries = 3",
+        "",
+        "type Item struct {",
+        "    ID string",
+        "}",
+        "",
+        "func (it Item) Find(id string) string {",
+        "    return id",
+        "}",
+        "",
+        "func layout(title string) templ.Component {",
+        "    return templ.ComponentFunc(func(ctx context.Context, w io.Writer) error {",
+        "        return nil",
+        "    })",
+        "}",
+        "",
+        "script find(id string) {",
+        '    const el = document.getElementById(id);',
+        "}",
+      ].join("\n") + "\n",
+      expected: [
+        // templ 在 Go 规则之外补充 css / script 声明
+        ["MaxRetries", "constant", 5, 5, "const MaxRetries", true],
+        ["Item", "struct", 7, 9, "type Item struct", true],
+        ["Item.Find", "method", 11, 13, "func (it Item) Find(id string) string", true],
+        ["layout", "function", 15, 19, "func layout(title string) templ.Component", false],
+        ["find", "function", 21, 23, "script find(id string)", true],
+      ],
+    },
+    {
+      file: "MainWindow.qml",
+      code: ["import QtQuick 2.15", "", "Item {", "    property int count: 0", "", "    function find(id) {", "        // find comment", "        return id;", "    }", "", "    Component.onCompleted: {", '        find("x");', "    }", "}"].join(
+        "\n",
+      ) + "\n",
+      expected: [
+        // 顶层对象定义按类型名作容器作用域；property 声明按常量输出
+        ["Item", "class", 3, 14, "Item", true],
+        ["Item.count", "constant", 4, 4, "property int count:", true],
+        ["Item.find", "method", 6, 9, "function find(id)", true],
+      ],
+    },
+  ];
+
+  for (const testCase of cases) {
+    const result = await ast.extractSymbols(testCase.file, testCase.code);
+    assert.equal(result.astMode, "wasm", testCase.file);
+    assert.equal(result.fallbackReason, undefined, `${testCase.file} 不得降级`);
+    // [限定名, kind, 起始行, 结束行, 签名, 是否导出]
+    assert.deepEqual(
+      result.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature, s.exported]),
+      testCase.expected,
+      testCase.file,
+    );
+    for (const symbol of result.symbols) assert.match(symbol.bodyHash, /^[0-9a-f]{16}$/, `${testCase.file} ${symbol.qualifiedName}.bodyHash`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. 新增语言：签名 / 函数体变更判定、hunk 扩展、引用过滤（注释噪声剔除）
+// ---------------------------------------------------------------------------
+
+/**
+ * [文件, 代码行, 符号限定名, def 行, 注释行, 体行, 符号结束行, 签名编辑, 体编辑, 签名编辑所在行?]
+ * 每个用例：体变更 → modified(signatureChanged: false)；签名变更 → modified(signatureChanged: true)；
+ * 引用过滤：注释行命中剔除、定义行命中保留并附所在符号；hunk 落在定义行 → 扩展到完整函数。
+ */
+const CHANGE_CASES = [
+  ["app.dart", ["class Service {", "  int _hidden = 0;", "  Future<int> find(String id) async {", "    // find comment", "    return 1;", "  }", "}"], "Service.find", 3, 4, 5, 6, ["Future<int> find(String id) async {", "Future<int> find(String id, int n) async {"], ["return 1;", "return 2;"]],
+  ["build.gradle", ["class Service {", "    def find(String id) {", "        // find comment", "        return id", "    }", "}"], "Service.find", 2, 3, 4, 5, ["def find(String id) {", "def find(String id, int n) {"], ["return id", "return id ?: 1"]],
+  ["service.lua", ["local M = {}", "function M.find(id)", "  -- find comment", "  return id", "end", "return M"], "M.find", 2, 3, 4, 5, ["function M.find(id)", "function M.find(id, n)"], ["return id", "return id or 1"]],
+  ["service.zig", ["pub fn find(id: []const u8) []const u8 {", "    // find comment", "    return id;", "}"], "find", 1, 2, 3, 4, ["pub fn find(id: []const u8) []const u8 {", "pub fn find(id: []const u8, n: usize) []const u8 {"], ["return id;", "return id[0..0];"]],
+  ["service.ex", ["defmodule Demo do", "  def find(id) do", "    # find comment", "    id", "  end", "end"], "Demo.find", 2, 3, 4, 5, ["def find(id) do", "def find(id, n) do"], ["    id", "    {id, 1}"]],
+  ["Main.elm", ["module Main exposing (find)", "", "{-| find comment -}", "find : String -> String", "find id =", "    id"], "Main.find", 5, 3, 6, 6, ["find : String -> String", "find : String -> Int"], ["    id", '    id ++ "x"'], 4],
+  ["demo.proto", ["syntax = \"proto3\";", "package demo;", "// find comment", "service ItemService {", "  rpc FindItem (FindItemRequest) returns (Item);", "}"], "ItemService.FindItem", 5, 3, null, 5, ["rpc FindItem (FindItemRequest) returns (Item);", "rpc FindItem (FindItemRequest) returns (stream Item);"], null],
+  ["schema.sql", ["-- find comment", "CREATE FUNCTION find_item(item_id TEXT) RETURNS TEXT AS $$", "BEGIN", "  RETURN item_id;", "END;", "$$ LANGUAGE plpgsql;"], "find_item", 2, 1, 4, 6, ["CREATE FUNCTION find_item(item_id TEXT) RETURNS TEXT AS $$", "CREATE FUNCTION find_item(item_id TEXT, n INT) RETURNS TEXT AS $$"], ["RETURN item_id;", "RETURN item_id || 'x';"]],
+  ["Item.sol", ["contract Item {", "    function find(string calldata id) external pure returns (string memory) {", "        // find comment", "        return id;", "    }", "}"], "Item.find", 2, 3, 4, 5, ["function find(string calldata id) external pure returns (string memory) {", "function find(string calldata id, uint256 n) external pure returns (string memory) {"], ["return id;", "return string.concat(id);"]],
+  ["service.ml", ["let max_retries = 3", "(* find comment *)", "let find id =", "  id"], "find", 3, 2, 4, 4, ["let find id =", "let find id n ="], ["  id", '  id ^ ""']],
+  ["Service.res", ["let maxRetries = 3", "/* find comment */", "let find = id => {", "  id", "}"], "find", 3, 2, 4, 5, ["let find = id => {", "let find = (id, n) => {"], ["  id", '  id ++ "x"']],
+  ["Service.hs", ["module Service (find) where", "{- find comment -}", "find :: String -> String", "find id = id"], "find", 4, 2, 4, 4, ["find :: String -> String", "find :: String -> Int"], ["find id = id", 'find id = id ++ "x"'], 3],
+  ["service.erl", ["-module(service).", "-export([find/1]).", "%% find comment", "find(Id) ->", "  Id."], "find", 4, 3, 5, 5, ["find(Id) ->", "find(Id, _N) ->"], ["  Id.", "  {Id, 1}."]],
+  ["service.clj", ["(ns demo.service)", "; find comment", "(defn find", "  [id]", "  id)"], "find", 3, 2, 5, 5, ["(defn find", "(defn find [id n]"], ["  id)", "  (str id))"]],
+  ["deploy.ps1", ["# find comment", "function Find-Item {", "    param([string]$Id)", "    return $Id", "}"], "Find-Item", 2, 1, 4, 5, ["param([string]$Id)", "param([string]$Id, [int]$N)"], ["return $Id", 'return "$Id"'], 3],
+  ["service.pm", ["package Demo;", "# find comment", "sub find {", "    my ($id) = @_;", "    return $id;", "}"], "find", 3, 2, 5, 6, ["sub find {", "sub find($;$) {"], ["return $id;", 'return "$id";']],
+  ["schema.graphql", ["type Query {", "  \"find comment\"", "  find(id: ID!): Item", "}"], "Query.find", 3, 2, null, 3, ["find(id: ID!): Item", "find(id: ID!, n: Int): Item"], null],
+  ["CMakeLists.txt", ["cmake_minimum_required(VERSION 3.20)", "# find comment", "function(find_item id)", "  set(RESULT \"${id}\" PARENT_SCOPE)", "endfunction()"], "find_item", 3, 2, 4, 5, ["function(find_item id)", "function(find_item id n)"], ["set(RESULT \"${id}\" PARENT_SCOPE)", "set(RESULT \"${id}-x\" PARENT_SCOPE)"]],
+  ["flake.nix", ["{", "  # find comment", "  findItem = id: id;", "}"], "findItem", 3, 2, null, 3, null, null],
+  ["analysis.R", ["# find comment", "find_item <- function(id) {", "  id", "}"], "find_item", 2, 1, 3, 4, ["find_item <- function(id) {", "find_item <- function(id, n) {"], ["  id", "  id + 1"]],
+  ["service.jl", ["function find(id)", "    # find comment", "    id", "end"], "find", 1, 2, 3, 4, ["function find(id)", "function find(id, n)"], ["    id", "    id + 1"]],
+  ["service.nim", ["proc find*(id: string): string =", "  ## find doc", "  id"], "find", 1, 2, 3, 3, ["proc find*(id: string): string =", "proc find*(id: string, n: int): string ="], ["  id", '  id & "x"']],
+  ["service.gleam", ["pub fn find(id: String) -> String {", "  // find comment", "  id", "}"], "find", 1, 2, 3, 4, ["pub fn find(id: String) -> String {", "pub fn find(id: String, n: Int) -> String {"], ["  id", '  id <> "x"']],
+  ["service.d", ["class Item {", "    string find(string id) {", "        // find comment", "        return id;", "    }", "}"], "Item.find", 2, 3, 4, 5, ["string find(string id) {", "string find(string id, int n) {"], ["return id;", 'return id ~ "x";']],
+  ["player.gd", ["class_name Player", "func find(id: String) -> String:", "    # find comment", "    return id"], "Player.find", 2, 3, 4, 4, ["func find(id: String) -> String:", "func find(id: String, n: int) -> String:"], ["return id", "return id + str(n)"]],
+  ["shader.glsl", ["uniform mat4 u_mvp;", "vec3 applyLight(vec3 color, float intensity) {", "    // find comment", "    return color * intensity;", "}"], "applyLight", 2, 3, 4, 5, ["vec3 applyLight(vec3 color, float intensity) {", "vec3 applyLight(vec3 color, float intensity, float k) {"], ["return color * intensity;", "return color * intensity * k;"]],
+  ["kernel.cu", ["__global__ void findKernel(float* data, int n) {", "    // find comment", "    data[0] = 1.0f;", "}"], "findKernel", 1, 2, 3, 4, ["__global__ void findKernel(float* data, int n) {", "__global__ void findKernel(float* data, int n, int m) {"], ["data[0] = 1.0f;", "data[0] = 2.0f;"]],
+  ["page.templ", ["package main", "// find comment", "func find(id string) string {", "    return id", "}"], "find", 3, 2, 4, 5, ["func find(id string) string {", "func find(id string, n int) string {"], ["return id", 'return id + "x"']],
+  ["MainWindow.qml", ["Item {", "    // find comment", "    function find(id) {", "        return id;", "    }", "}"], "Item.find", 3, 2, 4, 5, ["function find(id) {", "function find(id, n) {"], ["return id;", "return id + n;"]],
+];
+
+/** 把 `edit`（[from, to]）应用到第 `line` 行；该行不含 `from` 时用例数据有误，直接报错。 */
+function editLine(lines, edit, line) {
+  assert.ok(Number.isInteger(line) && line >= 1 && line <= lines.length, `编辑行 ${line} 越界`);
+  assert.ok(lines[line - 1].includes(edit[0]), `第 ${line} 行应包含 ${JSON.stringify(edit[0])}: ${JSON.stringify(lines[line - 1])}`);
+  return lines.map((text, i) => (i === line - 1 ? text.replace(edit[0], edit[1]) : text)).join("\n") + "\n";
+}
+
+test("test_new_languages_changed_symbols_hunks_and_reference_filtering", async () => {
+  for (const [file, lines, symbol, defLine, commentLine, bodyLine, endLine, signatureEdit, bodyEdit, signatureLine] of CHANGE_CASES) {
+    const code = lines.join("\n") + "\n";
+    const name = symbol.split(".").pop();
+
+    const extracted = await ast.extractSymbols(file, code);
+    assert.equal(extracted.astMode, "wasm", file);
+    const target = extracted.symbols.find((s) => s.qualifiedName === symbol);
+    assert.ok(target, `${file} 应提取到 ${symbol}: ${JSON.stringify(extracted.symbols.map((s) => s.qualifiedName))}`);
+    // GraphQL 的描述字符串属于签名头，符号从描述行开始
+    assert.equal(target.startLine, file === "schema.graphql" ? defLine - 1 : defLine, `${symbol}.startLine`);
+    assert.equal(target.endLine, endLine, `${symbol}.endLine`);
+
+    // a) 仅函数体变更 → modified 且 signatureChanged: false
+    if (bodyEdit) {
+      const body = await ast.analyzeChangedSymbols(file, code, editLine(lines, bodyEdit, bodyLine), [bodyLine]);
+      assert.equal(body.astMode, "wasm", file);
+      assert.deepEqual(body.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged]), [[symbol, "modified", false]], `${file} 函数体变更`);
+    }
+    // b) 签名变更 → modified 且 signatureChanged: true（外层容器可同时被报告为结构 modified）
+    if (signatureEdit) {
+      const signature = await ast.analyzeChangedSymbols(file, code, editLine(lines, signatureEdit, signatureLine ?? defLine), [signatureLine ?? defLine]);
+      assert.equal(signature.astMode, "wasm", file);
+      assert.deepEqual(signature.changedSymbols.filter((s) => s.qualifiedName === symbol).map((s) => [s.change, s.signatureChanged, s.oldSignature !== s.newSignature]), [["modified", true, true]], `${file} 签名变更`);
+    }
+    // c) 引用过滤：注释行命中剔除，定义行命中保留并附所在符号
+    const refs = await ast.filterReferencesWithAst(file, code, name, [defLine, commentLine]);
+    assert.equal(refs.astMode, "wasm", file);
+    assert.equal(refs.filteredOutCount, 1, `${file} 应剔除注释命中`);
+    assert.deepEqual(refs.matches.map((match) => [match.line, match.enclosingSymbol ?? ""]), [[defLine, symbol]], `${file} 定义行命中保留`);
+    // d) hunk 落在定义行 → 扩展到完整函数（GraphQL 的描述字符串属于签名头）
+    const expanded = await ast.expandHunksToAstRanges(file, code, [{ oldStart: defLine, oldLines: 1, newStart: defLine, newLines: 1 }]);
+    assert.equal(expanded.astMode, "wasm", file);
+    const headerLine = file === "schema.graphql" ? defLine - 1 : defLine;
+    assert.deepEqual(expanded.ranges.map((range) => [range.startLine, range.endLine, range.enclosingSymbol]), [[headerLine, endLine, symbol]], `${file} hunk 扩展`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. 前端 SFC（.vue / .svelte / .astro）：<script> 块 TS/JS 子解析与行号回映
+// ---------------------------------------------------------------------------
+
+const VUE_SFC = [
+  "<template>",
+  "  <!-- Service.find is a comment -->",
+  "  <div>{{ find(id) }}</div>",
+  "</template>",
+  "",
+  '<script lang="ts">',
+  "export const MAX_RETRIES = 3;",
+  "",
+  "export class Service {",
+  "  find(id: string): string {",
+  "    // find in comment",
+  "    return id;",
+  "  }",
+  "}",
+  "</script>",
+  "",
+  '<script setup lang="ts">',
+  'import { ref } from "vue";',
+  "",
+  "const count = ref(0);",
+  "",
+  "function increment(): void {",
+  "  count.value += 1;",
+  "}",
+  "</script>",
+  "",
+  "<style scoped>",
+  ".service { color: red; }",
+  "</style>",
+].join("\n") + "\n";
+
+const SVELTE_SFC = [
+  '<script lang="ts">',
+  "  export const LIMIT = 3;",
+  "  export function find(id: string): string {",
+  "    // find comment",
+  "    return id;",
+  "  }",
+  "</script>",
+  "",
+  "  <!-- find comment -->",
+  "  <h1>{find(LIMIT)}</h1>",
+].join("\n") + "\n";
+
+const ASTRO_SFC = [
+  "---",
+  'import Layout from "../layouts/Layout.astro";',
+  "",
+  "export const MAX_RETRIES = 3;",
+  "",
+  "export function find(id: string): string {",
+  "  // find comment",
+  "  return id;",
+  "}",
+  "---",
+  "",
+  '<Layout title="Welcome">',
+  "  <!-- find comment -->",
+  '  <h1>{find("x")}</h1>',
+  "</Layout>",
+  "",
+  "<script>",
+  "  const count = 0;",
+  "  function increment(): void {",
+  "    count += 1;",
+  "  }",
+  "</script>",
+].join("\n") + "\n";
+
+test("test_sfc_script_blocks_are_subparsed_with_line_remapping", async () => {
+  // ---- Vue：两个 <script> 块（普通 + setup）的 TS 符号合并输出，行号精确回映到 SFC 文件 ----
+  const vue = await ast.extractSymbols("src/App.vue", VUE_SFC);
+  assert.equal(vue.astMode, "wasm", vue.detail);
+  assert.equal(vue.fallbackReason, undefined);
+  assert.deepEqual(
+    vue.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature, s.exported]),
+    [
+      ["MAX_RETRIES", "constant", 7, 7, "export const MAX_RETRIES", true],
+      ["Service", "class", 9, 14, "export class Service", true],
+      ["Service.find", "method", 10, 13, "find(id: string): string", true],
+      ["count", "constant", 20, 20, "const count", false],
+      ["increment", "function", 22, 24, "function increment(): void", false],
+    ],
+  );
+  assert.match(vue.symbols[0].bodyHash, /^[0-9a-f]{16}$/);
+
+  // 变更分析：普通 <script> 方法体 / setup 函数体 / 方法签名（签名变更同时把所在类报告为结构 modified）
+  const vueBody = await ast.analyzeChangedSymbols("src/App.vue", VUE_SFC, VUE_SFC.replace("return id;", "return id.toUpperCase();"), [11]);
+  assert.equal(vueBody.astMode, "wasm");
+  assert.deepEqual(vueBody.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged]), [["Service.find", "modified", false]]);
+  const vueSetup = await ast.analyzeChangedSymbols("src/App.vue", VUE_SFC, VUE_SFC.replace("count.value += 1;", "count.value += 2;"), [23]);
+  assert.deepEqual(vueSetup.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged]), [["increment", "modified", false]]);
+  const vueSignature = await ast.analyzeChangedSymbols("src/App.vue", VUE_SFC, VUE_SFC.replace("find(id: string): string {", "find(id: string, x: number): string {"), [10]);
+  assert.deepEqual(
+    vueSignature.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged, s.startLine]),
+    [["Service", "modified", false, 9], ["Service.find", "modified", true, 10]],
+  );
+
+  // hunk 扩展：落在 <script> 内按 TS 子树扩展并回映行号
+  const inMethod = await ast.expandHunksToAstRanges("src/App.vue", VUE_SFC, [{ oldStart: 11, oldLines: 1, newStart: 11, newLines: 1 }]);
+  assert.equal(inMethod.astMode, "wasm");
+  assert.deepEqual(inMethod.ranges.map((r) => [r.startLine, r.endLine, r.enclosingSymbol, r.signature]), [[10, 13, "Service.find", "find(id: string): string"]]);
+  const inSetup = await ast.expandHunksToAstRanges("src/App.vue", VUE_SFC, [{ oldStart: 22, oldLines: 3, newStart: 22, newLines: 3 }]);
+  assert.deepEqual(inSetup.ranges.map((r) => [r.startLine, r.endLine, r.enclosingSymbol]), [[22, 24, "increment"]]);
+  // 落在 <template> / <style> 时退回外层 SFC 树：保持 hunk 行区间
+  for (const line of [3, 27]) {
+    const outside = await ast.expandHunksToAstRanges("src/App.vue", VUE_SFC, [{ oldStart: line, oldLines: 1, newStart: line, newLines: 1 }]);
+    assert.equal(outside.astMode, "wasm");
+    assert.deepEqual(outside.ranges.map((r) => [r.startLine, r.endLine, r.enclosingSymbol]), [[line, line, undefined]]);
+  }
+
+  // 引用过滤：<template> 的 HTML 注释与 <script> 的 // 注释均为噪声；模板插值中的命中保留（无符号）；定义行附回映后的符号
+  const vueRefs = await ast.filterReferencesWithAst("src/App.vue", VUE_SFC, "find", [2, 3, 10, 11]);
+  assert.equal(vueRefs.astMode, "wasm");
+  assert.equal(vueRefs.filteredOutCount, 2);
+  assert.deepEqual(vueRefs.matches.map((m) => [m.line, m.enclosingSymbol ?? ""]), [[3, ""], [10, "Service.find"]]);
+  const vueRefs2 = await ast.filterReferencesWithAst("src/App.vue", VUE_SFC, "count", [20, 23]);
+  assert.deepEqual(vueRefs2.matches.map((m) => [m.line, m.enclosingSymbol ?? ""]), [[20, ""], [23, "increment"]]);
+  // 字符串字面量中的命中同样剔除
+  const vueRefs3 = await ast.filterReferencesWithAst("src/App.vue", VUE_SFC.replace('import { ref } from "vue";', 'import { ref } from "increment";'), "increment", [18, 22]);
+  assert.equal(vueRefs3.filteredOutCount, 1);
+  assert.deepEqual(vueRefs3.matches.map((m) => m.line), [22]);
+
+  // ---- 单行 / 空脚本块 / lang="tsx"：单行 <script> 的符号行号即该行；空块不产出符号也不崩溃 ----
+  const single = await ast.extractSymbols("Single.vue", '<template><p /></template>\n<script>function a() { return 1 }</script>\n<script>const b = 2</script>\n');
+  assert.equal(single.astMode, "wasm");
+  assert.deepEqual(single.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature]), [["a", "function", 2, 2, "function a()"], ["b", "constant", 3, 3, "const b"]]);
+  const empty = await ast.extractSymbols("Empty.vue", "<template><p /></template>\n<script></script>\n<script setup>\n</script>\n<style></style>\n");
+  assert.equal(empty.astMode, "wasm");
+  assert.deepEqual(empty.symbols, []);
+  const jsx = await ast.extractSymbols("Jsx.vue", '<script lang="tsx">\nexport const App = () => <div />;\n</script>\n');
+  assert.equal(jsx.astMode, "wasm");
+  assert.deepEqual(jsx.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine]), [["App", "function", 2]]);
+
+  // ---- Svelte：<script lang="ts"> 子解析；模板 HTML 注释为噪声，插值命中保留 ----
+  const svelte = await ast.extractSymbols("src/App.svelte", SVELTE_SFC);
+  assert.equal(svelte.astMode, "wasm", svelte.detail);
+  assert.deepEqual(
+    svelte.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature, s.exported]),
+    [["LIMIT", "constant", 2, 2, "export const LIMIT", true], ["find", "function", 3, 6, "export function find(id: string): string", true]],
+  );
+  const svelteRefs = await ast.filterReferencesWithAst("src/App.svelte", SVELTE_SFC, "find", [3, 4, 9, 10]);
+  assert.equal(svelteRefs.filteredOutCount, 2, "第 4 行 // 注释与第 9 行 HTML 注释剔除");
+  assert.deepEqual(svelteRefs.matches.map((m) => [m.line, m.enclosingSymbol ?? ""]), [[3, "find"], [10, ""]]);
+  const svelteHunks = await ast.expandHunksToAstRanges("src/App.svelte", SVELTE_SFC, [{ oldStart: 5, oldLines: 1, newStart: 5, newLines: 1 }]);
+  assert.deepEqual(svelteHunks.ranges.map((r) => [r.startLine, r.endLine, r.enclosingSymbol]), [[3, 6, "find"]]);
+  const svelteTemplate = await ast.expandHunksToAstRanges("src/App.svelte", SVELTE_SFC, [{ oldStart: 10, oldLines: 1, newStart: 10, newLines: 1 }]);
+  assert.deepEqual(svelteTemplate.ranges.map((r) => [r.startLine, r.endLine]), [[10, 10]]);
+  const svelteChanged = await ast.analyzeChangedSymbols("src/App.svelte", SVELTE_SFC, SVELTE_SFC.replace("return id;", "return `${id}`;"), [5]);
+  assert.deepEqual(svelteChanged.changedSymbols.map((s) => [s.qualifiedName, s.change, s.signatureChanged]), [["find", "modified", false]]);
+
+  // ---- Astro：frontmatter（默认 TypeScript）与 <script>（默认 JavaScript）均子解析并回映 ----
+  const astro = await ast.extractSymbols("src/pages/index.astro", ASTRO_SFC);
+  assert.equal(astro.astMode, "wasm", astro.detail);
+  assert.deepEqual(
+    astro.symbols.map((s) => [s.qualifiedName, s.kind, s.startLine, s.endLine, s.signature, s.exported]),
+    [
+      ["MAX_RETRIES", "constant", 4, 4, "export const MAX_RETRIES", true],
+      ["find", "function", 6, 9, "export function find(id: string): string", true],
+      ["count", "constant", 18, 18, "const count", false],
+      ["increment", "function", 19, 21, "function increment(): void", false],
+    ],
+  );
+  const astroRefs = await ast.filterReferencesWithAst("src/pages/index.astro", ASTRO_SFC, "find", [6, 7, 13, 14]);
+  assert.equal(astroRefs.filteredOutCount, 2, "第 7 行 // 注释与第 13 行 HTML 注释剔除");
+  assert.deepEqual(astroRefs.matches.map((m) => [m.line, m.enclosingSymbol ?? ""]), [[6, "find"], [14, ""]]);
+  const astroHunks = await ast.expandHunksToAstRanges("src/pages/index.astro", ASTRO_SFC, [{ oldStart: 20, oldLines: 1, newStart: 20, newLines: 1 }]);
+  assert.deepEqual(astroHunks.ranges.map((r) => [r.startLine, r.endLine, r.enclosingSymbol]), [[19, 21, "increment"]]);
+
+  // SFC 子解析不泄漏到全局状态，也不影响普通 TS 文件
+  assert.deepEqual(await ast.getAstRuntimeStatus(), { astMode: "wasm" });
+  const plain = await ast.extractSymbols("plain.ts", "export function find(id: string): string {\n  return id;\n}\n");
+  assert.deepEqual(plain.symbols.map((s) => [s.qualifiedName, s.startLine, s.endLine]), [["find", 1, 3]]);
 });

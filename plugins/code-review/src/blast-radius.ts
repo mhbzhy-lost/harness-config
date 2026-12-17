@@ -345,7 +345,7 @@ export async function analyzeBlastRadius(params: BlastRadiusParams): Promise<Bla
       totalRawMatches += lines.length;
       const filtered = await filterReferencesWithAst(real, readFileSync(real, "utf8"), name, lines);
       filteredOutNoiseCount += filtered.filteredOutCount;
-      // 单文件 unsupported_language（如 Markdown / 配置文件 / shell 脚本）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
+      // 单文件 unsupported_language（如 Markdown / 配置文件）属预期降级，命中原样保留，不污染全局 astFiltered / astRuntimeStatus；
       // 仅运行时缺失、加载失败或遍历异常才标记全局降级
       if (
         filtered.astMode !== "wasm" &&

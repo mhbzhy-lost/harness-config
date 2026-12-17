@@ -13,7 +13,7 @@
     "selfcheck": "node src/types.ts"
   },
   "dependencies": {
-    "web-tree-sitter": "0.24.2",
-    "tree-sitter-wasms": "0.1.13"
+    "web-tree-sitter": "0.27.3",
+    "tree-sitter-wasm": "2.0.5"
   }
 }

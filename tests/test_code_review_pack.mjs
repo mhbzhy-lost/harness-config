@@ -271,11 +271,27 @@ test("inventory: 单文件分片数封顶 MAX_PARTS_PER_FILE=16，末尾 part �
 
 // ---- 1c. audit 叠加层：未变更文件的 astMode / fallbackReason 以实际符号提取结果为准 ----
 
-test("inventory(audit): 未变更的 .sh 文件按 unsupported_language 降级且切片 note 说明原因，.ts 仍为 wasm", async (t) => {
+test("inventory(audit): 未变更的 .sh 文件按真实 wasm 解析并提取函数，.md 仍按 unsupported_language 降级且切片 note 说明原因", async (t) => {
   useStateDir(t);
   const repo = initRepo(makeTempDir(t, "cr-pack-audit-shell-"));
   write(repo, "app.ts", "class Service {\n  run(): number {\n    // ok\n    return 1;\n  }\n}\n");
-  write(repo, "scripts/deploy.sh", "#!/usr/bin/env bash\nif [[ \"$FORCE\" == 0 ]] && ready; then\n  echo \"$FORCE\"\nfi\n");
+  write(
+    repo,
+    "scripts/deploy.sh",
+    [
+      "#!/usr/bin/env bash",
+      "# deploy is documented here",
+      "deploy() {",
+      '  if [[ "$FORCE" == 0 ]] && ready; then',
+      '    echo "$FORCE"  # deploy',
+      "  fi",
+      "}",
+      "",
+      'case "$1" in',
+      "  --help) deploy ;;",
+      "esac",
+    ].join("\n") + "\n",
+  );
   write(repo, "README.md", "# docs\n");
   commitAll(repo, "chore: 基线提交");
   // 第二次提交只动新文件，使 app.ts / deploy.sh / README.md 成为 audit 叠加层的未变更文件
@@ -288,14 +304,23 @@ test("inventory(audit): 未变更的 .sh 文件按 unsupported_language 降级�
   assert.equal(byPath("scripts/deploy.sh").addedLines + byPath("scripts/deploy.sh").deletedLines, 0, "deploy.sh 为未变更文件");
   assert.equal(byPath("app.ts").astMode, "wasm");
   assert.equal(byPath("app.ts").symbolCount, 2, "类方法内注释不再导致降级");
-  assert.equal(byPath("scripts/deploy.sh").astMode, "fallback");
-  assert.equal(byPath("scripts/deploy.sh").fallbackReason, "unsupported_language", "audit 叠加层不得把 shell 脚本标成 wasm");
-  assert.equal(byPath("scripts/deploy.sh").symbolCount, 0);
+  // 历史：tree-sitter-wasms@0.1.13 的 bash 文法在 web-tree-sitter@0.24.2 下解析 `[[ ]]` 会抛错，曾按 unsupported_language 降级；
+  // 锁定的 web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5 已修复，shell 脚本按真实 wasm 处理
+  assert.equal(byPath("scripts/deploy.sh").astMode, "wasm", "deploy.sh 应按 bash 文法真实解析");
+  assert.equal(byPath("scripts/deploy.sh").fallbackReason, undefined);
+  assert.equal(byPath("scripts/deploy.sh").symbolCount, 1, "应提取到 deploy 函数");
+  assert.equal(byPath("README.md").astMode, "fallback");
   assert.equal(byPath("README.md").fallbackReason, "unsupported_language");
+  assert.equal(byPath("README.md").symbolCount, 0);
   assert.equal(inventory.astRuntimeStatus.astMode, "wasm", "文件级降级不影响全局状态");
 
-  // 切片 note 如实说明降级原因，且不提示 setup.sh
-  const { items } = await sliceContaining(inventory, "scripts/deploy.sh");
+  // shell 切片：wasm 模式下不附降级 note
+  const shell = await sliceContaining(inventory, "scripts/deploy.sh");
+  const shellNotes = shell.items.flatMap((item) => item.blocks.filter((block) => block.kind === "note").map((block) => block.content));
+  assert.ok(shellNotes.every((note) => !/AST 降级/.test(note)), JSON.stringify(shellNotes));
+
+  // .md 切片 note 如实说明降级原因，且不提示 setup.sh
+  const { items } = await sliceContaining(inventory, "README.md");
   const notes = items.flatMap((item) => item.blocks.filter((block) => block.kind === "note").map((block) => block.content));
   assert.ok(notes.some((note) => /AST 降级（unsupported_language）/.test(note)), JSON.stringify(notes));
   assert.ok(notes.every((note) => !/setup\.sh/.test(note)), "unsupported_language 不附 setup.sh 提示");

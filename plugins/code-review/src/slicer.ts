@@ -536,7 +536,7 @@ async function prepareFile(
   const extracted = needsSymbols ? await extractSymbols(path, content) : null;
   const symbols = extracted?.symbols ?? [];
   const symbolCount = needsSymbols ? symbols.length : changedSymbols.length;
-  // 未变更文件（audit 叠加层）没有变更分析，astMode / fallbackReason 以实际符号提取结果为准（如 shell 脚本按 unsupported_language 降级）
+  // 未变更文件（audit 叠加层）没有变更分析，astMode / fallbackReason 以实际符号提取结果为准（如 Markdown / 配置文件按 unsupported_language 降级）
   const astStatus = entry.changed ? changed : (extracted ?? changed);
 
   let nativeFormat: SliceFormat;

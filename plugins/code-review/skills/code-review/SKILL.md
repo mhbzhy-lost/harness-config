@@ -35,11 +35,12 @@ description: 跨仓通用代码审查与全量模块审计的执行细则——A
 | `fallbackReason` | 含义 | 处置 |
 | --- | --- | --- |
 | `missing_runtime` | tree-sitter WASM 运行时未安装（返回带 `setupHint`） | **提示用户**在插件目录执行 `bash <plugin_root>/scripts/setup.sh`（幂等）；用户同意后可代为执行，完成后**重新** `code_review_inventory`（旧 `reviewId` 台账作废） |
-| `load_error` | 运行时 / 语法 wasm 加载阶段失败（`detail` 为脱敏错误，返回带 `setupHint`；如 `.dart` 语法 ABI 高于锁版运行时） | 同上提示，并建议 `bash <plugin_root>/scripts/setup.sh --force` 重装 |
-| `unsupported_language` | 文件类型不在语言映射内（如 `.idl` / `.proto` / `.yaml` / `.md` / `.html`），或锁版运行时已知无法解析该语法（`tree-sitter-bash.wasm` 与 `web-tree-sitter@0.24.2` 不兼容：`.sh` / `.bash` / `.zsh` 按文本行号兜底，`detail` 说明原因） | 正常降级为文本行号兜底，**不提示** `setup.sh` |
+| `load_error` | 运行时 / 语法 wasm 加载阶段失败（`detail` 为脱敏错误，返回带 `setupHint`；如语法 wasm 损坏或 ABI 高于锁版运行时） | 同上提示，并建议 `bash <plugin_root>/scripts/setup.sh --force` 重装 |
+| `unsupported_language` | 文件类型不在语言映射内：描述性 / 数据 / 纯配置语言（如 `.idl` / `.yaml` / `.json` / `.toml` / `.md` / `.html` / `.css` / `.xml` / `.ini` / `.csv`）按文本行号兜底；`.sh` / `.bash` / `.zsh` / `.dart` / `.proto` 等 **已开启** 的编程语言不再降级 | 正常降级为文本行号兜底，**不提示** `setup.sh` |
 | `traversal_error` | 语法已加载但 `parser.parse` / 树遍历阶段抛错（插件规则缺陷或语法运行时不兼容；`detail` 为脱敏错误，**不附** `setupHint`） | 按文本行号兜底继续审查；在汇报中附 `detail` 反馈给插件维护者，重装依赖无济于事 |
 
 - `<plugin_root>` = 本技能所在插件根目录（本文件位于 `<plugin_root>/skills/code-review/SKILL.md`）。
+- 语言覆盖：锁定 `web-tree-sitter@0.27.3 + tree-sitter-wasm@2.0.5`，已开启三客户端（iOS / Android / HarmonyOS / Flutter）与前后端的全部非描述性编程语言（TS/JS/TSX、Kotlin/Java/Groovy/Gradle、Swift/ObjC、Dart、C/C++/ObjC++/CUDA/GLSL、C#、Go、Rust、Python、Ruby、PHP、Scala、Bash、Lua、Zig、Elixir/Erlang、Haskell、OCaml、ReScript、Elm、Clojure、PowerShell、Perl、Solidity、GraphQL、Protobuf、SQL、Prisma、Terraform/HCL、CMake、Make、Nix、Dockerfile、Just 等）；前端 SFC（`.vue` / `.svelte` / `.astro`）对 `<script>` / frontmatter 块按 `lang` 属性（默认 TS/JS）子解析，符号行号已回映到 SFC 文件。映射表见 `src/ast.ts` 的 `LANGUAGE_BY_EXTENSION` / `LANGUAGE_BY_BASENAME`。
 - 降级态仍可完成审查（`astMode: "fallback"`，`blast_radius` 退化为文本匹配 `astFiltered: false`），不阻塞流程；但报告须注明 AST 未生效。
 - Node.js >= 22.18.0 为硬性下限；`code_review_*` 工具整体不可用时按宿主规则如实报告阻塞，**不静默改为人工通读**。
 
