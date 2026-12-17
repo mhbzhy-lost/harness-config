@@ -8,7 +8,7 @@ description: Use when needing up-to-date web information, news, facts, technical
 ## 工具
 
 - `web_search(query, count?, needContent?)`：关键词搜索，返回 `results[]`（title/url/snippet/summary）。默认 10 条；DeepSeek 通道支持 site:/lang:/after: 等检索算子。
-- `web_fetch(url)`：抓取单页正文（Markdown；Exa fallback 时约 3000 字符上限、可能截断）。
+- `web_fetch(url)`：抓取单页正文（Markdown；超过 8000 字符截断并标记 `_truncated`/`_originalChars`，Exa fallback 约 3000 字符）。
 
 ## 使用规则
 

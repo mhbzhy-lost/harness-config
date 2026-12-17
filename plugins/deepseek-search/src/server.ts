@@ -1,10 +1,12 @@
 /**
  * search MCP server（stdio）。
  * 工具面：web_search（关键词搜索）/ web_fetch（抓取单页正文）。
- * 默认 DeepSeek 优先，失败自动 Exa fallback；结果为供应商原始 JSON，不改写、不制造引用。
+ * 默认 DeepSeek 优先，失败自动 Exa fallback；结果为供应商 JSON 经 shape.ts 保守整形（紧凑序列化 + 超长正文截断），
+ * 不改写 URL/标题、不制造引用。
  */
 
 import { requestSearch } from "./providers.ts";
+import { formatToolResult, shapeToolPayload, type ShapeOptions } from "./shape.ts";
 
 const MAX_QUERY_CHARS = 128;
 const MAX_FETCH_URL_CHARS = 8192;
@@ -19,7 +21,7 @@ interface ToolDefinition {
 const TOOLS: ToolDefinition[] = [
   {
     name: "web_search",
-    description: "联网搜索最新网页信息，返回候选结果列表（title/url/snippet/summary 等）。查新闻、事实、技术文档或核实资料时使用；引用一律使用 results[].url，不要引用模型记忆。默认 10 条，支持 site:/lang:/after: 等检索算子（DeepSeek 通道）。",
+    description: "联网搜索最新网页信息，返回候选结果列表（title/url/snippet/summary 等，超长正文截断并标记 _truncated）。查新闻、事实、技术文档或核实资料时使用；引用一律使用 results[].url，不要引用模型记忆。默认 10 条，支持 site:/lang:/after: 等检索算子（DeepSeek 通道）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -33,7 +35,7 @@ const TOOLS: ToolDefinition[] = [
   },
   {
     name: "web_fetch",
-    description: "抓取单个网页正文（Markdown 文本，Exa fallback 时上限约 3000 字符、可能截断）。先 web_search 拿到候选 URL，正文不足时再 fetch；与已有知识冲突时以原文为准。",
+    description: "抓取单个网页正文（Markdown 文本，超过 8000 字符截断并标记 _truncated；Exa fallback 约 3000 字符）。先 web_search 拿到候选 URL，正文不足时再 fetch；与已有知识冲突时以原文为准。",
     inputSchema: {
       type: "object",
       properties: {
@@ -60,12 +62,9 @@ function validateUrl(value: unknown): string {
   return value;
 }
 
-function textResult(data: unknown, isError = false): { content: Array<{ type: string; text: string }>; structuredContent?: unknown; isError?: boolean } {
-  return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-    structuredContent: data,
-    ...(isError ? { isError: true } : {}),
-  };
+/** 工具结果统一经 shape.ts 整形：紧凑 JSON + 单条/总预算截断，不改写 URL/标题。 */
+function textResult(toolName: string, data: unknown, options: ShapeOptions = {}): ReturnType<typeof formatToolResult> {
+  return formatToolResult(shapeToolPayload(toolName, data, options));
 }
 
 async function callTool(name: string, args: Record<string, unknown>) {
@@ -74,12 +73,12 @@ async function callTool(name: string, args: Record<string, unknown>) {
     const count = args.count === undefined ? DEFAULT_COUNT : args.count;
     if (!Number.isInteger(count) || count < 1 || count > 50) throw new Error("count 必须是 1–50 的整数");
     const result = await requestSearch("search", { query, count, ...(args.needContent === true ? { need_content: true } : {}) });
-    return textResult({ ...result.data, _provider: result.provider, _fallback: result.fallback });
+    return textResult("web_search", { ...result.data, _provider: result.provider, _fallback: result.fallback }, { needContent: args.needContent === true });
   }
   if (name === "web_fetch") {
     const url = validateUrl(args.url);
     const result = await requestSearch("fetch", { url });
-    return textResult({ ...result.data, _provider: result.provider, _fallback: result.fallback });
+    return textResult("web_fetch", { ...result.data, _provider: result.provider, _fallback: result.fallback });
   }
   throw new Error(`未知工具: ${name}`);
 }

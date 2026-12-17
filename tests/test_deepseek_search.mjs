@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import * as providers from "../plugins/deepseek-search/src/providers.ts";
+import * as shape from "../plugins/deepseek-search/src/shape.ts";
 
 const PROVIDERS_URL = pathToFileURL(join(process.cwd(), "plugins/deepseek-search/src/providers.ts")).href;
 
@@ -50,6 +51,120 @@ function closeServer(server) {
     server.close(() => resolve());
   });
 }
+
+function longSearchResults(count) {
+  return {
+    results: Array.from({ length: count }, (_, i) => ({
+      title: `Result ${i}`,
+      url: `https://example.com/page-${i}`,
+      snippet: `s${i}`.padEnd(1500, "s"),
+      summary: `y${i}`.padEnd(1500, "y"),
+      content: `z${i}`.padEnd(4000, "z"),
+      publishedDate: "2026-01-01",
+      score: 0.9,
+    })),
+    _provider: "deepseek",
+    _fallback: false,
+  };
+}
+
+test("deepseek-search shape: formatToolResult 使用紧凑 JSON，structuredContent 与文本一致", () => {
+  const result = shape.formatToolResult({ a: 1, b: [1, 2], c: { d: "x" } });
+  assert.deepEqual(result, { content: [{ type: "text", text: '{"a":1,"b":[1,2],"c":{"d":"x"}}' }], structuredContent: { a: 1, b: [1, 2], c: { d: "x" } } });
+  assert.ok(!result.content[0].text.includes("\n"), "不应再使用 2 空格缩进");
+  assert.equal("isError" in result, false);
+  assert.equal(shape.formatToolResult({ ok: false }, true).isError, true);
+});
+
+test("deepseek-search shape: 10 条超长 web_search 整形后 < 10,000 字符且保留全部 title/url", () => {
+  const payload = longSearchResults(10);
+  const snapshot = JSON.stringify(payload);
+  const rawLength = JSON.stringify(payload).length;
+  assert.ok(rawLength > 50_000, `构造的原始结果应远超预算，实际 ${rawLength}`);
+
+  const shaped = shape.shapeToolPayload("web_search", payload, { needContent: false });
+  const text = shape.formatToolResult(shaped).content[0].text;
+  assert.ok(text.length < shape.SEARCH_TOTAL_BUDGET, `整形后 ${text.length} 字符应低于总预算 ${shape.SEARCH_TOTAL_BUDGET}`);
+  assert.equal(shaped._outputTruncated, true, "实际截断时应在顶层标记");
+  assert.equal(shaped.results.length, 10, "不得丢条目");
+  shaped.results.forEach((r, i) => {
+    assert.equal(r.title, `Result ${i}`, "不得改写 title");
+    assert.equal(r.url, `https://example.com/page-${i}`, "不得改写 url");
+    assert.equal(r._truncated, true);
+    assert.ok(r.snippet.endsWith("…"), "截断字段应附省略号");
+    assert.ok(r.snippet.length <= 800);
+  });
+  assert.equal(shaped._provider, "deepseek", "顶层元数据原样保留");
+  assert.equal(JSON.stringify(payload), snapshot, "整形不得修改入参");
+});
+
+test("deepseek-search shape: 单条未超限但整包超预算时按尾端优先收紧，仍保留全部 title/url", () => {
+  const payload = { results: Array.from({ length: 50 }, (_, i) => ({ title: `T${i}`, url: `https://example.com/p/${i}`, snippet: "s".repeat(300) })), _provider: "deepseek" };
+  assert.ok(JSON.stringify(payload).length > shape.SEARCH_TOTAL_BUDGET, "构造数据应超总预算");
+  const shaped = shape.shapeToolPayload("web_search", payload, { needContent: false });
+  const text = shape.formatToolResult(shaped).content[0].text;
+  assert.ok(text.length < shape.SEARCH_TOTAL_BUDGET, `整形后 ${text.length} 字符应低于总预算`);
+  assert.equal(shaped._outputTruncated, true);
+  assert.equal(shaped.results.length, 50);
+  shaped.results.forEach((item, i) => {
+    assert.equal(item.title, `T${i}`);
+    assert.equal(item.url, `https://example.com/p/${i}`);
+  });
+  assert.ok(shaped.results[0].snippet.length > shaped.results.at(-1).snippet.length, "尾端结果应被收紧得更多");
+  assert.equal(shaped.results.at(-1)._truncated, true, "被收紧的尾端结果应标记 _truncated");
+});
+
+test("deepseek-search shape: needContent 为 true 时放宽单条正文上限", () => {
+  const payload = { results: [{ title: "T", url: "https://e.com/1", snippet: "s".repeat(1000), content: "c".repeat(1700) }] };
+  const normal = shape.shapeToolPayload("web_search", payload, { needContent: false });
+  assert.equal(normal.results[0].snippet.length, 800);
+  assert.equal(normal.results[0]._truncated, true);
+  const wide = shape.shapeToolPayload("web_search", payload, { needContent: true });
+  assert.equal(wide.results[0].snippet, "s".repeat(1000), "宽松档位下 1000 字符摘要应完整保留");
+  assert.equal(wide.results[0].content, "c".repeat(1700), "宽松档位下 1700 字符正文应完整保留");
+  assert.equal("_truncated" in wide.results[0], false);
+  assert.equal("_outputTruncated" in wide, false);
+});
+
+test("deepseek-search shape: 兼容 data.results / items 嵌套与 highlights 数组字段", () => {
+  const nested = shape.shapeToolPayload("web_search", { data: { results: [{ title: "T", url: "https://e.com/1", highlights: ["h".repeat(1200), "short"] }] } }, {});
+  const [hl0, hl1] = nested.data.results[0].highlights;
+  assert.ok(hl0.length <= 800 && hl0.endsWith("…"));
+  assert.equal(hl1, "short");
+  assert.equal(nested._outputTruncated, true);
+
+  const items = shape.shapeToolPayload("web_search", { items: [{ title: "T", url: "https://e.com/1", text: "t".repeat(900) }] }, {});
+  assert.ok(items.items[0].text.length <= 800);
+  assert.equal(items.items[0].title, "T");
+});
+
+test("deepseek-search shape: web_fetch 正文超过 8,000 字符时截断并标记 _truncated/_originalChars", () => {
+  for (const field of ["content", "text", "markdown", "body"]) {
+    const shaped = shape.shapeToolPayload("web_fetch", { url: "https://e.com/a", title: "A", [field]: "c".repeat(9_000), _provider: "deepseek" }, {});
+    assert.equal(shaped[field].length, shape.FETCH_TEXT_BUDGET);
+    assert.equal(shaped._truncated, true);
+    assert.equal(shaped._originalChars, 9_000);
+    assert.equal(shaped.title, "A");
+  }
+  // Exa 通道形状：正文位于 results[0].text
+  const exa = shape.shapeToolPayload("web_fetch", { results: [{ title: "B", url: "https://e.com/b", text: "t".repeat(8_500) }], statuses: [{ success: true }] }, {});
+  assert.equal(exa.results[0].text.length, shape.FETCH_TEXT_BUDGET);
+  assert.equal(exa.results[0]._truncated, true);
+  assert.equal(exa.results[0]._originalChars, 8_500);
+  assert.deepEqual(exa.statuses, [{ success: true }]);
+});
+
+test("deepseek-search shape: 短结果零修改，整形前后序列化一致且无截断标记", () => {
+  const search = { results: [{ title: "T", url: "https://e.com/1", snippet: "short snippet" }], _provider: "exa", _fallback: true };
+  const shapedSearch = shape.shapeToolPayload("web_search", search, { needContent: true });
+  assert.equal(JSON.stringify(shapedSearch), JSON.stringify(search));
+  assert.equal("_outputTruncated" in shapedSearch, false);
+  assert.equal("_truncated" in shapedSearch.results[0], false);
+
+  const page = { url: "https://e.com/2", content: "x".repeat(8_000) };
+  assert.equal(JSON.stringify(shape.shapeToolPayload("web_fetch", page, {})), JSON.stringify(page));
+  assert.equal(JSON.stringify(shape.shapeToolPayload("web_fetch", { results: [{ text: "ok" }] }, {})), JSON.stringify({ results: [{ text: "ok" }] }));
+});
 
 test("direct fetch: timeout covers slow response body streaming", async () => {
   assert.equal(typeof providers.postJson, "function", "postJson 必须导出");
