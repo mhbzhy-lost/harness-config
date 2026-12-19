@@ -294,8 +294,12 @@ trust_level = "trusted"
   writeFile(join(cx, 'auth.json'), { OPENAI_API_KEY: 'sk-CANARY_CODEX_AUTH' }); // 绝不能被读取
   fx.codexSessionId = 'codex-main-0001';
   fx.codexSubId = 'codex-sub-0002';
-  const dayDir = join(cx, 'sessions', '2026', '12', '15');
-  writeFile(join(dayDir, `rollout-2026-12-15T10-00-00-${fx.codexSessionId}.jsonl`), [
+  const t0Date = new Date(T0);
+  const t0Y = String(t0Date.getUTCFullYear());
+  const t0M = String(t0Date.getUTCMonth() + 1).padStart(2, '0');
+  const t0D = String(t0Date.getUTCDate()).padStart(2, '0');
+  const dayDir = join(cx, 'sessions', t0Y, t0M, t0D);
+  writeFile(join(dayDir, `rollout-${t0Y}-${t0M}-${t0D}T10-00-00-${fx.codexSessionId}.jsonl`), [
     { timestamp: iso(T0), type: 'session_meta', payload: { id: fx.codexSessionId, timestamp: iso(T0), cwd: '/proj/x', originator: 'codex_cli_rs', cli_version: '0.50.0', source: 'cli', thread_source: 'cli' } },
     { timestamp: iso(T0 + 10), type: 'turn_context', payload: { cwd: '/proj/x', approval_policy: 'on-request', sandbox_policy: { type: 'workspace-write' }, model: 'gpt-5.1', effort: 'medium' } },
     { timestamp: iso(T0 + 100), type: 'event_msg', payload: { type: 'user_message', message: 'SECRET_CODEX_USER_CANARY hello', kind: 'plain' } },
@@ -310,7 +314,7 @@ trust_level = "trusted"
     { timestamp: iso(T0 + 900), type: 'event_msg', payload: { type: 'task_complete', turn_id: 't2', last_agent_message: 'done' } },
   ].map((l) => JSON.stringify(l)).join('\n') + '\n');
   // .zst：内容为明文 JSONL，由假 zstd（cat 包装）解压
-  writeFile(join(dayDir, `rollout-2026-12-15T10-05-00-${fx.codexSubId}.zst`), [
+  writeFile(join(dayDir, `rollout-${t0Y}-${t0M}-${t0D}T10-05-00-${fx.codexSubId}.zst`), [
     { timestamp: iso(T0), type: 'session_meta', payload: { id: fx.codexSubId, timestamp: iso(T0), cwd: '/proj/x', source: { subagent: { thread_spawn: { parent_thread_id: fx.codexSessionId, agent_nickname: 'scout', agent_role: 'explorer' } } } } },
     { timestamp: iso(T0 + 100), type: 'event_msg', payload: { type: 'user_message', message: 'SECRET_CODEX_USER2_CANARY go', kind: 'plain' } },
     { timestamp: iso(T0 + 300), type: 'response_item', payload: { type: 'function_call', name: 'mcp__demo__search', arguments: '{}', call_id: 'c2' } },
