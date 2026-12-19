@@ -916,18 +916,20 @@ describe('loadHarnessConfig', () => {
     assertClean(c, 'pi config');
   });
 
-  test('Qwen：跳过 env，hooks/skills/agents/model 进入快照', () => {
+  test('Qwen：跳过 env，hooks/skills/agents/model 与扩展 MCP/技能进入快照', () => {
     const fx = buildHome();
     const c = loadHarnessConfig('qwen', { homeDir: fx.home });
     assert.equal(c.rootDir, join(fx.home, '.qwen'));
     assert.ok(c.instructions.some((i) => i.path === join(fx.home, '.qwen', 'QWEN.md') && i.exists && i.estimatedTokens > 0));
-    assert.deepEqual(c.skills.map((s) => s.name).sort(), ['qw-a', 'qw-b']);
+    assert.deepEqual(c.skills.map((s) => s.name).sort(), ['agy-shared', 'pi-shared', 'qw-a', 'qw-b']);
     assert.deepEqual(c.hooks.map((h) => ({ event: h.event, commandSummary: h.commandSummary })), [{ event: 'SessionStart', commandSummary: 'bash (3 args)' }]);
     assert.ok(c.agents.some((a) => a.name === 'review-agent' && a.model === 'qwen4-max-preview' && a.toolsCount === 3));
     assert.ok(c.agents.some((a) => a.name === 'planner' && a.toolsCount === 2));
     assert.equal(c.routing.model, 'qwen4-max-preview');
     assert.equal(c.routing.fastModel, 'qwen4-flash');
     assert.equal(c.resilience.hasHookGuard, true);
+    assert.equal(c.resilience.hasSubagentIsolation, true);
+    assert.equal(c.resilience.hasAutoCompaction, true);
     assertClean(c, 'qwen config');
   });
 
@@ -1087,6 +1089,7 @@ describe('loadHarnessSessions', () => {
     assert.equal(s.turns[0].assistantVisibleChars, 'answer'.length);
     assert.equal(s.turns[0].userWriteChars, 'SECRET_QWEN_USER_CANARY hi'.length);
     assert.deepEqual(s.turns[0].toolCalls.map((t) => [t.name, t.category]), [['read_file', 'file']]);
+    assert.equal(s.turns[0].toolCalls[0].outputChars, 3, 'tool_result 应按 callId 回填 outputChars');
     assert.equal(s.turns[1].inputTokens, 500);
     assert.equal(s.turns[1].cacheReadTokens, null);
     assert.equal(s.turns[1].cacheWriteTokens, null);
@@ -1504,6 +1507,131 @@ describe('定向修复回归（r-mxrazyye-31c80c）', () => {
     assert.equal(s.turns.length, 3, '每个 assistant 行一个轮');
     assert.deepEqual(s.turns.map((t) => t.toolCalls.map((c) => c.name)), [['read_file'], ['grep_search'], ['read_file']]);
     for (const t of s.turns.slice(1)) assert.equal(t.userWriteChars, 0);
+    for (const t of s.turns) assert.equal(t.toolCalls[0].outputChars, 1);
+  });
+
+  test('Qwen 盲区补齐：extensions MCP/skills 优先 mcp.json、tool_call 解包、skill 归因、system notification 过滤、compaction info、subagents 归属与脱敏', () => {
+    const home = mkTmp('qwen-blindspots');
+    const qw = join(home, '.qwen');
+    writeFile(join(qw, 'settings.json'), {
+      model: 'glm-5.4',
+      skills: { directories: [join(home, 'custom-skills')] },
+      agents: { builtin: { exploreModel: 'fast' } },
+      context: { autoCompactThreshold: 0.85 },
+      memory: { enableStructuredRecall: true },
+      modelFallbacks: ['qwen4-max-preview'],
+    });
+    writeFile(join(home, 'custom-skills', 'plan-skill', 'SKILL.md'), '---\nname: plan-skill\n---\nPlan body.');
+    writeFile(join(qw, 'skills', 'local-skill', 'SKILL.md'), '---\nname: local-skill\n---\nLocal body.');
+    // 扩展插件：同时含 mcp.json 与 mcp_config.json，Qwen 优先读 mcp.json；凭据隔离
+    writeFile(join(qw, 'extensions', 'home-connect', 'mcp.json'), {
+      mcpServers: {
+        home: { command: 'node', args: ['server.js', '--secret', 'sk-CANARY_QW_EXT_ARG'], env: { KEY: 'sk-CANARY_QW_EXT_ENV' } },
+      },
+    });
+    writeFile(join(qw, 'extensions', 'home-connect', 'mcp_config.json'), {
+      mcpServers: { 'ignored-agy-only': { command: 'node', args: ['agy.js'] } },
+    });
+    writeFile(join(qw, 'extensions', 'home-connect', 'skills', 'comfyui', 'SKILL.md'), '---\nname: comfyui\n---\nComfy body.');
+    writeFile(join(qw, 'extensions', 'disabled-ext', 'mcp.json'), {
+      mcpServers: { offsrv: { url: 'https://user:pw@off.example.com/mcp?token=sk-CANARY_QW_URL' } },
+    });
+    writeFile(join(qw, 'extensions', 'extension-enablement.json'), { 'disabled-ext': { enabled: false } });
+
+    const cfg = loadHarnessConfig('qwen', { homeDir: home });
+    assert.deepEqual(cfg.skills.map((s) => s.name).sort(), ['comfyui', 'local-skill', 'plan-skill']);
+    assert.deepEqual(
+      cfg.mcpServers.map((m) => ({ name: m.name, commandSummary: m.commandSummary, urlHost: m.urlHost, enabled: m.enabled })).sort((a, b) => a.name.localeCompare(b.name)),
+      [
+        { name: 'home', commandSummary: 'node (3 args)', urlHost: null, enabled: true },
+        { name: 'offsrv', commandSummary: null, urlHost: 'off.example.com', enabled: false },
+      ],
+    );
+    assert.equal(cfg.resilience.hasSubagentIsolation, true);
+    assert.equal(cfg.resilience.hasAutoCompaction, true);
+    assert.equal(cfg.resilience.hasOnDemandRecall, true);
+    assert.equal(cfg.resilience.hasRecovery, true);
+    assert.ok(!cfg.agents.some((a) => a.name === 'builtin'), 'settings.agents.builtin 不是独立子代理定义');
+    const cfgText = JSON.stringify(cfg);
+    for (const c of ['sk-CANARY_QW_EXT_ARG', 'sk-CANARY_QW_EXT_ENV', 'sk-CANARY_QW_URL', 'user:pw']) {
+      assert.ok(!cfgText.includes(c), `Qwen 配置泄露 ${c}`);
+    }
+
+    // 轨迹：真实用户 + system notification + system-reminder + tool_call(mcp/agent) + skill + tool_result(output/error) + chat_compression(info) + subagents
+    const mainId = 'qw-main-1';
+    const subId = 'qw-sub-agent-1';
+    writeFile(join(qw, 'projects', '-proj-z', 'chats', `${mainId}.jsonl`), jsonl([
+      { type: 'user', provenance: 'real_user', timestamp: iso(T0), sessionId: mainId, message: { role: 'user', parts: [{ text: 'hello world' }] } },
+      {
+        type: 'assistant', timestamp: iso(T0 + 500), sessionId: mainId, model: 'glm-5.4',
+        message: {
+          role: 'model',
+          parts: [
+            { text: 'checking' },
+            { functionCall: { id: 'fc1', name: 'tool_call', args: { name: 'mcp__home__home_exec', arguments: { cmd: 'SECRET_CMD_CANARY' } } } },
+            { functionCall: { id: 'fc2', name: 'skill', args: { skill: 'home-connect:comfyui', args: 'SECRET_SKILL_ARG' } } },
+            { functionCall: { id: 'fc3', name: 'tool_call', args: { name: 'agent', arguments: { prompt: 'SECRET_SUB_PROMPT' } } } },
+          ],
+        },
+        usageMetadata: { promptTokenCount: 2000, cachedContentTokenCount: 1500, candidatesTokenCount: 50 },
+      },
+      { type: 'tool_result', timestamp: iso(T0 + 600), sessionId: mainId, message: { role: 'user', parts: [{ functionResponse: { id: 'fc1', name: 'tool_call', response: { output: 'SECRET_TOOL_OUT_CANARY'.repeat(10) } } }] } },
+      { type: 'tool_result', timestamp: iso(T0 + 700), sessionId: mainId, message: { role: 'user', parts: [{ functionResponse: { id: 'fc2', name: 'skill', response: { error: 'SECRET_TOOL_ERR_CANARY' } } }] } },
+      { type: 'user', provenance: 'system', subtype: 'notification', timestamp: iso(T0 + 1000), sessionId: mainId, message: { role: 'user', parts: [{ text: '<task-notification>SECRET_NOTIF_CANARY_LONG_BODY</task-notification>' }] } },
+      { type: 'user', provenance: 'real_user', timestamp: iso(T0 + 1200), sessionId: mainId, message: { role: 'user', parts: [{ text: '<system-reminder>SECRET_REMINDER</system-reminder>' }, { text: 'follow up' }] } },
+      {
+        type: 'assistant', timestamp: iso(T0 + 1500), sessionId: mainId, model: 'glm-5.4',
+        message: { role: 'model', parts: [{ text: 'all set' }] },
+        usageMetadata: { promptTokenCount: 2600, cachedContentTokenCount: 2000, candidatesTokenCount: 20 },
+      },
+      {
+        type: 'system', subtype: 'chat_compression', timestamp: iso(T0 + 2000), sessionId: mainId,
+        systemPayload: {
+          info: { originalTokenCount: 241406, newTokenCount: 6992, triggerReason: 'manual' },
+          compressedHistory: [{ text: 'SECRET_COMPACT_HISTORY_CANARY' }],
+        },
+      },
+    ]));
+    writeFile(join(qw, 'projects', '-proj-z', 'subagents', mainId, `${subId}.meta.json`), {
+      agentId: subId, agentType: 'Explore', parentSessionId: mainId, model: 'qwen4-flash', description: 'SECRET_SUB_DESC_CANARY',
+    });
+    writeFile(join(qw, 'projects', '-proj-z', 'subagents', mainId, `${subId}.jsonl`), jsonl([
+      { type: 'user', provenance: 'real_user', timestamp: iso(T0 + 650), sessionId: mainId, message: { role: 'user', parts: [{ text: 'SECRET_SUB_INPUT' }] } },
+      { type: 'assistant', timestamp: iso(T0 + 800), sessionId: mainId, message: { role: 'model', parts: [{ text: 'sub ok' }] }, usageMetadata: { promptTokenCount: 600, cachedContentTokenCount: 400, candidatesTokenCount: 30 } },
+    ]));
+
+    const sessions = loadHarnessSessions('qwen', { homeDir: home, sinceMs: T0 - HOUR });
+    const main = sessions.find((s) => s.sessionId === mainId);
+    const sub = sessions.find((s) => s.sessionId === subId);
+    assert.ok(main, JSON.stringify(sessions.map((s) => s.sessionId)));
+    assert.ok(sub, '应加载 subagents/*.jsonl 子会话且不被父 sessionId 覆盖');
+    assert.equal(sub.parentSessionId, mainId);
+    assert.equal(sub.agentRole, 'Explore');
+    assert.equal(sub.model, 'qwen4-flash', '子会话 JSONL 缺 row.model 时应回退 .meta.json 的 model');
+    assert.equal(sub.turns[0].model, 'qwen4-flash');
+    assert.equal(sub.turns[0].inputTokens, 600);
+
+    // tool_call 解包与 outputChars / mcpInvocations / skillInvocations
+    assert.deepEqual(main.turns[0].toolCalls.map((t) => [t.name, t.category, t.mcpServer, t.mcpTool, t.outputChars]), [
+      ['mcp__home__home_exec', 'mcp', 'home', 'home_exec', 'SECRET_TOOL_OUT_CANARY'.length * 10],
+      ['skill', 'other', null, null, 'SECRET_TOOL_ERR_CANARY'.length],
+      ['agent', 'subagent', null, null, undefined],
+    ]);
+    assert.deepEqual(main.mcpInvocations.map((m) => [m.server, m.tool, m.turnIndex]), [['home', 'home_exec', 0]]);
+    assert.deepEqual(main.skillInvocations.map((s) => [s.name, s.turnIndex]), [['comfyui', 0]]);
+    // system notification 不计入 userWriteChars；real_user 中的 system-reminder part 也不计入 userWriteChars
+    assert.equal(main.turns[0].userWriteChars, 'hello world'.length);
+    assert.equal(main.turns[1].userWriteChars, 0);
+    assert.ok(main.turns[1].userVisibleChars > 0);
+    assert.equal(main.turns[2].userWriteChars, 'follow up'.length);
+    // chat_compression 从 systemPayload.info 提取前后 Token 与 triggerReason
+    assert.deepEqual(main.compactions.map((c) => [c.tokensBefore, c.tokensAfter, c.trigger]), [[241406, 6992, 'manual']]);
+    // 严格零正文泄露
+    const sessText = JSON.stringify(sessions);
+    for (const c of ['SECRET_CMD_CANARY', 'SECRET_SKILL_ARG', 'SECRET_SUB_PROMPT', 'SECRET_TOOL_OUT_CANARY', 'SECRET_TOOL_ERR_CANARY', 'SECRET_NOTIF_CANARY', 'SECRET_REMINDER', 'SECRET_COMPACT_HISTORY_CANARY', 'SECRET_SUB_DESC_CANARY', 'SECRET_SUB_INPUT']) {
+      assert.ok(!sessText.includes(c), `Qwen 轨迹泄露 ${c}`);
+    }
+    assertClean(sessions, 'qwen blindspots sessions');
   });
 
   test('F-2d40713d1c73：主目录内 isSidechain 且无 parentSessionId → subagent，attention 归入子会话', () => {
