@@ -44,10 +44,10 @@ trigger: always_on
 | 阶段 | 可选方式 | 说明 |
 | --- | --- | --- |
 | **① 计划写完后 Reviewer**（只读） | `pi-worker heavy` / `swarm carbon` / `swarm claude opus 5.5` | `pi-worker` 用 `tier: "heavy"` + `readOnly: true`；`swarm carbon` 用 `gemini-4-carbon-high`；`swarm claude opus 5.5` 用 `claude-opus-5-5-high`；均仅限只读审查计划 |
-| **② 计划实施执行** | `pi-worker default`（串行/并行） / `native`（当前会话串行） / `swarm hydrogen`（串行/并行） | 仅选 `native 当前会话串行` 时由主 Agent 直接实施；选 `pi-worker` 或 `swarm` 时主 Agent 转为答疑拍板、工作区编排、集成与验收 |
+| **② 计划实施执行** | `pi-worker default`（串行/并行） / `native`（当前会话串行） / `swarm helium`（串行/并行） | 仅选 `native 当前会话串行` 时由主 Agent 直接实施；选 `pi-worker` 或 `swarm` 时主 Agent 转为答疑拍板、工作区编排、集成与验收 |
 | **③ 执行完毕后验收 Reviewer**（只读） | `pi-worker heavy` / `swarm carbon` / `swarm claude opus 5.5` | 全部任务合并并完成集成验证后再次显式询问，三档同计划后 Reviewer，对整分支做独立审查 |
 
-- **写入并行条件**：仅当计划存在无文件重叠的独立任务组时可选并行。`pi-worker default 并行` 由主 Agent 为各任务组分别建独立 `git worktree` 并以各自路径作 `cwd` 并发派发；`swarm hydrogen 并行` 按独立工作区（如 `workspace: "share"`）并发派发；均须逐路验收后依次合并、跑全量测试并清理临时工作区/worktree。
+- **写入并行条件**：仅当计划存在无文件重叠的独立任务组时可选并行。`pi-worker default 并行` 由主 Agent 为各任务组分别建独立 `git worktree` 并以各自路径作 `cwd` 并发派发；`swarm helium 并行` 按独立工作区（如 `workspace: "share"`）并发派发；均须逐路验收后依次合并、跑全量测试并清理临时工作区/worktree。
 
 ### 4. `pi-worker` 调度与核验规范
 
@@ -58,5 +58,5 @@ trigger: always_on
 
 ## Swarm 模式
 
-- 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `hydrogen`（含添加 worker 或切换模型）。
+- 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `helium`（含添加 worker 或切换模型）。
 - 在 Swarm 模式下使用 `carbon` 或 Claude 系列模型（含添加 worker 或切换模型）时，仅限用于**只读审查代码或计划**，禁止将其用于编码实现、命令执行、调研探索或其他任何非审查任务；唯一豁免是审查流程内允许调用 `node ~/.gemini/config/plugins/code-review/src/cli.ts`（读取切片、查影响面、写审查台账，参数与 MCP 工具一致）以及只读查看源码，仍禁止编码实现、构建测试或其他任何命令执行。
