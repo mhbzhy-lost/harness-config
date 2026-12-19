@@ -1,6 +1,6 @@
 ---
 name: cliproxyapi-manage-models
-description: Use when adding, updating, or troubleshooting Qwen Code (~/.qwen/settings.json) or Pi (~/.pi/agent/models.json) model definitions routed through CLIProxyAPI (127.0.0.1:8317 or custom CLIProxyAPI endpoints), including baseUrl /v1 or /v1beta 404 mismatches, protocol routing, or local dummy API key setup.
+description: Use when managing or troubleshooting Qwen Code / Pi model definitions routed through CLIProxyAPI (127.0.0.1:8317 or custom endpoints): baseUrl /v1 vs /v1beta 404, protocol routing, local dummy API key setup.
 ---
 
 # 为 CLIProxyAPI 编写 Qwen Code 与 Pi 模型定义

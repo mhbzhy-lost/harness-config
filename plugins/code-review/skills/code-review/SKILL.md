@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: 跨仓代码审查与全量模块审计执行细则：Recall-first 多路检测与三透镜对抗投票，基于 code_review_inventory / code_review_slice / code_review_blast_radius / code_review_ledger 四个 MCP 工具。Use for code review of a diff, PR, MR, whole branch, cross-repo blast-radius analysis or full-module audit in any harness. 触发词：代码审查、审一下、审查 PR/MR、分支验收、跨仓影响面、全量模块审计、审计、审查报告、三透镜投票、覆盖率台账、code review、PR review、MR review、blast radius、audit。
+description: 跨仓代码审查与全量模块审计执行细则：Recall-first 多路检测与三透镜对抗投票，基于 code_review_inventory/slice/blast_radius/ledger 四个 MCP 工具。触发词：代码审查、审一下、审查 PR/MR、分支验收、跨仓影响面、全量模块审计、三透镜投票、code review、blast radius、audit。
 ---
 
 # code-review：四阶段审查编排与三透镜验证（执行细则）

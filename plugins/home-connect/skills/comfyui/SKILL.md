@@ -1,6 +1,6 @@
 ---
 name: comfyui
-description: Use when the user asks to generate images with ComfyUI on the home WSL machine — txt2img, anime illustration generation, or checking generation results/available models. 触发词：ComfyUI、生图、画一张、txt2img、出图、WSL 生图、可用模型/LoRA；症状：要生成/修改 anime 图、要看生图结果、ComfyUI 队列或输出问题。
+description: Use when generating images with ComfyUI on home WSL — txt2img, anime illustration, checking results/available models. 触发词：ComfyUI、生图、画一张、txt2img、出图、可用模型/LoRA。
 ---
 
 # WSL ComfyUI 生图（comfyui MCP 服务）

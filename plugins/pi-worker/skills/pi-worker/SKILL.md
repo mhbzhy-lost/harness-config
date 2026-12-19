@@ -1,6 +1,6 @@
 ---
 name: pi-worker
-description: Use when delegating routed subagent tasks (broad exploration, test/build log compression, noisy retrieval/diff drafting, independent code review) or multi-file / multi-step coding tasks to an isolated local Pi subagent with abstract model tiers (fast/default/heavy), readOnly concurrency, worktree-based write parallelism, tail context compression, and suspend-resume Q&A. Do NOT use inside a Pi session itself or for 1-3 file localized direct edits.
+description: Use when delegating routed subagent tasks (exploration, log compression, noisy retrieval, review) or multi-file coding to an isolated local Pi subagent with model tiers, readOnly concurrency, and worktree parallelism. Not inside Pi itself or for 1-3 file direct edits.
 disable-slash-command: true
 ---
 

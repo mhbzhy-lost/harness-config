@@ -1,6 +1,6 @@
 ---
 name: playwright
-description: Use when needing real browser UI interaction, web automation, E2E steps, screenshots, or logged-in site access via local Chrome. 需要浏览器操作、网页交互、E2E、截图、登录态复用时使用；触发词：浏览器、打开网页、playwright、chrome、截图、登录。
+description: Use when needing real browser interaction, web automation, E2E, screenshots, or logged-in site access via local Chrome. 触发词：浏览器、打开网页、playwright、chrome、截图、登录。
 ---
 
 # 受限 Playwright 浏览器操作

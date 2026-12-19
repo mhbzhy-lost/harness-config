@@ -1,6 +1,6 @@
 ---
 name: home-connect
-description: Use when the user asks to connect to or operate the home machines — home Mac, home Windows, its WSL Ubuntu, or the Native Ubuntu box (5090D). Triggers include unreachable home machines, remote command failures, sleeping WSL, or files that must be transferred to/from home. 触发词：家中 Mac、家里 Windows、WSL、Linux、Ubuntu、5090D、回家中机器、Tailscale、remote-mac；症状：家里机器连不上、远程命令超时或失败、WSL 休眠、要往家里传文件或从家里取文件。
+description: Use when connecting to or operating home machines — home Mac, Windows, WSL, Native Ubuntu (5090D) — or diagnosing unreachable machines, failed remote commands, sleeping WSL, file transfer. 触发词：家中 Mac、家里 Windows、WSL、5090D、Tailscale、回家中机器、连不上、传文件。
 ---
 
 # 家中设备连接（MCP 通道）

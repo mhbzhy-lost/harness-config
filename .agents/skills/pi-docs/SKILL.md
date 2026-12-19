@@ -1,6 +1,6 @@
 ---
 name: pi-docs
-description: Use when reading official Pi documentation or examples to edit Pi extensions, settings, keybindings, themes, skills, TUI components, custom providers, models, packages, MCP, or SDK integrations inside this repository.
+description: Use when reading official Pi documentation or examples before editing Pi extensions, settings, skills, providers, models, packages, MCP, or SDK integrations in this repository.
 disable-slash-command: true
 ---
 

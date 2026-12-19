@@ -1,6 +1,6 @@
 ---
 name: pi-manage-provider
-description: Use when adding, deleting, updating, or diagnosing missing, invalid, or rejected non-sensitive Pi provider and model definitions in ~/.pi/agent/models.json. Do not inspect, retrieve, rotate, request, read, record, or repeat credentials.
+description: Use when adding, updating, or diagnosing non-sensitive Pi provider/model definitions in ~/.pi/agent/models.json. Never inspect, retrieve, rotate, or repeat credentials.
 disable-slash-command: true
 ---
 

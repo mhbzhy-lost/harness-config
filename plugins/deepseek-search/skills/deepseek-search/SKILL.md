@@ -1,6 +1,6 @@
 ---
 name: deepseek-search
-description: Use when needing up-to-date web information, news, facts, technical docs, or verifying claims online. 需要联网搜索、查资料、抓取网页正文、核实信息时使用；触发词：搜索、联网、查一下、最新、web search、fetch 网页。
+description: Use when needing up-to-date web info, news, technical docs, or verifying claims online. 触发词：搜索、联网、查一下、最新、web search、fetch 网页。
 ---
 
 # 联网搜索与网页抓取

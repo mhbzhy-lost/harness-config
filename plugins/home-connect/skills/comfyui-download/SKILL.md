@@ -1,6 +1,6 @@
 ---
 name: comfyui-download
-description: Use when the user asks to download models, LoRAs, upscalers or VAEs from Civitai (or other URLs) into the home WSL ComfyUI model directories. 触发词：civitai、下载模型、下 LoRA、下载超分/VAE、模型资源、civitai token；症状：要给 ComfyUI 补模型、找不到某个模型/LoRA 需要下载。
+description: Use when downloading models, LoRAs, upscalers or VAEs from Civitai into home WSL ComfyUI directories. 触发词：civitai、下载模型、下 LoRA、下载超分/VAE、补模型。
 ---
 
 # Civitai 模型下载（经 home-connect wsl 通用操作）
