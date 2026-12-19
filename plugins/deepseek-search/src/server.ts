@@ -1,16 +1,16 @@
 /**
  * search MCP server（stdio）。
  * 工具面：web_search（关键词搜索）/ web_fetch（抓取单页正文）。
- * 默认 DeepSeek 优先，失败自动 Exa fallback；结果为供应商 JSON 经 shape.ts 保守整形（紧凑序列化 + 超长正文截断），
- * 不改写 URL/标题、不制造引用。
+ * 默认 DeepSeek 优先，失败自动 Exa fallback；结果为供应商 JSON 经 shape.ts 保守整形（紧凑序列化 + 超长正文截断，
+ * web_fetch 可按 offset/maxChars 分页续读），不改写 URL/标题、不制造引用。
  */
 
 import { requestSearch } from "./providers.ts";
-import { formatToolResult, shapeToolPayload, type ShapeOptions } from "./shape.ts";
+import { FETCH_MIN_CHARS, FETCH_TEXT_BUDGET, formatToolResult, shapeToolPayload, type ShapeOptions } from "./shape.ts";
 
 const MAX_QUERY_CHARS = 128;
 const MAX_FETCH_URL_CHARS = 8192;
-const DEFAULT_COUNT = 10;
+const DEFAULT_COUNT = 8;
 
 interface ToolDefinition {
   name: string;
@@ -21,12 +21,12 @@ interface ToolDefinition {
 const TOOLS: ToolDefinition[] = [
   {
     name: "web_search",
-    description: "联网搜索最新网页信息，返回候选结果列表（title/url/snippet/summary 等，超长正文截断并标记 _truncated）。查新闻、事实、技术文档或核实资料时使用；引用一律使用 results[].url，不要引用模型记忆。默认 10 条，支持 site:/lang:/after: 等检索算子（DeepSeek 通道）。",
+    description: "联网搜索最新网页信息，返回候选结果列表（title/url/snippet/summary 等，超长正文截断并标记 _truncated）。查新闻、事实、技术文档或核实资料时使用；引用一律使用 results[].url，不要引用模型记忆。默认 8 条，支持 site:/lang:/after: 等检索算子（DeepSeek 通道）。",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "搜索关键词，必填，最多 128 个 Unicode 字符" },
-        count: { type: "integer", minimum: 1, maximum: 50, description: "结果数量，默认 10" },
+        count: { type: "integer", minimum: 1, maximum: 50, description: "结果数量，默认 8" },
         needContent: { type: "boolean", description: "是否同时返回结果正文（DeepSeek 通道支持）" },
       },
       required: ["query"],
@@ -35,11 +35,13 @@ const TOOLS: ToolDefinition[] = [
   },
   {
     name: "web_fetch",
-    description: "抓取单个网页正文（Markdown 文本，超过 8000 字符截断并标记 _truncated；Exa fallback 约 3000 字符）。先 web_search 拿到候选 URL，正文不足时再 fetch；与已有知识冲突时以原文为准。",
+    description: "抓取单个网页正文（Markdown 文本，单次最多 8000 字符；超长时截断并标记 _truncated/_originalChars/_nextOffset，用 offset=_nextOffset 续读剩余正文；Exa fallback 约 3000 字符）。先 web_search 拿到候选 URL，正文不足时再 fetch；与已有知识冲突时以原文为准。",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "目标网页 URL，仅 http/https，必填" },
+        offset: { type: "integer", minimum: 0, description: "续读偏移：从正文第 offset 个字符起返回，配合上次返回的 _nextOffset 读取剩余正文；默认 0" },
+        maxChars: { type: "integer", minimum: FETCH_MIN_CHARS, maximum: FETCH_TEXT_BUDGET, description: `本次最多返回的正文字符数（${FETCH_MIN_CHARS}–${FETCH_TEXT_BUDGET}），默认 ${FETCH_TEXT_BUDGET}` },
       },
       required: ["url"],
       additionalProperties: false,
@@ -77,8 +79,12 @@ async function callTool(name: string, args: Record<string, unknown>) {
   }
   if (name === "web_fetch") {
     const url = validateUrl(args.url);
+    const offset = args.offset === undefined ? 0 : args.offset;
+    if (!Number.isInteger(offset) || offset < 0) throw new Error("offset 必须是非负整数");
+    const maxChars = args.maxChars === undefined ? FETCH_TEXT_BUDGET : args.maxChars;
+    if (!Number.isInteger(maxChars) || maxChars < FETCH_MIN_CHARS || maxChars > FETCH_TEXT_BUDGET) throw new Error(`maxChars 必须是 ${FETCH_MIN_CHARS}–${FETCH_TEXT_BUDGET} 的整数`);
     const result = await requestSearch("fetch", { url });
-    return textResult("web_fetch", { ...result.data, _provider: result.provider, _fallback: result.fallback });
+    return textResult("web_fetch", { ...result.data, _provider: result.provider, _fallback: result.fallback }, { offset, maxChars });
   }
   throw new Error(`未知工具: ${name}`);
 }

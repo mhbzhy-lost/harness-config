@@ -13,6 +13,7 @@ import * as providers from "../plugins/deepseek-search/src/providers.ts";
 import * as shape from "../plugins/deepseek-search/src/shape.ts";
 
 const PROVIDERS_URL = pathToFileURL(join(process.cwd(), "plugins/deepseek-search/src/providers.ts")).href;
+const SERVER_PATH = join(process.cwd(), "plugins/deepseek-search/src/server.ts");
 
 function generateSelfSignedCert() {
   const dir = mkdtempSync(join(tmpdir(), "ds-search-cert-"));
@@ -164,6 +165,178 @@ test("deepseek-search shape: 短结果零修改，整形前后序列化一致且
   const page = { url: "https://e.com/2", content: "x".repeat(8_000) };
   assert.equal(JSON.stringify(shape.shapeToolPayload("web_fetch", page, {})), JSON.stringify(page));
   assert.equal(JSON.stringify(shape.shapeToolPayload("web_fetch", { results: [{ text: "ok" }] }, {})), JSON.stringify({ results: [{ text: "ok" }] }));
+});
+
+test("deepseek-search shape: web_fetch 支持 offset/maxChars 分页续读并给出 _nextOffset", () => {
+  // 无转义字符的正文，保证字符数与切片一一对应
+  const page = { url: "https://e.com/p", title: "P", content: Array.from({ length: 12_000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("") };
+  const first = shape.shapeToolPayload("web_fetch", page, {});
+  assert.equal(first.content, page.content.slice(0, shape.FETCH_TEXT_BUDGET));
+  assert.equal(first._truncated, true);
+  assert.equal(first._originalChars, 12_000);
+  assert.equal(first._nextOffset, shape.FETCH_TEXT_BUDGET);
+  assert.equal("_offset" in first, false);
+  const second = shape.shapeToolPayload("web_fetch", page, { offset: first._nextOffset });
+  assert.equal(second.content, page.content.slice(shape.FETCH_TEXT_BUDGET));
+  assert.equal(second._truncated, false, "续读到末尾不再标记截断");
+  assert.equal(second._offset, shape.FETCH_TEXT_BUDGET);
+  assert.equal(second._originalChars, 12_000);
+  assert.equal("_nextOffset" in second, false, "已到末尾不再给出 _nextOffset");
+  assert.equal(first.content + second.content, page.content, "分页拼接必须无损");
+  const partial = shape.shapeToolPayload("web_fetch", page, { offset: 2_000, maxChars: 1_000 });
+  assert.equal(partial.content, page.content.slice(2_000, 3_000));
+  assert.equal(partial._offset, 2_000);
+  assert.equal(partial._nextOffset, 3_000);
+  assert.equal(partial._truncated, true);
+  // maxChars 夹紧到 [500, 8000]，非法 offset 回落 0
+  assert.equal(shape.shapeToolPayload("web_fetch", page, { maxChars: 10 }).content.length, shape.FETCH_MIN_CHARS);
+  assert.equal(shape.shapeToolPayload("web_fetch", page, { maxChars: 99_999 }).content.length, shape.FETCH_TEXT_BUDGET);
+  assert.equal(shape.shapeToolPayload("web_fetch", page, { offset: -5 }).content, first.content);
+  // offset 超出末尾：空切片并标记已到末尾
+  const beyond = shape.shapeToolPayload("web_fetch", page, { offset: 20_000 });
+  assert.equal(beyond.content, "");
+  assert.equal(beyond._truncated, false);
+  assert.equal(beyond._offset, 20_000);
+  assert.equal("_nextOffset" in beyond, false);
+  // Exa 形态 results[0] 同样支持续读
+  const exa = { results: [{ title: "B", url: "https://e.com/b", text: "t".repeat(8_500) }], statuses: [{ success: true }] };
+  const exaNext = shape.shapeToolPayload("web_fetch", exa, { offset: shape.FETCH_TEXT_BUDGET });
+  assert.equal(exaNext.results[0].text, "t".repeat(500));
+  assert.equal(exaNext.results[0]._truncated, false);
+  assert.equal(exaNext.results[0]._offset, shape.FETCH_TEXT_BUDGET);
+  assert.deepEqual(exaNext.statuses, [{ success: true }]);
+});
+
+test("deepseek-search shape: web_fetch 兼容 data 包装并同时截断 content/markdown 等全部超长正文字段", () => {
+  const payload = { data: { url: "https://e.com/c", title: "C", content: "c".repeat(9_000), markdown: "m".repeat(8_500) }, _provider: "deepseek" };
+  const snapshot = JSON.stringify(payload);
+  const shaped = shape.shapeToolPayload("web_fetch", payload, { maxChars: 3_000 });
+  assert.equal(shaped.data.content, "c".repeat(3_000));
+  assert.equal(shaped.data.markdown, "m".repeat(3_000), "第二个正文字段不得逃逸");
+  assert.equal(shaped.data._truncated, true);
+  assert.equal(shaped.data._originalChars, 9_000, "以最长正文为准");
+  assert.equal(shaped.data._nextOffset, 3_000);
+  assert.equal(shaped.data.title, "C");
+  assert.equal(shaped.data.url, "https://e.com/c");
+  assert.equal(shaped._provider, "deepseek", "data 之外的顶层字段原样保留");
+  assert.equal(JSON.stringify(payload), snapshot, "整形不得修改入参");
+  const rest = shape.shapeToolPayload("web_fetch", payload, { offset: 8_999 });
+  assert.equal(rest.data.content, "c");
+  assert.equal(rest.data._truncated, false);
+  assert.equal(rest.data._offset, 8_999);
+  // 默认 maxChars 下双字段相加仍超软上限：继续收紧最长正文，整包稳定低于 12,000
+  const tight = shape.shapeToolPayload("web_fetch", payload, {});
+  assert.ok(tight.data.content.length < shape.FETCH_TEXT_BUDGET, `应继续收紧 content，实际 ${tight.data.content.length}`);
+  assert.ok(tight.data.markdown.length <= shape.FETCH_TEXT_BUDGET);
+  assert.ok(JSON.stringify(tight).length <= shape.FETCH_SERIALIZE_SOFT_CAP, `实际 ${JSON.stringify(tight).length}`);
+  assert.equal(tight.data._nextOffset, tight.data.content.length, "_nextOffset 必须指向真实返回的末尾");
+  // 顶层同时含 content 与 markdown
+  const top = shape.shapeToolPayload("web_fetch", { content: "c".repeat(9_000), markdown: "m".repeat(9_000) }, { maxChars: 1_000 });
+  assert.equal(top.content, "c".repeat(1_000));
+  assert.equal(top.markdown, "m".repeat(1_000));
+  assert.equal(top._originalChars, 9_000);
+  assert.equal(top._nextOffset, 1_000);
+});
+
+test("deepseek-search shape: web_search 截断 markdown/body/raw_content 并兼容 data.items，额外正文字段不得绕过总预算", () => {
+  const single = shape.shapeToolPayload("web_search", { data: { items: [{ title: "T", url: "https://e.com/1", markdown: "m".repeat(1_200), body: "b".repeat(1_200), raw_content: "r".repeat(1_200) }] } }, {});
+  const [item] = single.data.items;
+  for (const field of ["markdown", "body", "raw_content"]) {
+    assert.ok(item[field].length <= 800 && item[field].endsWith("…"), `${field} 应被截断`);
+  }
+  assert.equal(item._truncated, true);
+  assert.equal(single._outputTruncated, true);
+  assert.equal(item.title, "T");
+  assert.equal(item.url, "https://e.com/1");
+
+  const many = { data: { items: Array.from({ length: 10 }, (_, i) => ({ title: `T${i}`, url: `https://e.com/${i}`, markdown: "m".repeat(4_000), body: "b".repeat(4_000), raw_content: "r".repeat(4_000) })) } };
+  assert.ok(JSON.stringify(many).length > 100_000, "构造数据应远超总预算");
+  const shaped = shape.shapeToolPayload("web_search", many, {});
+  const text = shape.formatToolResult(shaped).content[0].text;
+  assert.ok(text.length < shape.SEARCH_TOTAL_BUDGET, `整形后 ${text.length} 字符应低于总预算 ${shape.SEARCH_TOTAL_BUDGET}`);
+  assert.equal(shaped.data.items.length, 10, "不得丢条目");
+  assert.equal(shaped._outputTruncated, true);
+  shaped.data.items.forEach((entry, i) => {
+    assert.equal(entry.title, `T${i}`);
+    assert.equal(entry.url, `https://e.com/${i}`);
+  });
+});
+
+test("deepseek-search shape: web_fetch 正文含大量换行转义时继续收紧，最终序列化 < 12,000 字符且分页无损", () => {
+  const content = "x\n".repeat(6_000); // 12,000 字符，其中 6,000 个换行转义后翻倍
+  const page = { url: "https://e.com/n", title: "N", content };
+  const first = shape.shapeToolPayload("web_fetch", page, {});
+  assert.equal(first._truncated, true);
+  assert.equal(first._originalChars, 12_000);
+  assert.ok(first.content.length < shape.FETCH_TEXT_BUDGET, `转义膨胀时应进一步收紧正文，实际 ${first.content.length}`);
+  assert.equal(first.content, content.slice(0, first.content.length), "收紧只能从尾部切除");
+  const serialized = shape.formatToolResult(first).content[0].text;
+  assert.ok(serialized.length <= shape.FETCH_SERIALIZE_SOFT_CAP, `应落在软上限内，实际 ${serialized.length}`);
+  assert.ok(serialized.length < 12_000, `实际 ${serialized.length}`);
+  assert.equal(first._nextOffset, first.content.length, "_nextOffset 必须指向真实返回的末尾");
+  // 按 _nextOffset 续读直至末尾，拼接后与原文一致
+  let offset = 0;
+  let joined = "";
+  for (let guard = 0; guard < 20; guard++) {
+    const part = shape.shapeToolPayload("web_fetch", page, { offset });
+    joined += part.content;
+    if (!("_nextOffset" in part)) break;
+    assert.ok(part._nextOffset > offset, "_nextOffset 必须前进");
+    assert.ok(shape.formatToolResult(part).content[0].text.length < 12_000, "续读分页同样低于 12,000");
+    offset = part._nextOffset;
+  }
+  assert.equal(joined, content);
+});
+
+test("deepseek-search server: web_fetch 暴露 offset/maxChars 并严格校验，web_search 默认 8 条", async () => {
+  const messages = [
+    { id: 1, method: "tools/list" },
+    { id: 2, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://e.com/a", offset: -1 } } },
+    { id: 3, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://e.com/a", maxChars: 499 } } },
+    { id: 4, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://e.com/a", maxChars: 8001 } } },
+  ];
+  const { code, lines } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SERVER_PATH], { stdio: ["pipe", "pipe", "pipe"] });
+    const lines = [];
+    let buffer = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`server 响应超时, stderr=${stderr}`));
+    }, 15_000);
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      let index = buffer.indexOf("\n");
+      while (index >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        index = buffer.indexOf("\n");
+        if (line.trim()) lines.push(JSON.parse(line));
+      }
+      // 全部响应到齐后再关闭 stdin，避免 server 在回包前因 stdin end 退出
+      if (lines.length >= messages.length) child.stdin.end();
+    });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", (exitCode) => { clearTimeout(timer); resolve({ code: exitCode, lines, stderr }); });
+    for (const message of messages) child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  });
+  assert.equal(code, 0);
+  const byId = Object.fromEntries(lines.map((line) => [line.id, line]));
+  const tools = Object.fromEntries(byId[1].result.tools.map((tool) => [tool.name, tool]));
+  assert.match(tools.web_search.description, /默认 8 条/);
+  assert.equal(tools.web_search.inputSchema.properties.count.description, "结果数量，默认 8");
+  const fetchSchema = tools.web_fetch.inputSchema.properties;
+  assert.equal(fetchSchema.offset.type, "integer");
+  assert.equal(fetchSchema.offset.minimum, 0);
+  assert.equal(fetchSchema.maxChars.type, "integer");
+  assert.equal(fetchSchema.maxChars.minimum, 500);
+  assert.equal(fetchSchema.maxChars.maximum, shape.FETCH_TEXT_BUDGET);
+  assert.match(tools.web_fetch.description, /_nextOffset/);
+  // 参数校验先于网络请求：非法 offset/maxChars 直接返回 JSON-RPC 错误
+  assert.match(byId[2].error.message, /offset/);
+  assert.match(byId[3].error.message, /maxChars/);
+  assert.match(byId[4].error.message, /maxChars/);
 });
 
 test("direct fetch: timeout covers slow response body streaming", async () => {
