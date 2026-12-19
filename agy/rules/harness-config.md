@@ -56,6 +56,13 @@ trigger: always_on
 - **接球与实时插话**：收到 `status: "needs_input"` 时，已有明确答案直接 `pi_worker_reply` 秒答续跑，否则转问用户后再续跑；运行中（`running`）需主动纠偏或补充约束用 `pi_worker_steer(taskId, message)` 同步入队（当前 turn 工具执行完、下一次 LLM 请求前注入），非运行态改用 `pi_worker_reply`。
 - **磁盘证据核验**：不直接转述 `summary`/`verifiedCommands` 自述；整合回复前核对 `executedCommands`、`eventsPath`、`gitChanges`/diff 及关键结论引用的 `file:line` 源码（详见 `pi-worker` skill）。
 
+## 工具输出与批量约束
+
+- 主 Agent 定向读取时，独立只读探查（`read_file`/检索/`glob`）同轮并行批处理，不逐个串行往返；禁止连续多轮单文件读链。
+- 读大文件先检索定位行号再分段 `read_file`，收敛目录/文件范围，不整文件回灌。
+- `run_shell_command` 跑测试、构建或查日志时用 `tail`/`head`/`rg` 过滤输出，不整段刷屏污染上下文。
+- 派发 `pi-worker` / `swarm` / 原生 subagent 时，任务 prompt 须要求返回压缩后的 `file:line` 结论与证据指针，禁止倾倒整文件或原始长日志；`pi-worker` 侧已有协议契约与 output-guard 兜底，`swarm` 派单须显式写明该要求。
+
 ## Swarm 模式
 
 - 当用户未明确声明 Swarm 模式使用的模型时，默认使用 `helium`（含添加 worker 或切换模型）。
