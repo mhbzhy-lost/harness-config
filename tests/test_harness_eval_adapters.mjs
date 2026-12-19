@@ -1079,6 +1079,43 @@ describe('loadHarnessSessions', () => {
     assertClean(sessions, 'pi sessions');
   });
 
+  test('Pi：pi-worker/sessions 平铺轨迹计入子会话并关联任务元数据，缺任务时兜底 subagent', () => {
+    const home = mkTmp('pi-worker-sessions');
+    const pi = join(home, '.pi', 'agent');
+    const workerSessions = join(pi, 'pi-worker', 'sessions');
+    const mkSession = (id, at) => [
+      { type: 'session', version: 3, id, timestamp: iso(at), cwd: '/proj/x' },
+      { type: 'message', id: 'u1', timestamp: iso(at), message: { role: 'user', content: [{ type: 'text', text: 'SECRET_PI_USER_CANARY work' }] } },
+      { type: 'message', id: 'a1', timestamp: iso(at + 1000), message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }, { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], usage: { input: 100, output: 10, cacheRead: 50, cacheWrite: 0, reasoning: 0, totalTokens: 110 }, model: 'glm-5.4', provider: 'zai-coding-cn', api: 'openai-completions', stopReason: 'toolUse' } },
+      { type: 'message', id: 't1', timestamp: iso(at + 2000), message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: 'file' }], isError: false, durationMs: 7 } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n';
+    writeFile(join(workerSessions, '2026-12-15T10-00-00-000Z_worker-task-joined.jsonl'), mkSession('worker-task-joined', T0));
+    writeFile(join(pi, 'pi-worker', 'tasks', 'worker-task-joined.json'), {
+      taskId: 'worker-task-joined', prompt: 'SECRET_PI_PROMPT_CANARY secret work', parentSessionId: 'pi-parent-session', status: 'done', tier: 'fast',
+      createdAt: iso(T0), turnCount: 1, roundCount: 2, exitCode: 0,
+    });
+    writeFile(join(workerSessions, '2026-12-15T11-00-00-000Z_worker-task-orphan.jsonl'), mkSession('worker-task-orphan', T0 + HOUR));
+    writeFile(join(pi, 'sessions', 'project-x', '2026-12-15T09-00-00-000Z_pi-main.jsonl'), mkSession('pi-main', T0 - HOUR));
+    writeFile(join(workerSessions, '2026-11-01T10-00-00-000Z_worker-old.jsonl'), mkSession('worker-old', T0 - 40 * DAY));
+
+    const sessions = loadHarnessSessions('pi', { homeDir: home, sinceMs: T0 - 2 * HOUR });
+    assert.equal(sessions.length, 3);
+    const joined = sessions.find((s) => s.sessionId === 'worker-task-joined');
+    assert.ok(joined, 'worker 平铺轨迹应被加载');
+    assert.equal(joined.parentSessionId, 'pi-parent-session');
+    assert.equal(joined.agentRole, 'fast');
+    assert.deepEqual(joined.reported, { turns: 1, rounds: 2, commands: null, status: 'done' });
+    assert.equal(joined.turns.length, 1);
+    assert.equal(joined.turns[0].toolCalls[0].outputChars, 4);
+    const orphan = sessions.find((s) => s.sessionId === 'worker-task-orphan');
+    assert.ok(orphan);
+    assert.equal(orphan.agentRole, 'subagent', '无任务元数据的 worker 会话仍应归为子会话');
+    assert.equal(orphan.parentSessionId, null);
+    assert.ok(sessions.some((s) => s.sessionId === 'pi-main'), '交互式主会话不受影响');
+    assert.equal(sessions.some((s) => s.sessionId === 'worker-old'), false, '窗口外 worker 会话应被过滤');
+    assertClean(sessions, 'pi worker sessions');
+  });
+
   test('Qwen：promptTokenCount 全量口径，cachedContentTokenCount 缺失为 null，chat_compression 入 compactions', () => {
     const fx = buildHome();
     const sessions = loadHarnessSessions('qwen', { homeDir: fx.home, sinceMs: T0 - HOUR });

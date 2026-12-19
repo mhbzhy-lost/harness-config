@@ -1,5 +1,6 @@
 // Pi / pi-worker 适配器：配置 `~/.pi/agent/{settings.json, AGENTS.md, agents/, skills/, pi-worker/config.json}`，
-// 轨迹 `sessions/<encoded-cwd>/<ts>_<id>.jsonl` 与 pi-worker `tasks/<taskId>.json`（仅取元数据白名单，绝不读 prompt/title 正文）。
+// 轨迹 `sessions/<encoded-cwd>/<ts>_<id>.jsonl`（交互式）与 `pi-worker/sessions/<ts>_<taskId>.jsonl`（worker 平铺布局），
+// 关联 pi-worker `tasks/<taskId>.json`（仅取元数据白名单，绝不读 prompt/title 正文）。
 // 禁读：`auth.json`、`models.json`（凭据）、pi-worker 任务的 prompt/title/parentSessionTitle/summary/question/options 正文。
 
 import { existsSync } from 'node:fs';
@@ -25,6 +26,7 @@ export function resolveDirs({ homeDir } = {}) {
     rootDir,
     sessionsDir: join(rootDir, 'sessions'),
     workerDir: join(rootDir, 'pi-worker'),
+    workerSessionsDir: join(rootDir, 'pi-worker', 'sessions'),
     tasksDir: join(rootDir, 'pi-worker', 'tasks'),
   };
 }
@@ -318,25 +320,31 @@ function estimateFromChars(turn) {
   return estimateTokens('x'.repeat(turn.userVisibleChars + turn.assistantVisibleChars));
 }
 
-/** 加载 Pi 轨迹会话，并按 sessionId === taskId 关联 pi-worker 任务元数据。 */
+/** 加载 Pi 轨迹会话（交互式 sessions/<encoded-cwd>/ 与 worker pi-worker/sessions/ 平铺布局），按 sessionId === taskId 关联任务元数据。 */
 export function loadSessions(opts = {}) {
   const { sinceMs, maxSessions } = normalizeWindow(opts);
-  const { sessionsDir, tasksDir } = resolveDirs(opts);
+  const { sessionsDir, workerSessionsDir, tasksDir } = resolveDirs(opts);
   const out = [];
-  if (!statSafe(sessionsDir)?.isDirectory()) return out;
   const tasks = statSafe(tasksDir)?.isDirectory() ? loadWorkerTasks(tasksDir) : new Map();
+  const files = [];
   for (const cwdDir of listDirSafe(sessionsDir)) {
     const full = join(sessionsDir, cwdDir);
     if (!statSafe(full)?.isDirectory()) continue;
     for (const f of listDirSafe(full)) {
-      if (!f.endsWith('.jsonl')) continue;
-      const p = join(full, f);
-      const st = statSafe(p);
-      if (!st?.isFile() || st.mtimeMs < sinceMs) continue;
-      const session = parseSession(p, tasks);
-      if (!inWindow(session, sinceMs)) continue;
-      out.push(session);
+      if (f.endsWith('.jsonl')) files.push({ path: join(full, f), worker: false });
     }
+  }
+  for (const f of listDirSafe(workerSessionsDir)) {
+    if (f.endsWith('.jsonl')) files.push({ path: join(workerSessionsDir, f), worker: true });
+  }
+  for (const { path: p, worker } of files) {
+    const st = statSafe(p);
+    if (!st?.isFile() || st.mtimeMs < sinceMs) continue;
+    const session = parseSession(p, tasks);
+    // worker 目录的会话天然是子会话：任务元数据缺失或无 parentSessionId 时不得归为主会话
+    if (worker && (session.parentSessionId === null || session.parentSessionId === undefined)) session.agentRole = 'subagent';
+    if (!inWindow(session, sinceMs)) continue;
+    out.push(session);
   }
   return sliceSessions(out, maxSessions);
 }
