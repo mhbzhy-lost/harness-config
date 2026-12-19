@@ -891,7 +891,9 @@ export function describeSkill(input, overrides = {}) {
   const text = file && statSafe(file)?.isFile() ? (readTextSafe(file) ?? '') : '';
   const fm = text ? parseFrontmatter(text).frontmatter : {};
   const name = overrides.name || (typeof fm.name === 'string' && fm.name) || basename(dir);
-  return { name, path: dir, enabled: overrides.enabled ?? true, estimatedTokens: estimateTokens(text) };
+  const description = typeof fm.description === 'string' ? fm.description : '';
+  // estimatedTokens 是全文上界（正文按需加载）；descriptionTokens 才是每请求常驻前缀的描述税
+  return { name, path: dir, enabled: overrides.enabled ?? true, estimatedTokens: estimateTokens(text), descriptionTokens: estimateTokens(`${name}\n${description}`) };
 }
 
 /** 评测套件私有目录：绝不能被任何 harness 当作技能扫描。 */

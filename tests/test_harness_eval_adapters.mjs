@@ -1714,7 +1714,7 @@ describe('校准回归：AGY 与 Pi 能力观测补全', () => {
       ['a', join(home, 'c', 'a'), true], ['b', join(home, 'c', 'b'), true], ['her', join(home, 'c', 'harness-eval-root'), true],
     ], '容器目录按一级子目录展开，仅收录含 SKILL.md 的子目录');
     assert.deepEqual(describeSkillPath(join(home, 'c'), { enabled: false }).map((s) => [s.name, s.enabled]), [['a', false], ['b', false], ['her', false]]);
-    assert.deepEqual(describeSkillPath(join(home, 's', 'SKILL.md'), { enabled: false }), [{ name: 's', path: join(home, 's'), enabled: false, estimatedTokens: estimateTokens('---\nname: s\n---\nS body.') }]);
+    assert.deepEqual(describeSkillPath(join(home, 's', 'SKILL.md'), { enabled: false }), [{ name: 's', path: join(home, 's'), enabled: false, estimatedTokens: estimateTokens('---\nname: s\n---\nS body.'), descriptionTokens: estimateTokens('s\n') }]);
     assert.deepEqual(describeSkillPath(join(home, 's')).map((s) => s.name), ['s'], '单技能目录不展开');
     assert.deepEqual(describeSkillPath(join(home, 'c', 'harness-eval')), [], 'harness-eval 目录本身拒绝');
     assert.deepEqual(describeSkillPath(join(home, 'c', 'notskill', 'README.md')), [], '非 SKILL.md 文件不视为技能');

@@ -617,6 +617,8 @@ describe('auditLeverageRoi', () => {
     assert.deepEqual(Object.keys(sk).sort(), ['sk-a', 'sk-b', 'sk-c']);
     assert.equal(sk['sk-a'].reuseCount, 3);
     assert.equal(sk['sk-a'].reuseRate, round(3 / 18));
+    assert.ok(sk['sk-a'].fullFileTokens > sk['sk-a'].holdingTokens, '全文上界应大于常驻描述税');
+    assert.equal(sk['sk-a'].holdingTokens, estimateTokens('sk-a\nsk-a skill'));
     assert.equal(sk['sk-a'].minBreakEvenSavingsTokens, round((0.2 * sk['sk-a'].holdingTokens) / (1 / 6), 1));
     assert.equal(sk['sk-a'].status, 'active');
     assert.equal(sk['sk-a'].halfLifeScore, round(2 ** (-2 / 30) + 2 ** (-2 / 30) + 2 ** (-2 / 30)), '三次调用均在 2 天前');
@@ -641,6 +643,7 @@ describe('auditLeverageRoi', () => {
     // 预算与告警
     assert.equal(h.skillDirectory.status, 'within');
     assert.equal(h.skillDirectory.limit, 4000);
+    assert.ok(h.skillDirectory.fullFileTokens > h.skillDirectory.tokens, '目录全文上界应大于常驻描述税');
     assert.deepEqual(h.alerts, []);
     assert.ok(h.prefixTax.instructionsTokens > 0 && h.prefixTax.skillsTokens > 0);
     assertClean(roi, 'roi');
@@ -714,8 +717,8 @@ describe('auditLeverageRoi', () => {
   test('预算红线：MCP > 64 工具 / > 27.5k Token、Skill 目录 > min(2%·window, 5000)、Hook > 64 个或单超时 > 10s 触发告警', () => {
     const home = mkTmp('red');
     const snap = buildSnapshot(home);
-    // 技能目录超预算：新增一个约 7500 token 的技能（30000 ASCII 字符 × 0.25）
-    writeFile(join(home, 'skills', 'sk-big', 'SKILL.md'), `---\nname: sk-big\ndescription: big\n---\n${'a'.repeat(30000)}`);
+    // 技能目录超预算：按常驻描述税判定——新增一个描述约 5000 token 的技能（20000 ASCII 字符 × 0.25），正文另计全文上界
+    writeFile(join(home, 'skills', 'sk-big', 'SKILL.md'), `---\nname: sk-big\ndescription: ${'d'.repeat(20000)}\n---\n${'a'.repeat(30000)}`);
     snap.skills.push(describeSkill(join(home, 'skills', 'sk-big')));
     // Hook：65 个 + 一个 15s 超时
     snap.hooks = Array.from({ length: HOOKS_MAX_COUNT }, (_, i) => describeHook('PreToolUse', { command: `bash h${i}.sh`, timeout: 2000 }, 'settings.json'));
@@ -747,6 +750,7 @@ describe('auditLeverageRoi', () => {
     assert.equal(h.hooks.budget.count, 'exceeded');
     assert.equal(h.hooks.budget.timeout, 'exceeded');
     assert.equal(h.skillDirectory.status, 'exceeded');
+    assert.ok(h.skillDirectory.fullFileTokens > h.skillDirectory.tokens);
     assertClean(roi, 'alerts');
     assertNoNaN(roi);
     // 仅靠观测下界也能触发工具数超限（无 inventory）；无超时声明的 Hook 超时项为 unknown
@@ -762,6 +766,23 @@ describe('auditLeverageRoi', () => {
     const roi3 = auditLeverageRoi({ harnesses: ['pi'], configs: { pi: noTimeout }, sessions: { pi: [] }, nowMs: NOW });
     assert.deepEqual(roi3.harnesses[0].hooks.budget, { count: 'within', timeout: 'unknown' });
     assert.equal(roi3.harnesses[0].hooks.maxTimeoutMs, null);
+  });
+
+  test('Skill 目录红线按常驻描述税判定：大正文 + 短描述不触发 SKILL_DIR_TOKENS_OVER_LIMIT', () => {
+    const home = mkTmp('skill-resident');
+    const snap = buildSnapshot(home);
+    writeFile(join(home, 'skills', 'hugebody', 'SKILL.md'), `---\nname: hugebody\ndescription: tiny desc\n---\n${'a'.repeat(40000)}`);
+    snap.skills.push(describeSkill(join(home, 'skills', 'hugebody')));
+    const roi = auditLeverageRoi({ harnesses: ['pi'], configs: { pi: snap }, sessions: { pi: [sessionWithTurns(6)] }, nowMs: NOW, contextWindow: 200000 });
+    const h = roi.harnesses[0];
+    const s = h.skills.find((x) => x.name === 'hugebody');
+    assert.ok(s.fullFileTokens > 10000, '全文上界应包含大正文');
+    assert.ok(s.holdingTokens < 10, '常驻描述税只含 name+description');
+    assert.equal(h.skillDirectory.status, 'within');
+    assert.ok(!h.alerts.some((a) => a.code === 'SKILL_DIR_TOKENS_OVER_LIMIT'), '正文大不是常驻税，不得触发目录红线');
+    assert.ok(h.skillDirectory.fullFileTokens > 10000);
+    assertClean(roi, 'resident');
+    assertNoNaN(roi);
   });
 });
 

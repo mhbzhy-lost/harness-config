@@ -65,22 +65,23 @@ node "<EVAL_ROOT>/scripts/leverage-roi-audit.mjs" --home /tmp/fake-home --json
 |---|---|---|---|
 | `harnesses[].totalRequests`（N_P） | 窗口内会话轮次总数 | — | 为 0 时所有能力 `no_traffic`，扩大 `--days` 或 `--max-sessions` |
 | `skills[].status` | 见判定规则 | `active` | `low_reuse`：缩正文或合并；`unused_dead_weight`：确认无遥测 caveat 后再卸载 |
-| `skills[].holdingTokens` | `SKILL.md` 估算 Token（按需加载成本上界） | 单个 < 1500 | 超出则精简正文，保留描述即可被路由 |
+| `skills[].holdingTokens` | 常驻描述税（name+description 估算 Token，每请求注入） | 单个 < 300 | 超出则压缩描述，保留触发词即可被路由 |
+| `skills[].fullFileTokens` | 整份 `SKILL.md` 估算上界（正文按需加载，非常驻） | 单个 < 1500 | 超出则精简正文 |
 | `skills[].halfLifeScore` | 30 天半衰期复用得分 | ≥ 1（近 30 天内至少一次） | 持续衰减到 0 说明已不再使用 |
 | `mcpServers[].reuseCount` / `status` | 按 `(session, turn)` 去重的使用请求数 | `active` | `unused_dead_weight` 且无 caveat：候选下线 |
 | `mcpServers[].toolCountObserved` | 轨迹中观测到的不同工具名数（下界） | ≤ 64 | > 64 直接触发红线，无需 inventory |
 | `mcpServers[].budget` | `{tools, schemaTokens}`：`within` / `exceeded` / `unknown` | `within` | `exceeded`：裁剪工具或拆分为多个按需服务器 |
 | `instructions[].holdingTokens` | 规则文件估算 Token 与窗口占比 | 单文件占比 < 2% | 过大则拆分或下沉为 skill |
 | `hooks.count` / `maxTimeoutMs` | 启用 Hook 数与最大超时 | ≤ 64 且 ≤ 10000 | 超限：合并 Hook、缩短超时 |
-| `skillDirectory.tokens / limit` | Skill 目录总估算 Token / `min(2% · window, 5000)` | `within` | `exceeded`：删除 `low_reuse` 技能 |
-| `prefixTax` | Instructions + Skills + Agents 估算 Token 合计 | — | 作为整改前后的对照量 |
+| `skillDirectory.tokens / limit` | 常驻描述税合计 / `min(2% · window, 5000)`；`fullFileTokens` 为全文上界（信息字段） | `within` | `exceeded`：压缩描述或删除 `low_reuse` 技能 |
+| `prefixTax` | Instructions + Skills（常驻描述税）+ Agents 估算 Token 合计 | — | 作为整改前后的对照量 |
 | `alerts[]` | `{level, code, subject, metric, value, limit}` | 空 | 按 code 处置 |
 
 ## 反事实诚实边界
 
 - **MCP Schema Token 不在 IR 中。** 未提供 `--mcp-inventory` 时 `holdingTokens`、`minBreakEvenSavingsTokens` 为 `null`，`budget.schemaTokens` 为 `unknown`；`toolCountObserved` 只是轨迹中实际调用过的工具数下界，不等于工具总数。
 - **逐技能调用遥测依赖宿主。** IR 的 `skillInvocations` 由适配器提供；当 `telemetry.skills` 为 `none`（无逐技能遥测）或 `aggregate`（只观测到技能加载工具调用）时，每个技能带 `caveat`，其 `unused_dead_weight` 不可作为卸载依据。此时只能把它当作"审计缺口"，结合宿主自身的技能使用记录复核。
-- **h_c 是估算上界。** Skills 的 `holdingTokens` 是整份 `SKILL.md` 的估算，实际稳定前缀只含名称与描述；Instructions 同理为文件估算。比较应在同一宿主、同一口径下进行。
+- **Skills 的 h_c 是常驻描述税，不是全文。** `holdingTokens` 只计 name+description（每请求注入的稳定前缀）；整份 `SKILL.md` 的估算在 `fullFileTokens`，正文仅在调用时按需加载。目录红线与 `prefixTax.skillsTokens` 均按常驻口径判定。Instructions 仍为文件估算（全文常驻）。比较应在同一宿主、同一口径下进行。
 - **N_P 以轮次代替请求。** IR 每轮至少一次 LLM 请求，但不含精确请求数，复用率是保守估计。
 - **半衰期得分不是价值判断。** 低频但高价值的技能（例如只在发布时用）得分低是正常的，应结合盈亏平衡与实际收益解读。
 - **Rules / Hooks 永远 `not_applicable`。** 它们没有调用信号，不会也不应被误判为 `unused_dead_weight`；它们的预算合规单独报告。

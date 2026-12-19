@@ -283,12 +283,14 @@ function auditHarnessRoi(harness, detected, config, sessions, ctx) {
   // ---- Skills ----
   const skills = (Array.isArray(config?.skills) ? config.skills : []).filter(isPlainObject).map((sk) => {
     const use = skillUse.get(normName(sk.name)) ?? newUse();
-    const holding = nonNegNumOrNull(sk.estimatedTokens);
+    // 常驻持有成本 = name+description 描述税；全文（含按需加载正文）仅作上界信息字段
+    const holding = nonNegNumOrNull(sk.descriptionTokens);
     const entry = {
       name: sk.name ?? null,
       path: sk.path ?? null,
       enabled: sk.enabled !== false,
       holdingTokens: holding,
+      fullFileTokens: nonNegNumOrNull(sk.estimatedTokens),
       shareOfWindow: holding === null ? null : round(holding / ctx.contextWindow),
       reuseCount: use.requests.size,
       ...computeBreakEven({ holdingTokens: holding, reuseCount: use.requests.size, totalRequests, cacheWeight: ctx.cacheWeight }),
@@ -373,10 +375,12 @@ function auditHarnessRoi(harness, detected, config, sessions, ctx) {
     budget: hooksBudget,
   };
 
-  // ---- Skill 目录预算 ----
-  const skillsTokens = sum(skills.filter((s) => s.enabled).map((s) => s.holdingTokens ?? 0));
+  // ---- Skill 目录预算（按常驻描述税判定；全文上界仅 informational） ----
+  const enabledSkills = skills.filter((s) => s.enabled);
+  const skillsTokens = sum(enabledSkills.map((s) => s.holdingTokens ?? 0));
   const skillDirectory = {
     tokens: skillsTokens,
+    fullFileTokens: sum(enabledSkills.map((s) => s.fullFileTokens ?? 0)),
     limit: ctx.skillDirLimit,
     status: skillsTokens > ctx.skillDirLimit ? 'exceeded' : 'within',
   };
@@ -495,11 +499,11 @@ export function renderMarkdown(report) {
   for (const h of report.harnesses) {
     lines.push(`## ${h.harness}（可用性 ${h.availability}；会话 ${h.sessionsCount}；请求 N_P = ${h.totalRequests}）`, '');
     lines.push(`- 遥测：skills = ${h.telemetry.skills}${h.telemetry.skillLoaderCalls ? `（技能加载工具调用 ${h.telemetry.skillLoaderCalls} 次）` : ''}；mcp = ${h.telemetry.mcp}`);
-    lines.push(`- 静态前缀税（估算 Token）：Instructions ${h.prefixTax.instructionsTokens} + Skills ${h.prefixTax.skillsTokens} + Agents ${h.prefixTax.agentsTokens} = ${h.prefixTax.totalTokens}`);
-    lines.push(`- Skill 目录预算：${h.skillDirectory.tokens} / ${h.skillDirectory.limit}（${h.skillDirectory.status}）`);
+    lines.push(`- 静态前缀税（估算 Token，常驻口径）：Instructions ${h.prefixTax.instructionsTokens} + Skills ${h.prefixTax.skillsTokens} + Agents ${h.prefixTax.agentsTokens} = ${h.prefixTax.totalTokens}`);
+    lines.push(`- Skill 目录预算（常驻描述税）：${h.skillDirectory.tokens} / ${h.skillDirectory.limit}（${h.skillDirectory.status}）；全文上界 ${h.skillDirectory.fullFileTokens}（正文按需加载，非常驻）`);
     lines.push(`- Hooks：启用 ${h.hooks.count}（上限 ${t.hooksMaxCount}：${h.hooks.budget.count}）；最大超时 ${num(h.hooks.maxTimeoutMs)} ms（${h.hooks.budget.timeout}）；状态 not_applicable`, '');
     const capRows = [
-      ...h.skills.map((s) => ({ kind: 'skill', name: s.name, holding: s.holdingTokens, reuse: s.reuseCount, rate: s.reuseRate, be: s.minBreakEvenSavingsTokens, status: s.status, hl: s.halfLifeScore, extra: `${s.enabled ? '' : '已禁用 '}${s.caveat ?? ''}`.trim() })),
+      ...h.skills.map((s) => ({ kind: 'skill', name: s.name, holding: s.holdingTokens, reuse: s.reuseCount, rate: s.reuseRate, be: s.minBreakEvenSavingsTokens, status: s.status, hl: s.halfLifeScore, extra: `全文 ${num(s.fullFileTokens)} ${s.enabled ? '' : '已禁用 '}${s.caveat ?? ''}`.trim() })),
       ...h.mcpServers.map((s) => ({ kind: 'mcp', name: s.name, holding: s.holdingTokens, reuse: s.reuseCount, rate: s.reuseRate, be: s.minBreakEvenSavingsTokens, status: s.status, hl: s.halfLifeScore, extra: `工具 ${s.toolCount ?? '未知'}（观测 ≥${s.toolCountObserved}）schema ${num(s.schemaTokens)} ${s.budget.tools}/${s.budget.schemaTokens}` })),
       ...h.instructions.map((s) => ({ kind: 'instruction', name: s.path, holding: s.holdingTokens, reuse: null, rate: null, be: null, status: s.status, hl: null, extra: `${s.scope ?? ''} 占比 ${pct(s.shareOfWindow)}`.trim() })),
     ];
