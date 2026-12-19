@@ -6,7 +6,7 @@ import {
   mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, existsSync, readdirSync,
   realpathSync, statSync, readFileSync, chmodSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -1352,7 +1352,10 @@ describe('--home 封闭性', () => {
       assert.equal(d2.claude.rootDir, join(decoy, '.claude'));
       assert.equal(d2.pi.rootDir, join(decoy, '.pi-agent'));
       assert.equal(d2.opencode.rootDir, join(decoy, '.config', 'opencode'));
-      for (const h of ['codex', 'claude', 'pi', 'opencode']) assert.equal(d2[h].availability, 'missing', h);
+      for (const h of ['codex', 'pi', 'opencode']) assert.equal(d2[h].availability, 'missing', h);
+      // claude 的 stateJson 按设计锚定真实 home（不受 CLAUDE_CONFIG_DIR 影响）：装过 Claude Code 的机器 present 属预期
+      const claudeStateExists = existsSync(join(homedir(), '.claude.json'));
+      assert.equal(d2.claude.availability, claudeStateExists ? 'present' : 'missing', 'claude');
       assert.equal(loadHarnessConfig('codex', {}).rootDir, null);
     } finally { restoreEnv(env); }
   });
