@@ -77,7 +77,7 @@ class QwenRoutingConfigTest(unittest.TestCase):
 
     def test_review_agent_keeps_native_review_model_override(self) -> None:
         frontmatter, _ = read_agent(ROOT / "qwen/agents/review-agent.md")
-        self.assertIn("\nmodel: qwen4-max-preview\n", frontmatter)
+        self.assertIn("\nmodel: qwen4-max\n", frontmatter)
 
     def test_test_runner_has_no_file_write_tools(self) -> None:
         frontmatter, _body = read_agent(ROOT / "qwen/agents/test-runner.md")

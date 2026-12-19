@@ -52,7 +52,7 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 
 - `qwen/QWEN.md` 是跨项目软路由：主模型负责调度、开发、集成和最终回复；广泛探索用 Explore，常规测试/构建/lint 与日志压缩用 test-runner，重噪声外部检索/长文档与大 JSON 抽取、Git 历史考古、基于最终 Diff 生成 PR/文档初稿用 general-purpose（优先轻量档位），未分类非开发任务用 general-purpose（继承主模型），完整审查用 `/review` medium/high。
 - Explore（模板 `agents.builtin.exploreModel`）与 test-runner（frontmatter `model: fast`）均使用抽象档位 `fast`。各机器在本机 settings 配置 `fastModel`，模板不保存该档位对应的具体模型 ID；未配置 `fastModel` 时自动回退继承主模型。general-purpose 默认继承当前主模型，高噪声可核验任务按需传轻量档位（`fast` / `small`）。
-- 原生 `/review` 暂不支持把 `high` 档静态绑定到 review-agent，因此 `review-agent.md` 保留 `qwen4-max-preview` 作为唯一具体模型例外；其他机器须自行提供该模型。第一版不要求新增 `agents.modelGrades.high`。
+- 原生 `/review` 暂不支持把 `high` 档静态绑定到 review-agent，因此 `review-agent.md` 保留 `qwen4-max` 作为唯一具体模型例外；其他机器须自行提供该模型。第一版不要求新增 `agents.modelGrades.high`。
 - test-runner 不开放 `write_file` / `edit`，shell 仅用于运行检查，禁止用于修改项目文件。后者是提示词约束，不是只读沙箱；测试和构建产生的正常产物允许存在。
 - `harness-evaluator`（三端：`agy/agents/`、`qwen/agents/`、`pi/agents/`）是只读 Harness 评测角色，仅在用户明确要求评测 / 诊断 Harness 时触发：先在 shell 解析 `EVAL_ROOT="${HARNESS_CONFIG_ROOT:-$HOME/harness-config}/harness-eval"` 并校验，再按需读取 `harness-eval/guides/<dim>.md`、执行 `harness-eval/scripts/<script>.mjs --json`，输出 4 节报告。规程与脚本不注册为技能、不进全局 skills；详见 `harness-eval/README.md`。
 - 路由和模型设置均需新会话加载。配置验收命令：`python3 -m unittest discover -s tests -p 'test_*.py'`；真实路由是否命中仍须观察新会话中的实际 Agent 调用。

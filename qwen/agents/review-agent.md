@@ -1,7 +1,7 @@
 ---
 name: review-agent
 description: One part of a code review; launched by the bundled `review` skill with a brief, not for general use.
-model: qwen4-max-preview
+model: qwen4-max
 tools:
   - read_file
   - grep_search
