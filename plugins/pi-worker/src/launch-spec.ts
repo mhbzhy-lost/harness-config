@@ -48,6 +48,7 @@ export const WORKER_MANAGED_EXTENSIONS = [
   "cliproxyapi",
   "security-gates",
   "tool-timing",
+  "output-guard",
 ] as const;
 const WORKER_DCP_PACKAGE_NAME = "pi-dcp";
 

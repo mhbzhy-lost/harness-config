@@ -1364,6 +1364,7 @@ test("test_build_args_uses_strict_extension_whitelist_and_no_context_files", asy
     assert.equal(exts[WORKER_BUILTIN_EXTENSIONS.length], dcpSpec);
     const managed = exts.slice(WORKER_BUILTIN_EXTENSIONS.length + 1, -1);
     assert.ok(WORKER_MANAGED_EXTENSIONS.includes("apply-patch"), "WORKER_MANAGED_EXTENSIONS 应包含 apply-patch");
+    assert.ok(WORKER_MANAGED_EXTENSIONS.includes("output-guard"), "WORKER_MANAGED_EXTENSIONS 应包含 output-guard（worker 大输出截断）");
     assert.deepEqual(managed, [...WORKER_MANAGED_EXTENSIONS].map((name) =>
       resolve(import.meta.dirname, "../pi/extensions", name, `${name}.ts`)));
     assert.equal(exts.at(-1), WORKER_EXTENSION_PATH);

@@ -26,6 +26,9 @@ test("test_protocol_prompt_is_static_and_mentions_worker_tools", () => {
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("bash_async"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("codemode"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("Promise.allSettled"));
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("批处理强制"), "批处理纪律应为强制句式");
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("结论性摘要"), "codemode 脚本只返回结论性摘要");
+  assert.ok(PROTOCOL_APPEND_PROMPT.includes("≤1200 字符"), "worker_finish summary 限长契约");
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("fd"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("rg"));
   assert.ok(PROTOCOL_APPEND_PROMPT.includes("apply_patch"));
