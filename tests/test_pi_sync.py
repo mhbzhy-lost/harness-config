@@ -121,7 +121,7 @@ class PiSyncTest(unittest.TestCase):
         pkgs = data.get("packages")
         self.assertIsInstance(pkgs, list)
         self.assertIn({"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []}, pkgs)
-        self.assertIn("git:github.com/mhbzhy-lost/pi-dcp@v1.0.1", pkgs)
+        self.assertIn("git:github.com/mhbzhy-lost/pi-dcp@v1.1.0", pkgs)
         for pkg in pkgs:
             src = pkg.get("source") if isinstance(pkg, dict) else pkg
             self.assertIsInstance(src, str)
@@ -360,7 +360,7 @@ class PiSyncTest(unittest.TestCase):
                 merged["packages"],
                 [
                     "../../.r2c/integrations/pi-adapter",
-                    "git:github.com/mhbzhy-lost/pi-dcp@v1.0.1",
+                    "git:github.com/mhbzhy-lost/pi-dcp@v1.1.0",
                     {"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []},
                 ],
             )
