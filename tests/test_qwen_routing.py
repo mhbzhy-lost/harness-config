@@ -255,6 +255,71 @@ class QwenRoutingConfigTest(unittest.TestCase):
                 msg="pi-worker 不应链接到 Qwen Code，且遗留受管软链须被清理",
             )
 
+    def test_tool_output_truncation_limits_configured_and_synced(self) -> None:
+        """tools 段显式收敛跨机通用的大输出截断偏好（Spec §2.4），且不夹带模型/凭据等本机配置。"""
+        expected = {
+            "truncateToolOutputThreshold": 12000,
+            "truncateToolOutputLines": 300,
+            "toolOutputBatchBudget": 80000,
+        }
+        template = json.loads((ROOT / "qwen/settings.json").read_text(encoding="utf-8"))
+        tools = template["tools"]
+        for key, value in expected.items():
+            self.assertEqual(tools.get(key), value, msg=f"qwen/settings.json tools.{key} 须为 {value}")
+        for machine_only in ("model", "fastModel", "providers", "providerMetadata", "auth", "apiKey", "api_key"):
+            self.assertNotIn(machine_only, template, msg=f"同步模板不得写入本机字段: {machine_only}")
+        self.assertNotIn("modelGrades", template["agents"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            settings_path = tmp_path / "settings.json"
+            machine_model = {"name": "machine-main", "reasoningEffort": "low"}
+            # 预置过期截断阈值，验证同步后由模板值覆盖收敛，而非保留本机旧值
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "model": machine_model,
+                        "tools": {
+                            "truncateToolOutputThreshold": 50000,
+                            "truncateToolOutputLines": 1000,
+                            "toolOutputBatchBudget": 200000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "QWEN_SETTINGS_PATH": str(settings_path),
+                    "QWEN_EXTENSIONS_DIR": str(tmp_path / "extensions"),
+                    "QWEN_SHELL_RC": str(tmp_path / ".zshrc"),
+                    "QWEN_GLOBAL_MD": str(tmp_path / "QWEN.md"),
+                    "QWEN_AGENTS_DIR": str(tmp_path / "agents"),
+                    "QWEN_SKIP_UPDATE": "1",
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(ROOT / "init-qwen.sh")],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+            merged = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["model"], machine_model, msg="同步须保留用户既有 model 配置")
+            for key, value in expected.items():
+                self.assertEqual(merged["tools"].get(key), value, msg=f"同步后 tools.{key} 须收敛为模板值 {value}")
+            self.assertEqual(merged["tools"]["approvalMode"], "yolo")
+
     def test_qwen_shell_wrapper_is_theme_only(self) -> None:
         text = (ROOT / "qwen/shell.zsh").read_text(encoding="utf-8")
         self.assertIn('QWEN_THEME="$theme" command qwen "$@"', text)

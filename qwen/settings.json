@@ -13,7 +13,10 @@
     }
   },
   "tools": {
-    "approvalMode": "yolo"
+    "approvalMode": "yolo",
+    "truncateToolOutputThreshold": 12000,
+    "truncateToolOutputLines": 300,
+    "toolOutputBatchBudget": 80000
   },
   "experimental": {
     "mods": true
