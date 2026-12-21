@@ -629,6 +629,89 @@ test("tool-timing: 记录工具调用区间并幂等注入两行 ISO8601 时间�
   assert.match(lines[1], /^\d{4}-\d{2}-\d{2}T/);
 });
 
+// 模拟 Pi 每轮从会话条目重建的原始消息（不含上一轮投影的时间戳），连续执行 3 轮工具调用
+function simulateToolTimingRounds() {
+  const handlers = new Map();
+  const entries = [];
+  createToolTimingExtension({
+    on(event, fn) { handlers.set(event, fn); },
+    appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
+  });
+  handlers.get("session_start")({}, { sessionManager: { getBranch: () => [] } });
+
+  const raw = [];
+  const rounds = [];
+  for (const id of ["call-1", "call-2", "call-3"]) {
+    handlers.get("message_end")({ message: { role: "assistant", content: [{ type: "toolCall", id }] } });
+    handlers.get("tool_execution_end")({ toolCallId: id });
+    raw.push(
+      { role: "assistant", content: [{ type: "toolCall", id }] },
+      { role: "toolResult", toolCallId: id, content: [{ type: "text", text: `result ${id}` }] },
+    );
+    rounds.push(handlers.get("context")({ messages: structuredClone(raw) }));
+  }
+  return { handlers, entries, rounds };
+}
+
+test("tool-timing: 连续 3 轮工具调用保持历史时间戳前缀逐字不变且幂等", () => {
+  const { handlers, rounds } = simulateToolTimingRounds();
+  const [round1, round2, round3] = rounds;
+
+  assert.equal(round1.messages.length, 2);
+  assert.deepEqual(round2.messages.slice(0, round1.messages.length), round1.messages, "第 2 轮不得撤回 call-1 的时间戳");
+  assert.deepEqual(round3.messages.slice(0, round2.messages.length), round2.messages, "第 3 轮不得撤回 call-1/call-2 的时间戳");
+  for (const [index, id] of [[1, "call-1"], [3, "call-2"], [5, "call-3"]]) {
+    const content = round3.messages[index].content;
+    assert.equal(content.length, 2, `${id} 应恰好附加一个时间戳块`);
+    assert.equal(content[0].text, `result ${id}`);
+    const lines = content[1].text.split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^\d{4}-\d{2}-\d{2}T/);
+    assert.match(lines[1], /^\d{4}-\d{2}-\d{2}T/);
+  }
+  // 对已投影过的消息再次调用 context 不应产生任何变更
+  assert.equal(handlers.get("context")({ messages: structuredClone(round3.messages) }), undefined);
+});
+
+test("tool-timing: 仅触发 session_compact 的全新实例从压缩分支恢复保留尾部时间戳", () => {
+  const { entries, rounds } = simulateToolTimingRounds();
+  const timing2 = rounds[2].messages[3].content[1];
+  const timing3 = rounds[2].messages[5].content[1];
+
+  const handlers = new Map();
+  createToolTimingExtension({
+    on(event, fn) { handlers.set(event, fn); },
+    appendEntry() { assert.fail("恢复阶段不应追加会话条目"); },
+  });
+  assert.equal(typeof handlers.get("session_compact"), "function", "应绑定 session_compact 恢复钩子");
+
+  // 压缩后的分支：call-1 的消息已被 compaction 摘要替代，但 3 条 tool-timing.v1 记录仍完整保留
+  const branch = [
+    { type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "任务" }] } },
+    entries[0],
+    { type: "compaction", id: "c1", firstKeptEntryId: "m4", summary: "call-1 已折叠" },
+    entries[1],
+    entries[2],
+  ];
+  handlers.get("session_compact")({}, { sessionManager: { getBranch: () => branch } });
+
+  const compacted = [
+    { role: "user", content: [{ type: "text", text: "[compaction] call-1 已完成" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "call-2" }] },
+    { role: "toolResult", toolCallId: "call-2", content: [{ type: "text", text: "result call-2" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "call-3" }] },
+    { role: "toolResult", toolCallId: "call-3", content: [{ type: "text", text: "result call-3" }] },
+  ];
+  const out = handlers.get("context")({ messages: structuredClone(compacted) });
+  assert.deepEqual(out.messages, [
+    compacted[0],
+    compacted[1],
+    { ...compacted[2], content: [...compacted[2].content, timing2] },
+    compacted[3],
+    { ...compacted[4], content: [...compacted[4].content, timing3] },
+  ]);
+});
+
 // ---- 8. agent-plugins ----
 
 test("agent-plugins: 发现本仓全部 Agent Plugins v1 插件的技能与 MCP server 且无错误", async () => {

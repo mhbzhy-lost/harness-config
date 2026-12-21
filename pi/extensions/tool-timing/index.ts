@@ -26,6 +26,7 @@ export function createToolTimingExtension(pi: ExtensionAPI): void {
   };
   pi.on("session_start", restore);
   pi.on("session_tree", restore);
+  pi.on("session_compact", restore);
   pi.on("session_shutdown", () => { pending.clear(); completed.clear(); });
   pi.on("agent_end", () => { pending.clear(); });
 
@@ -51,36 +52,29 @@ export function createToolTimingExtension(pi: ExtensionAPI): void {
     pi.appendEntry(ENTRY_TYPE, timing);
   });
 
+  // 对全部历史 toolResult 单调投影时间戳：每轮都从会话条目重建原始消息，若只给最后一批追加，
+  // 上一轮的时间戳会在下一轮消失并改写历史前缀，打碎尾部 KV Cache。
   pi.on("context", (event) => {
-    const assistantIndex = event.messages.findLastIndex((message) =>
-      message.role === "assistant" && message.content.some((part) => part.type === "toolCall"));
-    if (assistantIndex < 0) return;
+    if (completed.size === 0) return undefined;
 
-    const timingByToolCall = new Map<string, ToolTiming>();
-    for (const message of event.messages.slice(assistantIndex + 1)) {
-      if (message.role !== "toolResult") break;
+    let changed = false;
+    const messages = event.messages.map((message) => {
+      if (message.role !== "toolResult") return message;
       const timing = completed.get(message.toolCallId);
-      if (!timing) continue;
-      timingByToolCall.set(message.toolCallId, timing);
-    }
-    if (timingByToolCall.size === 0) return;
+      if (!timing) return message;
+      const timingText = `${timing.requestedAt}\n${timing.resultReadyAt}`;
+      if (message.content.some((part) => part.type === "text" && part.text === timingText)) return message;
+      changed = true;
+      return {
+        ...message,
+        content: [
+          ...message.content,
+          { type: "text" as const, text: timingText },
+        ],
+      };
+    });
 
-    return {
-      messages: event.messages.map((message) => {
-        if (message.role !== "toolResult") return message;
-        const timing = timingByToolCall.get(message.toolCallId);
-        if (!timing) return message;
-        const timingText = `${timing.requestedAt}\n${timing.resultReadyAt}`;
-        if (message.content.some((part) => part.type === "text" && part.text === timingText)) return message;
-        return {
-          ...message,
-          content: [
-            ...message.content,
-            { type: "text" as const, text: timingText },
-          ],
-        };
-      }),
-    };
+    return changed ? { messages } : undefined;
   });
 
   pi.on("before_agent_start", (event) => {
