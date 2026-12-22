@@ -118,6 +118,7 @@ class PiSyncTest(unittest.TestCase):
         self.assertEqual(data.get("hideThinkingBlock"), True)
         self.assertEqual(data.get("cacheWarming"), "streaming")
         self.assertEqual(data.get("defaultTools"), ["+codemode"])
+        self.assertEqual(data.get("npmCommand"), ["npm", "--registry=https://registry.npmjs.org"], msg="模板须锁定 Pi 扩展包安装走官方 npm 源")
         pkgs = data.get("packages")
         self.assertIsInstance(pkgs, list)
         self.assertIn({"source": "npm:@arhen/pi-core-ask@1.1.0", "extensions": []}, pkgs)
@@ -323,6 +324,7 @@ class PiSyncTest(unittest.TestCase):
                 "defaultProvider": "openai",
                 "defaultModel": "gpt-5",
                 "hideThinkingBlock": False,
+                "npmCommand": ["npm", "--registry=https://registry.npmmirror.com"],
             }
             settings_path.write_text(json.dumps(existing_settings), encoding="utf-8")
 
@@ -355,6 +357,7 @@ class PiSyncTest(unittest.TestCase):
             # 1. settings.json 深度合并，保留本机配置与非受管扩展，替换旧受管路径，保持渲染器顺序
             merged = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(merged["hideThinkingBlock"], True)
+            self.assertEqual(merged["npmCommand"], ["npm", "--registry=https://registry.npmjs.org"], msg="模板 npmCommand 须覆盖本机旧的镜像源配置")
             self.assertEqual(merged["cacheWarming"], "streaming")
             self.assertEqual(
                 merged["packages"],
@@ -1076,7 +1079,7 @@ class PiSyncTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp).resolve()
                 env, fake_pkg, npm_log = self._lock_fixture(tmp_path, installed)
-                expected_cmd = "npm install -g @earendil-works/pi-coding-agent@1.10.0 --no-audit --no-fund"
+                expected_cmd = "npm install -g @earendil-works/pi-coding-agent@1.10.0 --no-audit --no-fund --registry https://registry.npmjs.org"
 
                 dry = self._run_init_pi(env, "--dry-run")
                 self.assertEqual(dry.returncode, 0, msg=dry.stderr)
@@ -1118,8 +1121,9 @@ class PiSyncTest(unittest.TestCase):
                     res = self._run_init_pi(env)
                     self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
                     expected = ["install", "-g", "@earendil-works/pi-coding-agent@1.10.0", "--no-audit", "--no-fund"]
+                    expected = ["install", "-g", "@earendil-works/pi-coding-agent@1.10.0", "--no-audit", "--no-fund", "--registry", "https://registry.npmjs.org"]
                     if registry:
-                        expected += ["--registry", registry]
+                        expected[-1] = registry
                     self.assertEqual(self._npm_calls(npm_log), [expected], msg="npm 参数必须精确匹配锁版安装命令")
                     self.assertEqual(
                         json.loads((fake_pkg / "package.json").read_text(encoding="utf-8"))["version"],
@@ -1146,6 +1150,48 @@ class PiSyncTest(unittest.TestCase):
                 "1.6.1",
                 msg="安装失败时不得改动已装包",
             )
+
+    def test_init_pi_rejects_ali_and_mirror_registries(self) -> None:
+        """Pi 依赖严格走官方 npm 源：传入阿里/镜像源时在任何写入与 npm 调用之前立即拒绝（含 --dry-run 与已锁定 1.10.0 场景）。"""
+        for registry in (
+            "https://registry.anpm.alibaba-inc.com",
+            "https://registry.npmmirror.com/",
+            "https://registry.npm.taobao.org",
+            "https://npm.aliyun.com",
+        ):
+            for installed in ("1.10.0", "1.6.1"):
+                for args in ((), ("--dry-run",)):
+                    with self.subTest(registry=registry, installed=installed, args=args):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            tmp_path = Path(tmp).resolve()
+                            env, fake_pkg, npm_log = self._lock_fixture(tmp_path, installed)
+                            env["PI_NPM_REGISTRY"] = registry
+                            res = self._run_init_pi(env, *args)
+                            self.assertNotEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                            self.assertIn("禁止", res.stderr)
+                            self.assertIn(registry, res.stderr)
+                            self.assertEqual(self._npm_calls(npm_log), [], msg="非法 registry 必须在调用 npm 之前被拒绝")
+                            self.assertFalse((tmp_path / "agent").exists(), msg="非法 registry 必须在任何同步写入之前被拒绝")
+
+    def test_tracked_lockfiles_and_pi_configs_forbid_ali_registries(self) -> None:
+        """入库 lockfile 与 Pi 配置严禁混入阿里/镜像源；pi-worker UI 子工程以 .npmrc 显式锁定官方源。"""
+        npmrc = ROOT / "plugins/pi-worker/ui-src/.npmrc"
+        self.assertTrue(npmrc.is_file(), msg=f"缺少 pi-worker UI 子工程的 npm 源锁定文件: {npmrc}")
+        self.assertIn("https://registry.npmjs.org", npmrc.read_text(encoding="utf-8"))
+        git = shutil.which("git1") or "git"
+        tracked_locks = subprocess.run(
+            [git, "ls-files", "--", "*package-lock.json"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.split()
+        self.assertIn("plugins/pi-worker/ui-src/package-lock.json", tracked_locks, msg="git ls-files 未列出预期的入库 lockfile")
+        forbidden = ("alibaba-inc.com", "npmmirror.com", "npm.taobao.org", "aliyun.com")
+        for rel in ("README.md", "pi/settings.json", "pi/interactive-packages.json", *tracked_locks):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for marker in forbidden:
+                self.assertNotIn(marker, text, msg=f"{rel} 严禁出现阿里/镜像源: {marker}")
 
 
 if __name__ == "__main__":

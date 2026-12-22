@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # init-pi.sh — 将仓库中的 Pi 专属配置、全局指令、扩展、快捷键、shell 包装与跨运行时插件同步到本机：
 #   0. 按 pi/version.json 精确锁定对齐本机 Pi 主版本（npm install -g <package>@<version>；--skip-install / PI_SKIP_INSTALL=1 跳过，
-#      PI_NPM_REGISTRY 可覆盖安装源，默认使用本机 npm 配置）
+#      安装源强制为官方 https://registry.npmjs.org、不继承本机 npm 配置，阿里/镜像源直接报错退出；PI_NPM_REGISTRY 仅可覆盖为非阿里合规源）
 #   1. pi/settings.json 深度合并进 ~/.pi/agent/settings.json，按序注入仓内 pi/extensions/* 与 skills/（保留本机配置与其他扩展）
 #      并对共用状态目录 ~/.qwen/cliproxyapi/config.yaml 增量补齐 Antigravity 防风控基线（manager.py sync-config）
 #   2. pi/keybindings.json 软链接为 ~/.pi/agent/keybindings.json
@@ -38,6 +38,10 @@ DETECT_PI_PKG="$SCRIPT_DIR/pi/scripts/detect-pi-package.py"
 DRY_RUN=0
 SKIP_INSTALL="${PI_SKIP_INSTALL:-0}"
 
+# Pi 依赖严格走官方 npm 源：不继承本机 ~/.npmrc 的默认阿里源；PI_NPM_REGISTRY 仅允许覆盖为非阿里/非镜像的 http(s) 合规源（见下方校验）
+PI_OFFICIAL_NPM_REGISTRY="https://registry.npmjs.org"
+EFFECTIVE_PI_NPM_REGISTRY="${PI_NPM_REGISTRY:-$PI_OFFICIAL_NPM_REGISTRY}"
+
 usage() {
   cat <<EOF
 用法: ./init-pi.sh [--dry-run] [--skip-install]
@@ -59,7 +63,7 @@ usage() {
   PI_PACKAGE_DIR      指定本机 @earendil-works/pi-coding-agent 包目录（默认自动探测）
   PI_DOCS_SKILL_DIR   覆盖 pi-docs 文档软链落点（默认 <仓库根>/.agents/skills/pi-docs）
   PI_SKIP_INSTALL     设为 1 时等效 --skip-install，跳过 Pi 本体版本对齐
-  PI_NPM_REGISTRY     可选覆盖 npm registry（仅安装 Pi 本体时生效；默认使用本机 npm 配置）
+  PI_NPM_REGISTRY     可选覆盖 npm registry（仅接受 http/https 的非阿里/非镜像合规源；默认强制官方 https://registry.npmjs.org，传入阿里/镜像源直接报错退出）
   CLIPROXYAPI_STATE_DIR 覆盖 cliproxyapi 状态目录（默认 ~/.qwen/cliproxyapi；其 config.yaml 存在时增量补齐基线段）
 EOF
 }
@@ -85,10 +89,11 @@ command -v python3 >/dev/null 2>&1 || die "需要 python3"
 [[ -f "$DETECT_PI_PKG" ]] || die "找不到 Pi 包探测脚本: $DETECT_PI_PKG"
 
 # 严格解析 pi/version.json：package 为非空字符串，version 为精确 semver（禁止范围/浮动 tag）
-VERSION_LOCK_OUT="$(python3 - "$VERSION_LOCK_SRC" <<'PY'
+VERSION_LOCK_OUT="$(python3 - "$VERSION_LOCK_SRC" "$EFFECTIVE_PI_NPM_REGISTRY" <<'PY'
 import json, re, sys
+from urllib.parse import urlsplit
 
-path = sys.argv[1]
+path, registry = sys.argv[1], sys.argv[2]
 try:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -102,10 +107,23 @@ if not isinstance(pkg, str) or not pkg.strip():
     sys.exit(f"错误: {path} 的 package 必须是非空字符串")
 if not isinstance(ver, str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*", ver):
     sys.exit(f"错误: {path} 的 version 必须是精确 semver（如 1.7.0，禁止 ^/~ 范围或 latest 等浮动 tag）: {ver!r}")
+
+# Pi 依赖严格走官方 npm 源：无论 --dry-run / --skip-install / 本机已锁定版本，只要 PI_NPM_REGISTRY 指向阿里或镜像源就立即拒绝
+OFFICIAL_NPM_REGISTRY = "https://registry.npmjs.org"
+FORBIDDEN_REGISTRY_HOSTS = ("alibaba-inc.com", "npmmirror.com", "taobao.org", "aliyun.com", "alibabacloud.com")
+try:
+    parts = urlsplit(registry)
+    host = (parts.hostname or "").lower()
+except ValueError as e:
+    sys.exit(f"错误: PI_NPM_REGISTRY 不是合法 URL（须为 http/https 且含主机名）: {registry!r}: {e}")
+if parts.scheme not in ("http", "https") or not host:
+    sys.exit(f"错误: PI_NPM_REGISTRY 必须是含 http/https scheme 与主机名的 URL: {registry!r}")
+if any(host == d or host.endswith("." + d) for d in FORBIDDEN_REGISTRY_HOSTS):
+    sys.exit(f"错误: Pi 依赖严格要求走官方 npm 源（{OFFICIAL_NPM_REGISTRY}），禁止使用阿里或镜像源: {registry}")
 print(pkg)
 print(ver)
 PY
-)" || die "Pi 版本锁定文件校验失败: $VERSION_LOCK_SRC"
+)" || die "Pi 版本锁定文件校验失败，或 PI_NPM_REGISTRY 不合规（Pi 依赖严格走官方源 https://registry.npmjs.org，禁止阿里/镜像源）"
 { IFS= read -r PI_LOCKED_PACKAGE; IFS= read -r PI_LOCKED_VERSION; } <<< "$VERSION_LOCK_OUT"
 
 # 探测本机 Pi 包：输出 root/name/version 三行到全局变量（未找到时置空）
@@ -130,10 +148,8 @@ else
   if [[ "$PI_PKG_NAME" == "$PI_LOCKED_PACKAGE" && "$PI_PKG_VERSION" == "$PI_LOCKED_VERSION" ]]; then
     echo "Pi 本体：已锁定为 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}，无需安装"
   else
-    INSTALL_CMD=(npm install -g "${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}" --no-audit --no-fund)
-    if [[ -n "${PI_NPM_REGISTRY:-}" ]]; then
-      INSTALL_CMD+=(--registry "$PI_NPM_REGISTRY")
-    fi
+    # 始终显式传 --registry 且置于 --no-audit --no-fund 之后（保持 args[2] 为 <pkg>@<ver>），不继承本机 npm 配置的阿里源
+    INSTALL_CMD=(npm install -g "${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}" --no-audit --no-fund --registry "$EFFECTIVE_PI_NPM_REGISTRY")
     CURRENT_DESC="未安装"
     if [[ -n "$PI_PKG_ROOT" ]]; then
       CURRENT_DESC="${PI_PKG_NAME}@${PI_PKG_VERSION}（${PI_PKG_ROOT}）"
@@ -142,10 +158,10 @@ else
       echo "[dry-run] Pi 本体：当前 ${CURRENT_DESC}，目标 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}；将运行: ${INSTALL_CMD[*]}"
     else
       command -v npm >/dev/null 2>&1 || die "需要 npm 以安装 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（可用 --skip-install 仅同步配置）"
-      echo "Pi 本体：安装 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（当前 ${CURRENT_DESC}）"
+      echo "Pi 本体：安装 ${PI_LOCKED_PACKAGE}@${PI_LOCKED_VERSION}（当前 ${CURRENT_DESC}；安装源 ${EFFECTIVE_PI_NPM_REGISTRY}）"
       if ! "${INSTALL_CMD[@]}"; then
-        printf '错误: 安装 %s@%s 失败。若默认 npm 源尚未同步该版本，可用 PI_NPM_REGISTRY=https://registry.npmmirror.com ./init-pi.sh 重试；或用 --skip-install（或 PI_SKIP_INSTALL=1）仅同步配置。\n' \
-          "$PI_LOCKED_PACKAGE" "$PI_LOCKED_VERSION" >&2
+        printf '错误: 从 %s 安装 %s@%s 失败。Pi 依赖严格走官方 npm 源（禁止阿里源），请检查到 https://registry.npmjs.org 的网络/代理连通性；或通过 PI_NPM_REGISTRY 指定非阿里合规代理源重试；或用 --skip-install（或 PI_SKIP_INSTALL=1）仅同步配置。\n' \
+          "$EFFECTIVE_PI_NPM_REGISTRY" "$PI_LOCKED_PACKAGE" "$PI_LOCKED_VERSION" >&2
         exit 1
       fi
       probe_pi_package

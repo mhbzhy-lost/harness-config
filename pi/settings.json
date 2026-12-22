@@ -1,6 +1,7 @@
 {
   "hideThinkingBlock": true,
   "cacheWarming": "streaming",
+  "npmCommand": ["npm", "--registry=https://registry.npmjs.org"],
   "defaultTools": [
     "+codemode"
   ],
