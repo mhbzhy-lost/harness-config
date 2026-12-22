@@ -40,7 +40,7 @@ const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
  * 3. 孤立 ESC：连同后一字节一并剥离（后一字节非 ESC / CR / LF），覆盖 ESC 7/8、ESC c、字符集选择等；
  * 4. 其余 C0 控制字符与 DEL（CR、BS、TAB 另行处理）。
  */
-const CONTROL_TOKEN = /(?:\x1b\[|\x9b)([0-?]*)([ -/]*)([@-~]|$)|\x1b[@-Z\\-_]|\x1b(?:[^\x1b\r\n]|$)|[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/y;
+const CONTROL_TOKEN = /(?:\x1b\[|\x9b)([0-?]*)([ -/]*)([@-~]|$)|\x1b[@-Z\\-_]|\x1b[\x20-\x7e]?|[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/y;
 
 export interface ToolResultEventLike {
   toolName: string;
@@ -171,12 +171,12 @@ function replayLine(line: string): string {
   let textStart = 0;
   let touched = false;
   const write = (end: number): void => {
-    for (let p = textStart; p < end; p++) cells[col++] = line[p]!;
+    for (const ch of line.slice(textStart, end)) cells[col++] = ch;
   };
   while (cursor < line.length) {
     const code = line.charCodeAt(cursor);
-    // 可打印 ASCII 与 TAB 直接落列；C0 / DEL / C1 一律进入控制处理（含 8 位 CSI `\x9b`）
-    if ((code >= 0x20 && code < 0x7f) || code === 0x09) {
+    // 可打印 ASCII、非 C1 的 Unicode 码元与 TAB 直接落列；C0 / DEL / C1 一律进入控制处理（含 8 位 CSI `\x9b`）
+    if ((code >= 0x20 && code < 0x7f) || code >= 0xa0 || code === 0x09) {
       cursor++;
       continue;
     }

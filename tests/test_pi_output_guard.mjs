@@ -460,3 +460,30 @@ test("output-guard: read 超阈输出不做终端清洗，字面 ANSI 与 \\r �
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("output-guard: 终端预清洗完整保留中文/非 ASCII 字符、emoji 代理对与孤立 ESC 后的汉字", () => {
+  const root = tempRoot();
+  try {
+    const spillDir = join(root, "spill");
+    const sample = "错误\n\x1b[31m失败\x1b[0m\n进度 50%\r\x1b[K完成 ✅\n😀\rX\n\x1b中文";
+    const norm = normalizeTerminalOutput(sample);
+    assert.equal(norm.changed, true);
+    assert.equal(norm.text, "错误\n失败\n完成 ✅\nX\n中文");
+    assert.doesNotMatch(norm.text, /[\uD800-\uDFFF]/, "不得残留孤立 UTF-16 代理项");
+
+    const cnLines = Array.from({ length: 120 }, (_, i) => `\x1b[31m第${String(i + 1).padStart(3, "0")}行：中文诊断信息 café ✅\x1b[0m`).join("\n");
+    const raw = `进度 10%\r进度 100%\n${cnLines}`;
+    assert.ok(raw.length > 2500);
+    const patch = guardToolResult(makeEvent("bash", raw), { maxChars: 2000, spillDir });
+    assert.ok(patch);
+    const out = patch.content[0].text;
+    assert.ok(out.includes("第001行：中文诊断信息 café ✅"), "头部应保留中文与非 ASCII 诊断");
+    assert.ok(out.includes("第120行：中文诊断信息 café ✅"), "尾部应保留中文与非 ASCII 诊断");
+    assert.ok(patch.details.outputGuard.spillPath);
+    const spilled = readFileSync(patch.details.outputGuard.spillPath, "utf8");
+    assert.ok(spilled.includes("第001行：中文诊断信息 café ✅") && spilled.includes("第120行：中文诊断信息 café ✅"));
+    assert.doesNotMatch(spilled, /\x1b|\r/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
