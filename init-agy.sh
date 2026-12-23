@@ -6,7 +6,7 @@
 #   4. agy/rules/*.md 逐文件软链接进 ~/.gemini/config/rules/（全局规则）
 #   5. agy/agents/*.md 逐文件软链接进 ~/.gemini/config/agents/（自定义 subagent）
 #   6. 注入受管 hooks（pi-worker 会话注入 / git commit 规范守卫）到 ~/.gemini/config/hooks.json（按名幂等管理，并清理已退役受管 hook）
-#   7. agy/shell.zsh 注册 source 进 ~/.zshrc（标记块，幂等；提供 agyui / agyide 代理启动器）
+#   7. agy/shell.zsh 注册 source 进 ~/.zshrc 或 ~/.bashrc（按登录 shell 自动选择，标记块，幂等；提供跨平台 agyui / agyide 代理启动器）
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +26,13 @@ SKILLS_JSON="${AGY_SKILLS_JSON:-$CONFIG_DIR/skills.json}"
 RULES_DIR="${AGY_RULES_DIR:-$CONFIG_DIR/rules}"
 AGENTS_DIR="${AGY_AGENTS_DIR:-$CONFIG_DIR/agents}"
 HOOKS_JSON="${AGY_HOOKS_JSON:-$CONFIG_DIR/hooks.json}"
-SHELL_RC="${AGY_SHELL_RC:-$HOME/.zshrc}"
+if [[ -n "${AGY_SHELL_RC:-}" ]]; then
+  SHELL_RC="$AGY_SHELL_RC"
+elif [[ "$(basename "${SHELL:-}")" == "bash" ]]; then
+  SHELL_RC="$HOME/.bashrc"
+else
+  SHELL_RC="$HOME/.zshrc"
+fi
 DRY_RUN=0
 
 usage() {
@@ -45,7 +51,7 @@ usage() {
   AGY_RULES_DIR     覆盖全局规则链接目录（默认 \$AGY_CONFIG_DIR/rules）
   AGY_AGENTS_DIR    覆盖 subagent 定义链接目录（默认 \$AGY_CONFIG_DIR/agents）
   AGY_HOOKS_JSON    覆盖 hooks.json 路径（默认 \$AGY_CONFIG_DIR/hooks.json）
-  AGY_SHELL_RC      覆盖 shell 注册目标（默认 ~/.zshrc）
+  AGY_SHELL_RC      覆盖 shell 注册目标（默认按 \$SHELL 选 ~/.bashrc 或 ~/.zshrc）
 EOF
 }
 
@@ -381,7 +387,7 @@ for name in removed_retired:
     print(f"已移除退役受管 hook: {name}")
 PY
 
-# --- 7. 注册 agy/shell.zsh 进 ~/.zshrc ---
+# --- 7. 注册 agy/shell.zsh 进目标 shell rc ---
 AGY_SYNC_DRY_RUN="$DRY_RUN" python3 - "$SHELL_RC" "$SHELL_SNIPPET" <<'PY'
 import os, re, sys, tempfile
 from datetime import datetime
@@ -423,7 +429,7 @@ if os.path.exists(rc_path):
 
 rc_dir = os.path.dirname(rc_path) or "."
 os.makedirs(rc_dir, exist_ok=True)
-fd, tmp_path = tempfile.mkstemp(dir=rc_dir, prefix=".zshrc-", suffix=".tmp")
+fd, tmp_path = tempfile.mkstemp(dir=rc_dir, prefix=f".{os.path.basename(rc_path)}-", suffix=".tmp")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(updated)

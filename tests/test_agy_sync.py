@@ -1005,19 +1005,52 @@ class AgySyncTest(unittest.TestCase):
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
         self.assertEqual(settings.get("altScreenMode"), "always")
 
-    def test_agy_shell_snippet_has_valid_zsh_syntax(self) -> None:
+    def test_agy_shell_snippet_has_valid_zsh_and_bash_syntax(self) -> None:
         snippet = ROOT / "agy/shell.zsh"
         self.assertTrue(snippet.exists())
-        res = subprocess.run(
-            ["zsh", "-n", str(snippet)],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        for shell_bin in ("zsh", "bash"):
+            res = subprocess.run(
+                [shell_bin, "-n", str(snippet)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"{shell_bin} -n failed:\n{res.stderr}")
         text = snippet.read_text(encoding="utf-8")
-        for fn in ("_agy_launch_with_proxy()", "agyui()", "agyide()"):
-            self.assertIn(fn, text)
+        for needle in ("_agy_launch_with_proxy()", "agyui()", "agyide()", '"Darwin"', '"Linux"'):
+            self.assertIn(needle, text)
+
+    def test_init_agy_defaults_shell_rc_by_login_shell(self) -> None:
+        for login_shell, expected_rc in (("/bin/bash", ".bashrc"), ("/bin/zsh", ".zshrc")):
+            with self.subTest(shell=login_shell):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_home = Path(tmp) / "home"
+                    fake_home.mkdir()
+                    env = os.environ.copy()
+                    for key in (
+                        "AGY_SHELL_RC",
+                        "AGY_CONFIG_DIR",
+                        "AGY_SETTINGS_PATH",
+                        "AGY_PLUGINS_DIR",
+                        "AGY_SKILLS_JSON",
+                        "AGY_RULES_DIR",
+                        "AGY_AGENTS_DIR",
+                        "AGY_HOOKS_JSON",
+                    ):
+                        env.pop(key, None)
+                    env["HOME"] = str(fake_home)
+                    env["SHELL"] = login_shell
+
+                    res = subprocess.run(
+                        ["bash", str(ROOT / "init-agy.sh"), "--dry-run"],
+                        cwd=ROOT,
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                    self.assertIn(f"[dry-run] AGY shell 注册目标: {fake_home / expected_rc}", res.stdout)
 
     def test_init_agy_dry_run_makes_no_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
