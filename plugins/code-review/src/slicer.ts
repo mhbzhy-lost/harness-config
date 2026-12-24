@@ -60,7 +60,9 @@ import {
   type InventoryParams,
   type InventoryResult,
   type LedgerState,
+  type ReviewFileGroup,
   type RiskTag,
+  type RuleGroup,
   type SliceBlock,
   type SliceBlockKind,
   type SliceFormat,
@@ -76,16 +78,19 @@ import { analyzeChangedSymbols, expandHunksToAstRanges, extractSymbols, getAstRu
 import {
   discoverContextFiles,
   isBinaryBuffer,
-  listAuditFiles,
-  listDiffFiles,
+  listAuditFilesWithExclusions,
+  listDiffFilesWithExclusions,
   parseFileDiffHunks,
   readFileAtRef,
   resolveGitRefs,
   runExecFile,
   type DiffFileEntry,
+  type ExcludedFileEntry,
   type GitRefs,
   type ListOptions,
 } from "./git.ts";
+import { buildSemanticGroups } from "./grouping.ts";
+import { resolveRulesForFiles, type RuleTargetFile } from "./rules.ts";
 import { assertValidReviewId, createLedger, getStateDir, loadLedger, readSnapshotFile, saveSnapshotFile, summarizeCoverage } from "./ledger.ts";
 
 // ---------------------------------------------------------------------------
@@ -97,6 +102,12 @@ const HEADING_TOKEN_RESERVE = 64;
 /** 单文件变更行数（added + deleted）达到该值即标 `large_change`（= 两倍 hunk 扩展上限，此时单 hunk 的 AST 扩展必被截断）。 */
 const LARGE_CHANGE_LINES = DEFAULT_MAX_LINES_PER_HUNK * 2;
 const PLAN_SCHEMA_VERSION = 1;
+/** `inventory` 响应中 `excludedFiles` 的封顶条数（`excludedTotal` 始终记全量）。 */
+export const MAX_EXCLUDED_FILES_IN_RESPONSE = 200;
+/** 单次 `code_review_slice` 响应（单读或批量读的每个切片）中附带 `ruleGroups` 的总字符上限。 */
+export const MAX_SLICE_RULE_CHARS = 8000;
+/** 供系统层 `.m` / `.h` 嗅探的文件头部字符数。 */
+const RULE_SNIFF_HEAD_CHARS = 4096;
 const RISK_TAG_ORDER: readonly RiskTag[] = ["signature_change", "new_file", "deleted_file", "renamed", "binary", "large_change"];
 
 export interface ReadSliceParams {
@@ -200,6 +211,20 @@ interface SlicePlan {
   repoPath: string;
   maxSliceTokens: number;
   files: PlanFile[];
+  /** 建账时解析的完整规则组（不受 slice 响应预算影响）；`includeRules: false` 或无可解析文件时为 []。 */
+  ruleGroups: RuleGroup[];
+  /** `canonicalFileKey(fileRef)` → ruleGroups[].id；切片读取据此按相交文件去重投递。 */
+  fileToRuleGroupId: Record<string, string>;
+}
+
+/** `code_review_slice` 结果：在 SliceResult 之上附带本切片涉及文件相交的去重规则组（总字符 <= MAX_SLICE_RULE_CHARS）。 */
+export interface SliceResultWithRules extends SliceResult {
+  ruleGroups?: RuleGroup[];
+}
+
+/** `code_review_slice` 批量读取结果：各切片附各自的 `ruleGroups`。 */
+export interface BatchSliceResultWithRules extends Omit<BatchSliceResult, "slices"> {
+  slices: SliceResultWithRules[];
 }
 
 type InventoryEntry = DiffFileEntry & { changed: boolean };
@@ -410,16 +435,28 @@ function toPlanBlock(atom: Atom): PlanBlock {
 // buildInventory：范围收集与内容读取
 // ---------------------------------------------------------------------------
 
-/** 收集评审范围内的文件：diff 文件 + （audit 模式）磁盘上其余未变更文件（status 记为 "modified"、0/0 行）。 */
-function collectEntries(repoPath: string, refs: GitRefs, mode: InventoryParams["mode"], listOptions: ListOptions): InventoryEntry[] {
+/**
+ * 收集评审范围内的文件：diff 文件 + （audit 模式）磁盘上其余未变更文件（status 记为 "modified"、0/0 行）。
+ * 同时合并两种枚举透出的 `excludedFiles`（secret_exclude / provider_directory 不可绕过），按 `(repo, path)` 确定性排序。
+ */
+function collectEntries(
+  repoPath: string,
+  refs: GitRefs,
+  mode: InventoryParams["mode"],
+  listOptions: ListOptions,
+): { entries: InventoryEntry[]; excluded: ExcludedFileEntry[] } {
   const entries: InventoryEntry[] = [];
   const seen = new Set<string>();
-  for (const entry of listDiffFiles(repoPath, refs, listOptions)) {
+  const diff = listDiffFilesWithExclusions(repoPath, refs, listOptions);
+  const excluded: ExcludedFileEntry[] = [...diff.excluded];
+  for (const entry of diff.included) {
     seen.add(entry.path);
     entries.push({ ...entry, changed: true });
   }
   if (mode === "audit") {
-    for (const file of listAuditFiles(repoPath, listOptions)) {
+    const audit = listAuditFilesWithExclusions(repoPath, listOptions);
+    excluded.push(...audit.excluded);
+    for (const file of audit.included) {
       if (seen.has(file.path)) continue;
       entries.push({
         path: file.path,
@@ -433,7 +470,16 @@ function collectEntries(repoPath: string, refs: GitRefs, mode: InventoryParams["
     }
     entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
-  return entries;
+  // 同一 (repo, path) 可能同时出现在 diff 与 audit 两侧：按首个出现的 reason 去重
+  const merged = new Map<string, ExcludedFileEntry>();
+  for (const item of excluded) {
+    const key = `${item.repo}\u0000${item.path}`;
+    if (!merged.has(key)) merged.set(key, { repo: item.repo, path: item.path, reason: item.reason });
+  }
+  const sorted = [...merged.values()].sort(
+    (a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
+  );
+  return { entries, excluded: sorted };
 }
 
 /** 读取新旧两侧内容：dirty 读磁盘 / HEAD blob，committed 读 headCommit / baseRef blob；任一侧含 NUL 即按 binary 处理。 */
@@ -875,6 +921,9 @@ function loadPlan(reviewId: string): SlicePlan {
   if (!plan || plan.schemaVersion !== PLAN_SCHEMA_VERSION || plan.reviewId !== reviewId || !Array.isArray(plan.files)) {
     throw new Error(`切片计划损坏或版本不支持: ${path}`);
   }
+  // Task 7 之前落盘的 plan 没有 ruleGroups / fileToRuleGroupId：按“无规则”降级，不因升级而使旧 reviewId 失效
+  if (!Array.isArray(plan.ruleGroups)) plan.ruleGroups = [];
+  if (plan.fileToRuleGroupId === null || typeof plan.fileToRuleGroupId !== "object") plan.fileToRuleGroupId = {};
   return plan;
 }
 
@@ -918,7 +967,8 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
 
   const prepared: PreparedFile[] = [];
   const repoSnapshots: Record<string, SnapshotFileMeta> = {};
-  for (const entry of collectEntries(repoPath, refs, params.mode, listOptions)) {
+  const collected = collectEntries(repoPath, refs, params.mode, listOptions);
+  for (const entry of collected.entries) {
     if (entry.isGitlink) {
       prepared.push(prepareGitlink(repoPath, entry, astRuntimeStatus));
       continue;
@@ -976,7 +1026,52 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     for (const part of file.plan.parts) coverage.push({ target: part.partId, repo: file.plan.fileRef.repo, kind: "part", status: "pending" });
   }
 
-  const plan: SlicePlan = { schemaVersion: PLAN_SCHEMA_VERSION, reviewId, repoPath, maxSliceTokens, files: textFiles.map((file) => file.plan) };
+  // 规则解析：复用上面已加载的内容（committed 为 headCommit blob、dirty 为建账时刻的磁盘内容），deleted 跳过，绝不额外读取
+  const ruleGroups: RuleGroup[] = [];
+  const fileToRuleGroupId: Record<string, string> = {};
+  const warnings: string[] = [];
+  if (params.includeRules !== false) {
+    const targets: RuleTargetFile[] = textFiles
+      .filter((file) => file.entry.status !== "deleted" && file.content !== null)
+      .map((file) => ({
+        repo: repoPath,
+        path: file.plan.fileRef.path,
+        contentHead: (file.content as string).slice(0, RULE_SNIFF_HEAD_CHARS),
+        status: file.entry.status,
+      }));
+    if (targets.length > 0) {
+      const resolved = resolveRulesForFiles(targets, {
+        repoPath,
+        ...(relatedRepos.length > 0 ? { relatedRepos } : {}),
+        ...(params.ruleConfigPath !== undefined ? { ruleConfigPath: params.ruleConfigPath } : {}),
+      });
+      ruleGroups.push(...resolved.ruleGroups);
+      warnings.push(...resolved.warnings);
+      for (const [path, id] of Object.entries(resolved.fileToRuleGroupId)) fileToRuleGroupId[canonicalFileKey({ repo: repoPath, path })] = id;
+    }
+  }
+
+  // 大变更语义亲和分组：仅分组器给出结果时附带到 inventory
+  const recommendedGroups: ReviewFileGroup[] = buildSemanticGroups(
+    textFiles.map((file) => ({
+      key: canonicalFileKey(file.plan.fileRef),
+      repo: file.plan.fileRef.repo,
+      path: file.plan.fileRef.path,
+      sliceIds: [...new Set(file.plan.parts.map((part) => part.sliceId))],
+      estimatedTokens: file.plan.parts.reduce((sum, part) => sum + part.tokens, 0),
+      changedSymbols: file.changedSymbols.map((symbol) => symbol.name),
+    })),
+  );
+
+  const plan: SlicePlan = {
+    schemaVersion: PLAN_SCHEMA_VERSION,
+    reviewId,
+    repoPath,
+    maxSliceTokens,
+    files: textFiles.map((file) => file.plan),
+    ruleGroups,
+    fileToRuleGroupId,
+  };
   const totalChangedLines = textFiles.reduce((sum, file) => sum + file.entry.addedLines + file.entry.deletedLines, 0);
   // autoContracted 以核心源码（非测试 / 非文档）口径判定：大量测试 / 文档改动不应阻止小变更收缩
   const coreFiles = textFiles.filter((file) => isCoreSourceFilePath(file.plan.fileRef.path));
@@ -1022,6 +1117,11 @@ export async function buildInventory(params: InventoryParams): Promise<Inventory
     ...(sinceReviewId !== undefined ? { sinceReviewId } : {}),
     maxSliceTokens,
     astRuntimeStatus,
+    ruleGroups,
+    excludedFiles: collected.excluded.slice(0, MAX_EXCLUDED_FILES_IN_RESPONSE),
+    excludedTotal: collected.excluded.length,
+    ...(recommendedGroups.length > 0 ? { recommendedGroups } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     contextFiles: discoverContextFiles([repoPath, ...relatedRepos.filter((repo) => isCleanOrNonGit(repo))]),
     files,
     slices,
@@ -1193,12 +1293,43 @@ interface SliceContext {
   state: LedgerState;
   planFiles: Map<string, PlanFile>;
   cache: Map<string, string>;
+  plan: SlicePlan;
 }
 
 function loadSliceContext(reviewId: string): SliceContext {
   const state = loadLedger(reviewId);
   const plan = loadPlan(reviewId);
-  return { state, planFiles: new Map(plan.files.map((file) => [canonicalFileKey(file.fileRef), file])), cache: new Map<string, string>() };
+  return { state, planFiles: new Map(plan.files.map((file) => [canonicalFileKey(file.fileRef), file])), cache: new Map<string, string>(), plan };
+}
+
+/**
+ * 按本次返回切片涉及的文件，经 `plan.fileToRuleGroupId` 提取相交的去重规则组（保持 plan 中的优先顺序），
+ * 并施加响应级总字符上限 MAX_SLICE_RULE_CHARS：放不下的组按剩余预算截断文本并标 `truncated: true` / `originalChars`，预算耗尽后的组整体省略。
+ * 返回副本，不修改 plan 中的组。
+ */
+export function collectSliceRuleGroups(plan: Pick<SlicePlan, "ruleGroups" | "fileToRuleGroupId">, fileRefs: readonly FileRef[]): RuleGroup[] {
+  const wanted = new Set<string>();
+  for (const ref of fileRefs) {
+    const id = plan.fileToRuleGroupId[canonicalFileKey(ref)];
+    if (id !== undefined) wanted.add(id);
+  }
+  if (wanted.size === 0) return [];
+  const out: RuleGroup[] = [];
+  let used = 0;
+  for (const group of plan.ruleGroups) {
+    if (!wanted.has(group.id)) continue;
+    if (used >= MAX_SLICE_RULE_CHARS) break;
+    if (group.charCount <= MAX_SLICE_RULE_CHARS - used) {
+      out.push({ ...group });
+      used += group.charCount;
+      continue;
+    }
+    const text = group.text.slice(0, MAX_SLICE_RULE_CHARS - used);
+    out.push({ ...group, text, charCount: text.length, truncated: true, originalChars: group.originalChars ?? group.charCount });
+    used += text.length;
+    break;
+  }
+  return out;
 }
 
 function resolveRequestedSlice(state: LedgerState, sliceId: string): SliceSummary {
@@ -1214,7 +1345,13 @@ function assertSliceFormat(requested: SliceFormat | undefined): SliceFormat {
 }
 
 /** 渲染单个切片（按 seed 重排 + 单切片预算封顶），供单读与批量读共用。 */
-async function renderSingleSlice(context: SliceContext, summary: SliceSummary, seed: number, includeFullFileIfSmall: boolean, requested: SliceFormat | undefined): Promise<SliceResult> {
+async function renderSingleSlice(
+  context: SliceContext,
+  summary: SliceSummary,
+  seed: number,
+  includeFullFileIfSmall: boolean,
+  requested: SliceFormat | undefined,
+): Promise<SliceResultWithRules> {
   const { state, planFiles, cache } = context;
   const asked = assertSliceFormat(requested);
   const format: SliceFormat = asked === "diff_ast" ? summary.format : asked;
@@ -1239,6 +1376,12 @@ async function renderSingleSlice(context: SliceContext, summary: SliceSummary, s
   };
 }
 
+/** 为渲染完成的切片附带相交规则组（仅实际返回了条目的文件参与；无相交规则时不加字段）。 */
+function attachSliceRuleGroups(context: SliceContext, slice: SliceResultWithRules): SliceResultWithRules {
+  const ruleGroups = collectSliceRuleGroups(context.plan, slice.items.map((item) => item.fileRef));
+  return ruleGroups.length > 0 ? { ...slice, ruleGroups } : slice;
+}
+
 function sumSliceTokens(items: readonly SliceItem[]): number {
   return items.reduce((sum, item) => sum + item.blocks.reduce((inner, block) => inner + estimateTokens(block.content), 0), 0);
 }
@@ -1252,7 +1395,7 @@ function assertNoSliceIdConflict(params: ReadSliceParams): void {
  * `format` 缺省为切片原生格式；显式 "skeleton" / "full" 在各 part 的行范围内覆盖渲染。
  * 单切片路径与批量路径（sliceIds）互斥：同时提供报错。
  */
-export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
+export async function readSlice(params: ReadSliceParams): Promise<SliceResultWithRules> {
   if (!params || typeof params !== "object") throw new Error("readSlice 入参不能为空");
   const reviewId = assertValidReviewId(params.reviewId);
   assertNoSliceIdConflict(params);
@@ -1262,7 +1405,7 @@ export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
   const context = loadSliceContext(reviewId);
   const summary = resolveRequestedSlice(context.state, params.sliceId);
   const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
-  return renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format);
+  return attachSliceRuleGroups(context, await renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format));
 }
 
 /**
@@ -1270,7 +1413,7 @@ export async function readSlice(params: ReadSliceParams): Promise<SliceResult> {
  * 再在拼接后的总输出上施加 `maxTokens` 预算保护（缺省 defaultBatchSliceBudget），超出部分按顺序截断 / 省略并标记 truncated，
  * 避免一次返回体过大重新触发宿主截断。任一 sliceId 不存在时整体报错，不输出半份结果。
  */
-export async function readSlices(params: ReadSliceParams): Promise<BatchSliceResult> {
+export async function readSlices(params: ReadSliceParams): Promise<BatchSliceResultWithRules> {
   if (!params || typeof params !== "object") throw new Error("readSlices 入参不能为空");
   const reviewId = assertValidReviewId(params.reviewId);
   assertNoSliceIdConflict(params);
@@ -1291,8 +1434,10 @@ export async function readSlices(params: ReadSliceParams): Promise<BatchSliceRes
   const seed = assertShuffleSeed(params.shuffleSeed ?? deriveShuffleSeeds(reviewId, 1)[0]);
   const sliceIds = [...new Set(ids as string[])];
   const summaries = sliceIds.map((sliceId) => resolveRequestedSlice(context.state, sliceId));
-  const slices: SliceResult[] = [];
-  for (const summary of summaries) slices.push(await renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format));
+  const slices: SliceResultWithRules[] = [];
+  for (const summary of summaries) {
+    slices.push(attachSliceRuleGroups(context, await renderSingleSlice(context, summary, seed, includeFullFileIfSmall, params.format)));
+  }
   const uncapped = slices.reduce((sum, slice) => sum + slice.estimatedTokens, 0);
   if (uncapped <= maxTokens) return { reviewId, sliceIds, shuffleSeed: seed, estimatedTokens: uncapped, truncated: false, maxTokens, slices };
 
@@ -1308,6 +1453,8 @@ export async function readSlices(params: ReadSliceParams): Promise<BatchSliceRes
       items,
       estimatedTokens: sumSliceTokens(items),
       truncated: slice.truncated || items.length < slice.items.length || items.some((item) => item.truncated),
+      // 条目被总预算省略后，只按仍返回的文件重新收集规则组
+      ...(slice.ruleGroups ? { ruleGroups: collectSliceRuleGroups(context.plan, items.map((item) => item.fileRef)) } : {}),
     };
   });
   return {
