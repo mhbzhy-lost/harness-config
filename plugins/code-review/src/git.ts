@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, type Stats } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
   EMPTY_TREE_HASH,
@@ -21,8 +21,11 @@ import {
   canonicalRepoRoot,
   toPosixPath,
   type DiffHunk,
+  type ExcludedFileEntry,
+  type ExcludeReason,
   type FileChangeStatus,
   type FileRef,
+  MAX_SNAPSHOT_BYTES,
 } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -213,6 +216,162 @@ function compileGlobs(globs: readonly string[]): RegExp[] {
 
 function excludeMatches(relPath: string, regexps: readonly RegExp[]): boolean {
   return regexps.some((r) => r.test(relPath));
+}
+
+// ---------------------------------------------------------------------------
+// 排除分类（diff / audit 双模式共用）
+// ---------------------------------------------------------------------------
+
+/**
+ * 凭据/密钥类文件：任何层级命中即排除，diff / audit 双模式均不可经 includePaths 绕过。
+ * 含 `/` 的模式按 globToRegExp 语义锚定仓库根，因此目录型凭据同时给出根锚定与深匹配两条。
+ */
+export const SECRET_EXCLUDE_GLOBS: readonly string[] = [
+  ".env",
+  ".env.*",
+  "*.env",
+  "*.env.*",
+  "id_rsa*",
+  "id_dsa*",
+  "id_ecdsa*",
+  "id_ed25519*",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.keystore",
+  "*.jks",
+  "*.mobileprovision",
+  "GoogleService-Info.plist",
+  "*.ppk",
+  "*.asc",
+  "*.gpg",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  "credentials.json",
+  "service-account*.json",
+  ".aws/**",
+  ".aws",
+  ".ssh/**",
+  ".ssh",
+];
+
+/**
+ * 依赖/工具链托管目录：`target/**`、`vendor/**` 等根锚定（仅排除仓库根下同名目录，不误伤 `src/target/` 源码），
+ * 形如「双星/node_modules/双星」的模式按任意层级深匹配。双模式均不可绕过。
+ */
+export const PROVIDER_DIRECTORY_GLOBS: readonly string[] = [
+  "target/**",
+  "vendor/**",
+  "__pycache__/**",
+  ".venv/**",
+  "**/node_modules/**",
+  "**/Pods/**",
+  "**/oh_modules/**",
+  "**/.terraform/**",
+  "Pods",
+  "oh_modules",
+  ".terraform",
+  "node_modules",
+];
+
+/**
+ * 默认排除的构建产物、锁文件与生成代码：按 `default_path` 透出，可被显式 includePaths 捞回。
+ * 审计枚举与差异枚举共用同一份词表，避免两处漂移。
+ */
+export const DEFAULT_GENERATED_EXCLUDE_GLOBS: readonly string[] = [
+  "dist/",
+  "build/",
+  "out/",
+  "coverage/",
+  "venv/",
+  ".next/",
+  ".nuxt/",
+  ".turbo/",
+  ".parcel-cache/",
+  "DerivedData/",
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lockb",
+  "bun.lock",
+  "npm-shrinkwrap.json",
+  "Cargo.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "Pipfile.lock",
+  "poetry.lock",
+  "go.sum",
+  "*.min.js",
+  "bundle.min.js",
+  "*.min.css",
+  "*.map",
+  "*.pb.go",
+  "*.pb.cc",
+  "*.pb.h",
+  "*.pb.swift",
+  "*.pb.dart",
+  "*_generated.go",
+  "*.generated.*",
+  "*.g.dart",
+  "*.gen.ts",
+  "*.d.ts.map",
+  "__generated__/**",
+];
+
+/** 仓库内部元数据：始终排除（不可经 includePaths 绕过），按 `default_path` 透出。 */
+const INTERNAL_EXCLUDE_GLOBS: readonly string[] = [".git/"];
+
+const SECRET_EXCLUDE_REGEXPS = compileGlobs(SECRET_EXCLUDE_GLOBS);
+const PROVIDER_DIRECTORY_REGEXPS = compileGlobs(PROVIDER_DIRECTORY_GLOBS);
+const INTERNAL_EXCLUDE_REGEXPS = compileGlobs(INTERNAL_EXCLUDE_GLOBS);
+const DEFAULT_GENERATED_REGEXPS = compileGlobs(DEFAULT_GENERATED_EXCLUDE_GLOBS);
+
+export interface ClassifyExclusionOptions {
+  userExcludeGlobs?: readonly string[];
+  includePaths?: readonly string[];
+  isBinary?: boolean;
+  byteSize?: number;
+  isUntracked?: boolean;
+}
+
+/**
+ * 单文件排除判定，优先级严格如下：
+ * 1. `secret_exclude` / `provider_directory`（双模式不可绕过，includePaths 无效）；
+ * 2. `user_exclude`（用户 excludeGlobs）；
+ * 3. `default_path`（构建产物/锁文件/生成代码；includePaths 显式包含时捞回）；
+ * 4. `snapshot_size_limit`（untracked 且 `byteSize > MAX_SNAPSHOT_BYTES`）/ `too_large`（tracked 同条件）；
+ * 5. `binary`。
+ * 返回 null 表示保留。
+ */
+export function classifyExclusion(relPath: string, opts: ClassifyExclusionOptions = {}): ExcludeReason | null {
+  const path = toPosixPath(relPath);
+  if (excludeMatches(path, SECRET_EXCLUDE_REGEXPS)) return "secret_exclude";
+  if (excludeMatches(path, PROVIDER_DIRECTORY_REGEXPS)) return "provider_directory";
+  if (excludeMatches(path, INTERNAL_EXCLUDE_REGEXPS)) return "default_path";
+  const userExcludes = compileGlobs(opts.userExcludeGlobs ?? []);
+  if (excludeMatches(path, userExcludes)) return "user_exclude";
+  const includes = (opts.includePaths ?? []).map((p) => toPosixPath(p).replace(/^\.\//, "").replace(/\/+$/, ""));
+  // 与 includeMatches（空列表=不过滤）不同：这里要求“显式包含”才可捞回
+  const explicitlyIncluded = includes.length > 0 && includeMatches(path, includes);
+  if (excludeMatches(path, DEFAULT_GENERATED_REGEXPS) && !explicitlyIncluded) return "default_path";
+  if (typeof opts.byteSize === "number" && opts.byteSize > MAX_SNAPSHOT_BYTES) return opts.isUntracked ? "snapshot_size_limit" : "too_large";
+  if (opts.isBinary) return "binary";
+  return null;
+}
+
+function makeExcluded(repo: string, path: string, reason: ExcludeReason): ExcludedFileEntry {
+  return { repo, path, reason };
+}
+
+/** tracked 文件按工作区 stat 取大小；不存在（已删除/仅提交中有）或非普通文件返回 undefined。 */
+function trackedByteSize(repo: string, relPath: string): number | undefined {
+  try {
+    const st = statSync(join(repo, relPath));
+    return st.isFile() ? st.size : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,17 +650,47 @@ function nestedRepoRoot(repo: string, relPath: string): string | undefined {
  * git submodule（`--raw` 中 mode 160000）与工作区嵌套仓标记 `isGitlink`，以目录为整体登记且不计行数，调用方绝不按普通文件读取。
  */
 export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions = {}): DiffFileEntry[] {
+  return listDiffFilesWithExclusions(repoPath, refs, opts).included;
+}
+
+export interface ListDiffWithExclusionsResult {
+  included: DiffFileEntry[];
+  excluded: ExcludedFileEntry[];
+}
+
+/**
+ * 带 `excludedFiles` 透出的差异枚举：
+ * - `secret_exclude` / `provider_directory` 对 rename 的新旧路径（`path` 与 `oldPath`）都做判定，includePaths 显式包含也不放行；
+ * - `default_path` 可被 includePaths 捞回；untracked 超过 `MAX_SNAPSHOT_BYTES` 的文件在 `statSync` 预检阶段即排除，不做整体读取；
+ * - 不在 includePaths 范围内的文件直接跳过，不计入 `excluded`。
+ */
+export function listDiffFilesWithExclusions(repoPath: string, refs: GitRefs, opts: ListOptions = {}): ListDiffWithExclusionsResult {
   const repo = canonicalRepoRoot(repoPath);
   const includes = resolveIncludePaths(repo, opts.includePaths);
-  const excludes = compileGlobs(opts.excludeGlobs ?? []);
+  const userExcludeGlobs = opts.excludeGlobs ?? [];
   const revArgs = diffRevArgs(refs);
   const nameStatus = runGit(repo, [...DIFF_COMMON_ARGS, "-z", "--name-status", ...revArgs]);
   const numstat = parseNumstatZ(runGit(repo, [...DIFF_COMMON_ARGS, "-z", "--numstat", ...revArgs]).stdout);
   const gitlinks = listGitlinkPaths(repo, revArgs);
 
   const entries: DiffFileEntry[] = [];
+  const excluded: ExcludedFileEntry[] = [];
   for (const rec of parseNameStatusZ(nameStatus.stdout)) {
-    if (!includeMatches(rec.path, includes) || excludeMatches(rec.path, excludes)) continue;
+    if (!includeMatches(rec.path, includes)) continue;
+    // 不可绕过的安全排除：rename 的旧路径同样参与判定
+    const forced = classifyExclusion(rec.path) ?? (rec.oldPath !== undefined ? classifyExclusion(rec.oldPath) : null);
+    if (forced === "secret_exclude" || forced === "provider_directory") {
+      excluded.push(makeExcluded(repo, rec.path, forced));
+      continue;
+    }
+    const isGitlinkEntry = gitlinks.has(rec.path) || (rec.oldPath !== undefined && gitlinks.has(rec.oldPath));
+    const byteSize = refs.isWorkingTree && !isGitlinkEntry ? trackedByteSize(repo, rec.path) : undefined;
+    const numstatEntry = numstat.get(rec.path);
+    const reason = classifyExclusion(rec.path, { userExcludeGlobs, includePaths: includes, byteSize, isBinary: numstatEntry?.added === null });
+    if (reason !== null) {
+      excluded.push(makeExcluded(repo, rec.path, reason));
+      continue;
+    }
     if (refs.isWorkingTree) {
       // 工作区模式会从磁盘读取该文件，必须先确认软链解析后仍在仓库内
       assertFileWithinRepo(repo, rec.path);
@@ -522,41 +711,78 @@ export function listDiffFiles(repoPath: string, refs: GitRefs, opts: ListOptions
     if (rec.oldPath !== undefined) entry.oldPath = rec.oldPath;
     entries.push(entry);
   }
-  if (refs.isWorkingTree) entries.push(...listUntrackedFiles(repo, includes, excludes));
-  return entries;
+  if (refs.isWorkingTree) {
+    const untracked = listUntrackedFiles(repo, includes, userExcludeGlobs, repo);
+    entries.push(...untracked.included);
+    excluded.push(...untracked.excluded);
+  }
+  return { included: entries, excluded };
 }
 
-function listUntrackedFiles(repo: string, includes: readonly string[], excludes: readonly RegExp[]): DiffFileEntry[] {
+function listUntrackedFiles(repo: string, includes: readonly string[], userExcludeGlobs: readonly string[], repoKey: string): { included: DiffFileEntry[]; excluded: ExcludedFileEntry[] } {
   const others = runGit(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
   const entries: DiffFileEntry[] = [];
+  const excluded: ExcludedFileEntry[] = [];
   const nestedRepos = new Set<string>();
   for (const raw of others.stdout.split("\0")) {
     if (raw === "") continue;
     const path = normalizeRepoRelPath(raw);
+    if (!includeMatches(path, includes)) continue;
+    const forced = classifyExclusion(path);
+    if (forced === "secret_exclude" || forced === "provider_directory") {
+      excluded.push(makeExcluded(repoKey, path, forced));
+      continue;
+    }
     // 未注册的嵌套仓：内部文件按整体跳过，仅以仓根登记一条 gitlink
     const nested = nestedRepoRoot(repo, path);
     if (nested !== undefined) {
-      if (!includeMatches(nested, includes) || excludeMatches(nested, excludes)) continue;
       if (nestedRepos.has(nested)) continue;
       nestedRepos.add(nested);
+      const nestedReason = classifyExclusion(nested, { userExcludeGlobs, includePaths: includes });
+      if (nestedReason !== null) {
+        if (nestedReason === "secret_exclude" || nestedReason === "provider_directory") excluded.push(makeExcluded(repoKey, nested, nestedReason));
+        continue;
+      }
       entries.push({ path: nested, status: "untracked", addedLines: 0, deletedLines: 0, isBinary: false, isGitlink: true });
       continue;
     }
-    if (!includeMatches(path, includes) || excludeMatches(path, excludes)) continue;
     const real = assertFileWithinRepo(repo, path);
     const self = lstatSelf(join(repo, path));
     if (self === undefined) continue; // 列出后已消失
+    if (self.isFile()) {
+      // 大文件预检：超过快照上限直接排除，绝不进入 readFileSync
+      const size = statSync(real).size;
+      const sizeReason = classifyExclusion(path, { byteSize: size, isUntracked: true });
+      if (sizeReason !== null) {
+        excluded.push(makeExcluded(repoKey, path, sizeReason));
+        continue;
+      }
+    }
     // 符号链接与 git 一致以链接文本为内容（目录软链不再 EISDIR、悬空软链不再 ENOENT）；FIFO 等非普通文件跳过
     if (self.isSymbolicLink()) {
+      const linkReason = classifyExclusion(path, { userExcludeGlobs, includePaths: includes });
+      if (linkReason !== null) {
+        excluded.push(makeExcluded(repoKey, path, linkReason));
+        continue;
+      }
       entries.push({ path, status: "untracked", addedLines: countLines(Buffer.from(readlinkSync(join(repo, path)), "utf8")), deletedLines: 0, isBinary: false });
       continue;
     }
     if (!self.isFile()) continue;
+    const pathReason = classifyExclusion(path, { userExcludeGlobs, includePaths: includes });
+    if (pathReason !== null) {
+      excluded.push(makeExcluded(repoKey, path, pathReason));
+      continue;
+    }
     const head = readHead(real, BINARY_SNIFF_BYTES);
     const isBinary = isBinaryBuffer(head);
-    entries.push({ path, status: "untracked", addedLines: isBinary ? 0 : countLines(readFileSync(real)), deletedLines: 0, isBinary });
+    if (isBinary) {
+      excluded.push(makeExcluded(repoKey, path, "binary"));
+      continue;
+    }
+    entries.push({ path, status: "untracked", addedLines: countLines(readFileSync(real)), deletedLines: 0, isBinary });
   }
-  return entries;
+  return { included: entries, excluded };
 }
 
 // ---------------------------------------------------------------------------
@@ -684,36 +910,8 @@ export function readFileAtRef(repoPath: string, relPath: string, ref: string | n
 // 审计枚举、上下文文件与 git 历史
 // ---------------------------------------------------------------------------
 
-/** 审计枚举默认排除的常见构建产物与锁文件（用户 excludeGlobs 追加在其后）。 */
-export const DEFAULT_AUDIT_EXCLUDE_GLOBS: readonly string[] = [
-  ".git/",
-  "node_modules/",
-  "dist/",
-  "build/",
-  "out/",
-  "coverage/",
-  "__pycache__/",
-  ".venv/",
-  "venv/",
-  "target/",
-  ".next/",
-  ".nuxt/",
-  ".turbo/",
-  "package-lock.json",
-  "yarn.lock",
-  "pnpm-lock.yaml",
-  "bun.lockb",
-  "npm-shrinkwrap.json",
-  "Cargo.lock",
-  "composer.lock",
-  "Gemfile.lock",
-  "Pipfile.lock",
-  "poetry.lock",
-  "go.sum",
-  "*.min.js",
-  "*.min.css",
-  "*.map",
-];
+/** 兼容别名：审计枚举的默认排除词表与差异枚举共用同一份，避免漂移。 */
+export const DEFAULT_AUDIT_EXCLUDE_GLOBS: readonly string[] = DEFAULT_GENERATED_EXCLUDE_GLOBS;
 
 export interface AuditFileEntry {
   /** 相对仓库根的 POSIX 路径。 */
@@ -755,12 +953,26 @@ function listWalkCandidates(repo: string): string[] {
  * 工作区已删除的 tracked 文件与软链本身也跳过；git submodule 与未注册嵌套仓以 `isGitlink` 整体登记（不展开内部文件）。
  */
 export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditFileEntry[] {
+  return listAuditFilesWithExclusions(repoPath, opts).included;
+}
+
+export interface ListAuditWithExclusionsResult {
+  included: AuditFileEntry[];
+  excluded: ExcludedFileEntry[];
+}
+
+/**
+ * 带 `excludedFiles` 透出的审计枚举：`secret_exclude` / `provider_directory` 无条件排除（includePaths 请求也不放行），
+ * `default_path` 可被显式 includePaths 捞回；不在 includePaths 范围内的文件不计入 `excluded`。
+ */
+export function listAuditFilesWithExclusions(repoPath: string, opts: ListOptions = {}): ListAuditWithExclusionsResult {
   const repo = canonicalRepoRoot(repoPath);
   const includes = resolveIncludePaths(repo, opts.includePaths);
-  const excludes = compileGlobs([...DEFAULT_AUDIT_EXCLUDE_GLOBS, ...(opts.excludeGlobs ?? [])]);
+  const userExcludeGlobs = opts.excludeGlobs ?? [];
   const candidates = listGitCandidates(repo) ?? listWalkCandidates(repo);
   const seen = new Set<string>();
   const entries: AuditFileEntry[] = [];
+  const excluded: ExcludedFileEntry[] = [];
   for (const raw of candidates) {
     if (raw === "") continue;
     let path: string;
@@ -769,12 +981,19 @@ export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditF
     } catch {
       continue;
     }
-    if (!includeMatches(path, includes) || excludeMatches(path, excludes)) continue;
+    if (!includeMatches(path, includes)) continue;
+    const forced = classifyExclusion(path);
+    if (forced === "secret_exclude" || forced === "provider_directory") {
+      excluded.push(makeExcluded(repo, path, forced));
+      continue;
+    }
     // 未注册嵌套仓：内部文件按整体跳过，仅以仓根登记一条 gitlink
     const nested = nestedRepoRoot(repo, path);
     if (nested !== undefined) {
       if (seen.has(nested)) continue;
       seen.add(nested);
+      const nestedReason = classifyExclusion(nested, { userExcludeGlobs, includePaths: includes });
+      if (nestedReason !== null) continue;
       entries.push({ path: nested, isBinary: false, isGitlink: true });
       continue;
     }
@@ -799,10 +1018,16 @@ export function listAuditFiles(repoPath: string, opts: ListOptions = {}): AuditF
     }
     if (!stat.isFile() || seen.has(real)) continue;
     seen.add(real);
+    const reason = classifyExclusion(path, { userExcludeGlobs, includePaths: includes });
+    if (reason !== null) {
+      excluded.push(makeExcluded(repo, path, reason));
+      continue;
+    }
     entries.push({ path, isBinary: isBinaryBuffer(readHead(real, BINARY_SNIFF_BYTES)) });
   }
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return entries;
+  excluded.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { included: entries, excluded };
 }
 
 /** 各仓库根目录下的项目约束文件（按此顺序），不存在或软链逃逸的跳过。 */
