@@ -374,6 +374,14 @@ function trackedByteSize(repo: string, relPath: string): number | undefined {
   }
 }
 
+/** committed 模式：tracked 文件按 `git cat-file -s <rev>:./path` 取 blob 字节大小；路径在该提交中不存在或非 blob 返回 undefined。 */
+function blobByteSize(repo: string, relPath: string, ref: string): number | undefined {
+  const r = runGitRaw(repo, ["cat-file", "-s", "--end-of-options", `${ref}:./${normalizeRepoRelPath(relPath)}`], { allowExitCodes: [0, 128] });
+  if (r.exitCode !== 0) return undefined;
+  const size = Number.parseInt(r.stdout.toString("utf8").trim(), 10);
+  return Number.isSafeInteger(size) && size >= 0 ? size : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Git 引用解析
 // ---------------------------------------------------------------------------
@@ -661,7 +669,7 @@ export interface ListDiffWithExclusionsResult {
 /**
  * 带 `excludedFiles` 透出的差异枚举：
  * - `secret_exclude` / `provider_directory` 对 rename 的新旧路径（`path` 与 `oldPath`）都做判定，includePaths 显式包含也不放行；
- * - `default_path` 可被 includePaths 捞回；untracked 超过 `MAX_SNAPSHOT_BYTES` 的文件在 `statSync` 预检阶段即排除，不做整体读取；
+ * - `default_path` 可被 includePaths 捞回；untracked（`statSync`）与 committed 的 tracked blob（`cat-file -s`）超过 `MAX_SNAPSHOT_BYTES` 即预检排除，不做整体读取；
  * - 不在 includePaths 范围内的文件直接跳过，不计入 `excluded`。
  */
 export function listDiffFilesWithExclusions(repoPath: string, refs: GitRefs, opts: ListOptions = {}): ListDiffWithExclusionsResult {
@@ -677,14 +685,19 @@ export function listDiffFilesWithExclusions(repoPath: string, refs: GitRefs, opt
   const excluded: ExcludedFileEntry[] = [];
   for (const rec of parseNameStatusZ(nameStatus.stdout)) {
     if (!includeMatches(rec.path, includes)) continue;
-    // 不可绕过的安全排除：rename 的旧路径同样参与判定
-    const forced = classifyExclusion(rec.path) ?? (rec.oldPath !== undefined ? classifyExclusion(rec.oldPath) : null);
-    if (forced === "secret_exclude" || forced === "provider_directory") {
+    // 不可绕过的安全排除：rename 的新旧路径分别独立判定，任一命中即排除（旧路径的 secret 不得被新路径的 default_path 掩盖）
+    const forcedReason = (path: string): "secret_exclude" | "provider_directory" | null => {
+      const reason = classifyExclusion(path);
+      return reason === "secret_exclude" || reason === "provider_directory" ? reason : null;
+    };
+    const forced = [rec.path, ...(rec.oldPath !== undefined ? [rec.oldPath] : [])].map(forcedReason).find((reason) => reason !== null);
+    if (forced !== undefined) {
       excluded.push(makeExcluded(repo, rec.path, forced));
       continue;
     }
     const isGitlinkEntry = gitlinks.has(rec.path) || (rec.oldPath !== undefined && gitlinks.has(rec.oldPath));
-    const byteSize = refs.isWorkingTree && !isGitlinkEntry ? trackedByteSize(repo, rec.path) : undefined;
+    // committed 模式对 tracked 文件先经对象库预检字节大小，超过快照上限直接排除，不再进入 loadFileContents 触发 ENOBUFS
+    const byteSize = isGitlinkEntry ? undefined : refs.isWorkingTree ? trackedByteSize(repo, rec.path) : blobByteSize(repo, rec.path, refs.headCommit);
     const numstatEntry = numstat.get(rec.path);
     const reason = classifyExclusion(rec.path, { userExcludeGlobs, includePaths: includes, byteSize, isBinary: numstatEntry?.added === null });
     if (reason !== null) {
@@ -746,7 +759,14 @@ function listUntrackedFiles(repo: string, includes: readonly string[], userExclu
       entries.push({ path: nested, status: "untracked", addedLines: 0, deletedLines: 0, isBinary: false, isGitlink: true });
       continue;
     }
-    const real = assertFileWithinRepo(repo, path);
+    // 指向仓外的软链与 audit 路径对齐：静默跳过，不让整个 diff inventory 崩溃
+    let real: string;
+    try {
+      real = assertFileWithinRepo(repo, path);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("越界")) continue;
+      throw error;
+    }
     const self = lstatSelf(join(repo, path));
     if (self === undefined) continue; // 列出后已消失
     if (self.isFile()) {

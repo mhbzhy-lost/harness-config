@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, test } from "node:test";
 
 import type { RuleGroup } from "../src/types.ts";
-import { expandBraceGlob, matchRuleGlob, resolveRulesForFiles } from "../src/rules.ts";
+import { expandBraceGlob, matchRuleGlob, resolveRulesForFiles, MAX_BRACE_EXPANSIONS } from "../src/rules.ts";
 
 const tempDirs: string[] = [];
 function makeRepo(extra: string[] = []): string {
@@ -270,6 +270,42 @@ test("聚类：同规则文件聚合、files 封顶 maxFilesPerGroup、确定性
   assert.ok(small.ruleGroups[0].id);
 });
 
+test("expandBraceGlob：串联/嵌套花括号展开受 MAX_BRACE_EXPANSIONS 硬上限约束，不会指数爆炸", () => {
+  assert.equal(MAX_BRACE_EXPANSIONS, 64);
+  assert.deepEqual(expandBraceGlob("src.{a,b{c,d}}"), ["src.a", "src.bc", "src.bd"]);
+  // 2^14 = 16384 种组合，只保留前 64 个且迅速返回
+  const t0 = Date.now();
+  const exploded = expandBraceGlob("{a,b}".repeat(14));
+  assert.ok(Date.now() - t0 < 2000, "展开应被硬上限及时截停");
+  assert.equal(exploded.length, MAX_BRACE_EXPANSIONS);
+  assert.equal(new Set(exploded).size, MAX_BRACE_EXPANSIONS);
+  assert.ok(exploded.every((p) => /^[ab]{14}$/.test(p)));
+  assert.equal(expandBraceGlob("plain/*.ts").length, 1);
+});
+
+test("安全边界：project 层候选规则文件为指向仓外的软链时拒绝读取并记 warnings", () => {
+  const repo = makeRepo([".code-review", ".opencodereview"]);
+  const outside = makeRepo();
+  writeFileSync(join(outside, "rules.json"), JSON.stringify({ rules: [{ pattern: "**/*.ts", rule: "PWNED-OUTSIDE-PROJECT" }] }));
+  symlinkSync(join(outside, "rules.json"), join(repo, ".code-review", "rules.json"));
+  symlinkSync(join(outside, "rules.json"), join(repo, ".opencodereview", "rule.json"));
+
+  const result = resolveRulesForFiles([{ repo, path: "a.ts" }], { repoPath: repo });
+  assert.equal(groupFor(result, "a.ts").source, "system", "越界 project 规则不得生效");
+  assert.ok(!result.ruleGroups.some((g) => g.text.includes("PWNED-OUTSIDE-PROJECT")), "不得泄露仓外规则内容");
+  assert.equal(result.warnings.length, 2, JSON.stringify(result.warnings));
+  for (const w of result.warnings) assert.match(w, /越界/);
+  assert.ok(!result.warnings.join("\n").includes("PWNED-OUTSIDE-PROJECT"));
+
+  // 落在 relatedRepos 内的 project 规则允许读取
+  const related = makeRepo([".code-review"]);
+  symlinkSync(join(outside, "rules.json"), join(related, ".code-review", "rules.json"));
+  const ok = resolveRulesForFiles([{ repo: related, path: "a.ts" }], { repoPath: related, relatedRepos: [outside] });
+  assert.deepEqual(ok.warnings, []);
+  assert.equal(groupFor(ok, "a.ts").source, "project");
+  assert.equal(groupFor(ok, "a.ts").text, "PWNED-OUTSIDE-PROJECT");
+});
+
 test("预算截断：超 maxTotalRuleChars 时按 fileCount DESC 截断最低优先组并标 truncated/originalChars", () => {
   const repo = makeRepo();
   const mk = (n: number, ext: string) => Array.from({ length: n }, (_, i) => ({ repo, path: `p${i}.${ext}` }));
@@ -303,4 +339,33 @@ test("预算截断：超 maxTotalRuleChars 时按 fileCount DESC 截断最低优
   assert.ok(many.ruleGroups.reduce((s, g) => s + g.charCount, 0) <= 16000);
   assert.ok(many.ruleGroups.some((g) => g.truncated));
   assert.ok(many.ruleGroups[0].fileCount === 3 && !many.ruleGroups[0].truncated);
+});
+
+test("预算截断顺序：sourcePriority ASC 优先保留用户规则（custom > project > global > system），显示顺序不变", () => {
+  const repo = makeRepo([".code-review"]);
+  const customPath = join(repo, "custom.json");
+  const customText = "C".repeat(4900);
+  writeFileSync(customPath, JSON.stringify({ rules: [{ pattern: "**/*.java", rule: customText }] }));
+  writeFileSync(join(repo, ".code-review", "rules.json"), JSON.stringify({ rules: [{ pattern: "**/*.py", rule: "P".repeat(3000) }] }));
+  const mk = (n: number, ext: string) => Array.from({ length: n }, (_, i) => ({ repo, path: `p${i}.${ext}` }));
+  const result = resolveRulesForFiles([...mk(4, "ts"), ...mk(1, "py"), ...mk(1, "java")], {
+    repoPath: repo,
+    ruleConfigPath: customPath,
+    maxTotalRuleChars: 4900 + 3000 + 100,
+  });
+  const by = (ext: string) => groupFor(result, `p0.${ext}`);
+  // custom 全量保留，project 全量保留，system(ts) 只拿到剩余 100 字符
+  assert.equal(by("java").source, "custom");
+  assert.equal(by("java").truncated, undefined);
+  assert.equal(by("java").text, customText);
+  assert.equal(by("py").source, "project");
+  assert.equal(by("py").truncated, undefined);
+  assert.equal(by("py").text.length, 3000);
+  assert.equal(by("ts").truncated, true);
+  assert.equal(by("ts").text.length, 100);
+  assert.equal(result.ruleGroups.reduce((s, g) => s + g.charCount, 0), 8000);
+  // 显示顺序仍为 fileCount DESC：ts 组排首位
+  assert.equal(result.ruleGroups[0].id, by("ts").id);
+  assert.equal(result.ruleGroups[0].fileCount, 4);
+  for (const g of result.ruleGroups) assert.equal(g.charCount, g.text.length);
 });

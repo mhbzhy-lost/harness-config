@@ -76,10 +76,20 @@ function splitTopLevel(body: string): string[] {
   return parts.every((p) => p.trim() !== "") ? parts : [body];
 }
 
-/** 展开花括号备选（支持嵌套，如 `src.{a,b{c,d}}` 展开为 3 个模式）；无花括号原样返回，结果去重且保持顺序。 */
+/** 单个模式允许展开出的结果数硬上限：防止 `{a,b}` 串联/嵌套导致指数爆炸挂死 inventory。 */
+export const MAX_BRACE_EXPANSIONS = 64;
+
+/** 展开花括号备选（支持嵌套，如 `src.{a,b{c,d}}` 展开为 3 个模式）；无花括号原样返回，结果去重且保持顺序；总数不超过 MAX_BRACE_EXPANSIONS。 */
 export function expandBraceGlob(pattern: string): string[] {
+  return expandBraceGlobWithin(pattern, { left: MAX_BRACE_EXPANSIONS });
+}
+
+function expandBraceGlobWithin(pattern: string, budget: { left: number }): string[] {
   const open = pattern.indexOf("{");
-  if (open < 0) return [pattern];
+  if (open < 0) {
+    budget.left -= 1;
+    return budget.left < 0 ? [] : [pattern];
+  }
   let depth = 0;
   let close = -1;
   for (let i = open; i < pattern.length; i++) {
@@ -89,12 +99,18 @@ export function expandBraceGlob(pattern: string): string[] {
       break;
     }
   }
-  if (close < 0) return [pattern];
+  if (close < 0) {
+    budget.left -= 1;
+    return budget.left < 0 ? [] : [pattern];
+  }
   const head = pattern.slice(0, open);
   const tail = pattern.slice(close + 1);
   const out: string[] = [];
   for (const alt of splitTopLevel(pattern.slice(open + 1, close))) {
-    for (const expanded of expandBraceGlob(`${head}${alt}${tail}`)) if (!out.includes(expanded)) out.push(expanded);
+    const expanded = expandBraceGlobWithin(`${head}${alt}${tail}`, budget);
+    // 子调用已按剩余预算截停：逐项并入后只在备选之间检查预算，避免预算耗尽时把已展开的结果整体丢弃
+    for (const item of expanded) if (!out.includes(item)) out.push(item);
+    if (budget.left < 0) break;
   }
   return out;
 }
@@ -367,16 +383,27 @@ function loadOptionalLayer(
   candidates: readonly string[],
   maxLayerChars: number,
   warnings: string[],
+  allowedRoots?: readonly string[],
 ): UserRuleLayer | null {
-  const found = candidates.find(isFile);
-  if (found === undefined) return null;
-  try {
-    const real = realpathSync(found);
-    return { source, entries: parseLayerFile(real, maxLayerChars) };
-  } catch (error) {
-    warnings.push(`${source} 规则 ${basename(found)} 无法解析，已忽略该层: ${(error as Error).message}`);
-    return null;
+  for (const candidate of candidates) {
+    if (!isFile(candidate)) continue;
+    // project 层候选来自仓库内约定位置：读取前必须确认解析软链后仍在仓库边界内，越界一律拒绝并告警
+    if (allowedRoots !== undefined) {
+      try {
+        assertPathWithinAllowedRoots(candidate, allowedRoots);
+      } catch (error) {
+        warnings.push(`${source} 规则 ${basename(candidate)} 越界，已拒绝读取并忽略该文件: ${(error as Error).message}`);
+        continue;
+      }
+    }
+    try {
+      return { source, entries: parseLayerFile(realpathSync(candidate), maxLayerChars) };
+    } catch (error) {
+      warnings.push(`${source} 规则 ${basename(candidate)} 无法解析，已忽略该层: ${(error as Error).message}`);
+      return null;
+    }
   }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +446,7 @@ export function resolveRulesForFiles(files: readonly RuleTargetFile[], opts: Res
   const book = loadSystemRulebook();
   const layers: (UserRuleLayer | null)[] = [
     loadCustomLayer(opts, maxLayerChars),
-    loadOptionalLayer("project", projectRuleCandidates(opts.repoPath), maxLayerChars, warnings),
+    loadOptionalLayer("project", projectRuleCandidates(opts.repoPath), maxLayerChars, warnings, [opts.repoPath, ...(opts.relatedRepos ?? [])]),
     loadOptionalLayer("global", [globalRulePath(opts)], maxLayerChars, warnings),
   ];
 
@@ -453,18 +480,26 @@ export function resolveRulesForFiles(files: readonly RuleTargetFile[], opts: Res
   const ruleGroups: RuleGroup[] = [];
   const fileToRuleGroupId: Record<string, string> = {};
   let used = 0;
+  const draftsById = new Map<string, (typeof ordered)[number]>();
   ordered.forEach((d, index) => {
-    const id = `rule-${index + 1}`;
+    draftsById.set(`rule-${index + 1}`, d);
+  });
+  // 预算分配顺序：sourcePriority ASC（custom > project > global > system）优先保留用户规则，同层内 fileCount DESC、id ASC；
+  // 预算耗尽或放不下的组被截断
+  const budgetOrder = [...draftsById.entries()].sort(
+    ([idA, a], [idB, b]) => SOURCE_PRIORITY[a.source] - SOURCE_PRIORITY[b.source] || b.files.length - a.files.length || idA.localeCompare(idB, "en"),
+  );
+  const resolvedById = new Map<string, RuleGroup>();
+  for (const [id, d] of budgetOrder) {
     const originalChars = d.text.length;
     let text = d.text;
     let truncated = false;
-    // 预算已耗尽或本组放不下：截断低优先组（顺序即 fileCount DESC → sourcePriority ASC → pattern ASC）
     if (used >= maxTotal || used + originalChars > maxTotal) {
       text = text.slice(0, Math.max(0, maxTotal - used));
       truncated = originalChars > 0;
     }
     used += text.length;
-    ruleGroups.push({
+    resolvedById.set(id, {
       id,
       source: d.source,
       pattern: d.pattern,
@@ -475,8 +510,12 @@ export function resolveRulesForFiles(files: readonly RuleTargetFile[], opts: Res
       charCount: text.length,
       ...(truncated ? { truncated: true, originalChars } : {}),
     });
+  }
+  // 输出仍按 fileCount DESC → sourcePriority ASC → pattern ASC 的展示顺序
+  for (const [id, d] of draftsById) {
+    ruleGroups.push(resolvedById.get(id)!);
     for (const f of d.files) fileToRuleGroupId[f] = id;
-  });
+  }
   return { ruleGroups, fileToRuleGroupId, warnings };
 }
 

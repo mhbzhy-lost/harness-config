@@ -771,7 +771,8 @@ function renderRuleGroupsMarkdown(ruleGroups: readonly RuleGroup[] | undefined, 
     if (group.truncated) {
       lines.push(`- truncated: true（原文 ${group.originalChars ?? group.charCount} 字符，本次仅投递前 ${group.charCount} 字符）`);
     }
-    lines.push("", "```text", ...group.text.split("\n"), "```", "");
+    const fence = fenceFor(group.text);
+    lines.push("", `${fence}text`, ...group.text.split("\n"), fence, "");
   }
   return lines;
 }

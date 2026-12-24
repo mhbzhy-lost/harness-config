@@ -1479,6 +1479,7 @@ function validateVoteInput(input: RecordVoteInput, defaultVoterId?: string): Nor
   if (!VOTE_LENSES.includes(input.lens)) throw new Error(`lens 非法: ${String(input.lens)}（仅允许 ${VOTE_LENSES.join(" / ")}）`);
   if (!VOTE_VERDICTS.includes(input.verdict)) throw new Error(`verdict 非法: ${String(input.verdict)}（仅允许 ${VOTE_VERDICTS.join(" / ")}）`);
   const rationale = assertNonEmptyString(input.rationale, "rationale");
+  if (!input.decisiveLocation || typeof input.decisiveLocation !== "object") throw new Error("decisiveLocation 不能为空");
   if (input.decisiveLocation.existingCode !== undefined) {
     const existingCode = input.decisiveLocation.existingCode;
     if (typeof existingCode !== "string") throw new Error("decisiveLocation.existingCode 必须是字符串");
@@ -1487,7 +1488,6 @@ function validateVoteInput(input: RecordVoteInput, defaultVoterId?: string): Nor
     }
   }
   const voterId = normalizeOptionalString(input.voterId, "voterId") ?? defaultVoterId;
-  if (!input.decisiveLocation || typeof input.decisiveLocation !== "object") throw new Error("decisiveLocation 不能为空");
   const line = input.decisiveLocation.line;
   if (!Number.isInteger(line) || (line as number) < 1) throw new Error(`decisiveLocation 行号非法: ${String(line)}（须为 >= 1 的整数）`);
   return {

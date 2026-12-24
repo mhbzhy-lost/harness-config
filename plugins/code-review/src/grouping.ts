@@ -230,7 +230,8 @@ export function buildSemanticGroups(files: readonly GroupableFile[], opts: Build
         files: members.map((m) => m.key),
         sliceIds: members.flatMap((m) => [...m.sliceIds]),
         estimatedTokens: members.reduce((s, m) => s + m.estimatedTokens, 0),
-        affinityReasons: [...uf.reasons[g.members[0]!]].sort((a, b) => REASON_PRIORITY.indexOf(a) - REASON_PRIORITY.indexOf(b)),
+        // 原因集合挂在并查集根节点上：小树并入大树后 members[0] 未必是根，须按 find 取根索引
+        affinityReasons: [...uf.reasons[uf.find(g.members[0]!)]].sort((a, b) => REASON_PRIORITY.indexOf(a) - REASON_PRIORITY.indexOf(b)),
       };
     })
     .sort((a, b) => compareText(a.files[0]!, b.files[0]!));

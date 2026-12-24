@@ -22,7 +22,7 @@ const OBJC_PREFIX =
   /^\s*(?:#(?:import|include|pragma|if|ifdef|ifndef|define|else|elif|endif|error|undef|line)\b|@import\b|@interface\b|@implementation\b|@class\b|@protocol\b|\/\/|\/\*)/;
 /** ObjC 强先验：出现即判 objc，优先于任何 MATLAB 特征。 */
 const OBJC_PRIOR =
-  /(?:\btypedef\s+NS_(?:ENUM|OPTIONS)\b|\bstatic\s+NSString\s*\*\s*const\b|\b__attribute__\s*\(\(|\bNS_ASSUME_NONNULL\b|\bFOUNDATION_EXPORT\b|@interface\b|@implementation\b|@protocol\b|#import\b|@import\b|\bIBOutlet\b|\bIBAction\b|\bNSError\s*\*\s*\w*\s*\)?|@property\b|@\w+\s*\(|"[^"\n]*"\s*@?[,\)\s;])/;
+  /(?:\btypedef\s+NS_(?:ENUM|OPTIONS)\b|\bstatic\s+NSString\s*\*\s*const\b|\b__attribute__\s*\(\(|\bNS_ASSUME_NONNULL\b|\bFOUNDATION_EXPORT\b|@interface\b|@implementation\b|@protocol\b|#import\b|@import\b|\bIBOutlet\b|\bIBAction\b|\bNSError\s*\*\s*\w*\s*\)?|@property\b|@\w+\s*\(|@"[^"\n]*"\s*@?[,\)\s;])/;
 /** MATLAB / Octave 特征：函数定义、`%` 注释、独立 `end`、Octave 裸 `#` 注释。 */
 const MATLAB_MARKER = /^\s*(?:function\b|%|end\s*$)/;
 const MATLAB_FUNCTION = /^\s*function\b/;

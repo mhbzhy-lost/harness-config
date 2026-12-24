@@ -1,7 +1,7 @@
 // Task 4：diff / audit 双模式安全排除透出（classifyExclusion 优先级 + rename oldPath + 大文件 statSync 预检）
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -130,6 +130,64 @@ test("listDiffFilesWithExclusions：rename 旧路径命中 secret 时排除并�
     assert.deepEqual(listDiffFiles(dir, refs).map((e) => e.path), r.included.map((e) => e.path));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listDiffFilesWithExclusions：rename 新路径命中 default_path 时旧路径的 secret_exclude 不得被 ?? 短路掩盖", () => {
+  const dir = makeTempRepo();
+  try {
+    mkdirSync(join(dir, "static"));
+    git(dir, ["mv", ".env.prod", "static/bundle.min.js"]);
+    const refs = resolveGitRefs(dir);
+    // 新路径是生成物（default_path），旧路径是机密文件：排除原因必须是 secret_exclude
+    const r = listDiffFilesWithExclusions(dir, refs);
+    assert.ok(!r.included.some((e) => e.path === "static/bundle.min.js"));
+    assert.equal(r.excluded.find((e) => e.path === "static/bundle.min.js")?.reason, "secret_exclude");
+    // includePaths 显式包含新路径可捞回 default_path，但绝不能捞回旧路径的机密排除
+    const r2 = listDiffFilesWithExclusions(dir, refs, { includePaths: ["static"] });
+    assert.ok(!r2.included.some((e) => e.path === "static/bundle.min.js"), JSON.stringify(r2.included));
+    assert.equal(r2.excluded.find((e) => e.path === "static/bundle.min.js")?.reason, "secret_exclude");
+    // 反向：旧路径是生成物、新路径是机密 → 同样 secret_exclude（既有行为保持）
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listDiffFilesWithExclusions：committed 模式对 tracked 超限 blob 预检对象大小并按 too_large 排除", () => {
+  const dir = makeTempRepo();
+  try {
+    writeFileSync(join(dir, "big.txt"), Buffer.alloc(MAX_SNAPSHOT_BYTES + 1, 0x61));
+    writeFileSync(join(dir, "small.txt"), "small\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-q", "-m", "big"]);
+    const refs = resolveGitRefs(dir, { base: "HEAD~1", head: "HEAD" });
+    assert.equal(refs.isWorkingTree, false);
+    const r = listDiffFilesWithExclusions(dir, refs);
+    assert.ok(r.included.some((e) => e.path === "small.txt"), JSON.stringify(r.included));
+    assert.ok(!r.included.some((e) => e.path === "big.txt"));
+    assert.equal(r.excluded.find((e) => e.path === "big.txt")?.reason, "too_large");
+    assert.ok(!r.excluded.some((e) => e.path === "small.txt"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listDiffFilesWithExclusions：指向仓外的未跟踪软链（文件/目录）被跳过，不让 inventory 崩溃", () => {
+  const dir = makeTempRepo();
+  const outside = mkdtempSync(join(tmpdir(), "cr-exclude-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.ts"), "export const token = 'leak';\n");
+    mkdirSync(join(outside, "srcdir"));
+    symlinkSync(join(outside, "secret.ts"), join(dir, "link-file.ts"));
+    symlinkSync(join(outside, "srcdir"), join(dir, "link-dir"));
+    const r = listDiffFilesWithExclusions(dir, resolveGitRefs(dir));
+    const paths = r.included.map((e) => e.path);
+    assert.ok(paths.includes("a.txt"), paths.join(","));
+    assert.ok(!paths.includes("link-file.ts") && !paths.includes("link-dir"), paths.join(","));
+    assert.ok(!r.excluded.some((e) => e.path.startsWith("link-")), JSON.stringify(r.excluded));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });
 

@@ -107,6 +107,39 @@ test("relocate：5. 重复代码（return null; 出现两次）→ ambiguous，�
   assert.equal(noneInWindow.reason, "ambiguous");
 });
 
+test("relocate：YAML/Markdown 列表项以 `- ` 开头，不剥 +/- 的原文匹配优先，不再 not_found", () => {
+  const content = ["steps:", "  - name: build", "    run: echo hi", ""].join("\n");
+  const exact = relocateLineInContent({ fileContent: content, reportedLine: 2, existingCode: "- name: build\n  run: echo hi" });
+  assert.equal(exact.ok, true);
+  assert.equal(exact.line, 2);
+  assert.equal(exact.endLine, 3);
+  assert.equal(exact.reason, "exact");
+  assert.equal(exact.relocation, undefined);
+  // 偏移后同样能在窗口内唯一命中
+  const shifted = relocateLineInContent({ fileContent: `${"# prep\n".repeat(3)}${content}`, reportedLine: 2, existingCode: "- name: build\n    run: echo hi" });
+  assert.equal(shifted.ok, true);
+  assert.equal(shifted.line, 5);
+  assert.equal(shifted.relocation?.strategy, "window");
+  // 带 diff 标记的片段仍回退到剥离 +/- 后匹配
+  const diff = relocateLineInContent({ fileContent: content, reportedLine: 1, existingCode: "+- name: build\n+    run: echo hi" });
+  assert.equal(diff.ok, true);
+  assert.equal(diff.line, 2);
+  assert.equal(diff.endLine, 3);
+});
+
+test("relocate：上报行恰好匹配 existingCode 时精确短路，不再因窗口内重复误判 ambiguous", () => {
+  const content = ["console.log(1);", "return null;", "console.log(1);", "return null;", ""].join("\n");
+  const exact = relocateLineInContent({ fileContent: content, reportedLine: 3, existingCode: "console.log(1);" });
+  assert.deepEqual(exact, { ok: true, line: 3, endLine: 3, reason: "exact" });
+  // 给出结束行时沿用
+  const exact2 = relocateLineInContent({ fileContent: content, reportedLine: 4, reportedEndLine: 4, existingCode: "  return null;  " });
+  assert.deepEqual(exact2, { ok: true, line: 4, endLine: 4, reason: "exact" });
+  // 上报行不匹配且窗口内重复 → 仍 ambiguous（不放宽）
+  const ambiguous = relocateLineInContent({ fileContent: content, reportedLine: 1, existingCode: "return null;" });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.reason, "ambiguous");
+});
+
 test("relocate：全文未命中 → not_found；无 existingCode 且越界 → out_of_range", () => {
   const missing = relocateLineInContent({ fileContent: FILE, reportedLine: 12, existingCode: "doesNotExist()" });
   assert.equal(missing.ok, false);
@@ -224,11 +257,29 @@ test("submitCandidates：existingCode / suggestionCode 超长或歧义 → 候�
   assert.match(longSuggestion.rejected[0].reason, /suggestionCode/);
   const ambiguous = await submitCandidates(reviewId, {
     passId: "pass-limits",
-    findings: [{ ...baseCandidate, file: "src/dup.ts", startLine: 2, endLine: 2, existingCode: "return null;" }],
+    // 上报行本身（第 1 行）不匹配片段，窗口内两处命中 → ambiguous；上报行精确命中时按精确短路放行
+    findings: [{ ...baseCandidate, file: "src/dup.ts", startLine: 1, endLine: 1, existingCode: "return null;" }],
   });
   assert.equal(ambiguous.rejected.length, 1);
   assert.match(ambiguous.rejected[0].reason, /ambiguous|多处/);
   assert.equal(loadLedger(reviewId).findings.length, 1);
+});
+
+test("recordVotes：decisiveLocation 为 null / 非对象时抛可读校验错误而非 TypeError", async () => {
+  const state = loadLedger(reviewId);
+  const { findingId } = state.findings[0];
+  for (const bad of [null, 42, "x"]) {
+    const r = await recordVotes(reviewId, {
+      votes: [{ findingId, lens: "IMPACT", verdict: "TRUE_POSITIVE", decisiveLocation: bad as any, rationale: "r" }],
+    });
+    assert.equal(r.recorded.length, 0);
+    assert.equal(r.rejected.length, 1);
+    assert.match(r.rejected[0].reason, /decisiveLocation 不能为空/);
+    assert.doesNotMatch(r.rejected[0].reason, /Cannot read|is not an object|undefined/);
+  }
+  const stamp = renderStamp(state);
+  assert.equal(renderStamp(loadLedger(reviewId)), stamp, "非法票不得改变台账");
+  assert.ok(loadLedger(reviewId).findings.every((f) => Object.keys(f.votes).length === 0));
 });
 
 test("recordVotes：偏移的 decisiveLocation + 唯一 existingCode 校准成功并记录 relocation", async () => {
@@ -283,7 +334,8 @@ test("recordVotes：歧义 existingCode → 拒票，votes 与 revisionStamp 不
         findingId: dupId,
         lens: "IMPACT",
         verdict: "TRUE_POSITIVE",
-        decisiveLocation: { file: dupFile, line: 2, existingCode: "return null;" },
+        // 第 1 行不匹配片段，窗口内两处 return null → ambiguous
+        decisiveLocation: { file: dupFile, line: 1, existingCode: "return null;" },
         rationale: "重复 return。",
       },
     ],

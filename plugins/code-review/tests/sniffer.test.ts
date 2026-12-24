@@ -26,6 +26,13 @@ test("sniffer: .m MATLAB 与 Octave 特征判为 matlab", () => {
   assert.equal(sniffLanguageFromContent("Fallback.m", "int main(void) { return 0; }\n"), "objc");
 });
 
+test("sniffer: MATLAB 双引号字符串不误判 objc；ObjC 字符串字面量须带前导 @", () => {
+  assert.equal(sniffLanguageFromContent("hello.m", 'function out = hello()\n  name = "world";\n  out = name;\nend\n'), "matlab");
+  assert.equal(sniffLanguageFromContent("args.m", 'function greet(greeting)\n  fprintf("%s hi there" , greeting);\nend\n'), "matlab");
+  assert.equal(sniffLanguageFromContent("cell.m", 'function c = cell()\n  c = {"a", "b"};\nend\n'), "matlab");
+  assert.equal(sniffLanguageFromContent("Dict.m", 'NSString *k = @"a";\n[d setObject:v forKey:k];\n'), "objc");
+});
+
 test("sniffer: .h ObjC 标记判为 objc", () => {
   assert.equal(sniffLanguageFromContent("A.h", "@interface Foo : NSObject\n@end\n"), "objc");
   assert.equal(sniffLanguageFromContent("B.h", "@protocol P\n@end\n"), "objc");

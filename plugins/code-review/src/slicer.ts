@@ -1379,7 +1379,14 @@ async function renderSingleSlice(
 /** 为渲染完成的切片附带相交规则组（仅实际返回了条目的文件参与；无相交规则时不加字段）。 */
 function attachSliceRuleGroups(context: SliceContext, slice: SliceResultWithRules): SliceResultWithRules {
   const ruleGroups = collectSliceRuleGroups(context.plan, slice.items.map((item) => item.fileRef));
-  return ruleGroups.length > 0 ? { ...slice, ruleGroups } : slice;
+  if (ruleGroups.length === 0) return slice;
+  // 附加的规则文本同样是模型要读的输出：计入估算 token，使批量读的预算判断覆盖规则开销
+  return { ...slice, ruleGroups, estimatedTokens: slice.estimatedTokens + ruleGroupsTokens(ruleGroups) };
+}
+
+/** 规则组的估算 token（组头 + 规则正文），口径与 renderRuleGroupsMarkdown 投递的内容一致。 */
+function ruleGroupsTokens(ruleGroups: readonly RuleGroup[]): number {
+  return estimateTokens(ruleGroups.map((g) => `### ${g.id} source: ${g.source} pattern: ${g.pattern}\n${g.text}`).join("\n\n"));
 }
 
 function sumSliceTokens(items: readonly SliceItem[]): number {
@@ -1448,20 +1455,21 @@ export async function readSlices(params: ReadSliceParams): Promise<BatchSliceRes
   const cappedSlices = slices.map((slice) => {
     const items = capped.items.slice(cursor, cursor + slice.items.length).filter((item) => item.blocks.length > 0);
     cursor += slice.items.length;
+    const ruleGroups = slice.ruleGroups ? collectSliceRuleGroups(context.plan, items.map((item) => item.fileRef)) : undefined;
     return {
       ...slice,
       items,
-      estimatedTokens: sumSliceTokens(items),
+      estimatedTokens: sumSliceTokens(items) + ruleGroupsTokens(ruleGroups ?? []),
       truncated: slice.truncated || items.length < slice.items.length || items.some((item) => item.truncated),
       // 条目被总预算省略后，只按仍返回的文件重新收集规则组
-      ...(slice.ruleGroups ? { ruleGroups: collectSliceRuleGroups(context.plan, items.map((item) => item.fileRef)) } : {}),
+      ...(ruleGroups && ruleGroups.length > 0 ? { ruleGroups } : {}),
     };
   });
   return {
     reviewId,
     sliceIds,
     shuffleSeed: seed,
-    estimatedTokens: sumSliceTokens(capped.items),
+    estimatedTokens: cappedSlices.reduce((sum, slice) => sum + slice.estimatedTokens, 0),
     truncated: true,
     maxTokens,
     slices: cappedSlices,

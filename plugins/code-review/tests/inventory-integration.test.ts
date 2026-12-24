@@ -339,6 +339,47 @@ test("server：6. 所有对象 schema additionalProperties: false；inventory / 
   assert.equal(ledger.inputSchema.properties.votes.items.properties.decisiveLocation.properties.existingCode.maxLength, 2000);
 });
 
+test("server：6c. 规则文本含 ``` 时围栏动态加长，不被逃逸", async () => {
+  const { renderSliceMarkdown } = await import("../src/server.ts");
+  const evil = { id: "rule-1", source: "custom", pattern: "**/*.ts", text: "line1\n```\nline2", charCount: 17, files: ["a.ts"], fileCount: 1 };
+  const base = { reviewId: "r", shuffleSeed: 1, format: "diff_ast", estimatedTokens: 1, truncated: false, items: [], coverageTargets: [] };
+  const md = renderSliceMarkdown({ ...base, sliceId: "s1", ruleGroups: [evil] } as any);
+  assert.ok(!md.includes("\n```text\n"), "不得硬编码三反引号围栏");
+  assert.ok(md.includes("\n````text\nline1\n```\nline2\n````\n"), md);
+  const ok = renderSliceMarkdown({ ...base, sliceId: "s1", ruleGroups: [{ ...evil, text: "plain" }] } as any);
+  assert.ok(ok.includes("\n```text\nplain\n```\n"));
+});
+
+test("slice：6d. 规则文本 token 计入 estimatedTokens；committed 超限 blob 按 too_large 排除不触发读取", () => {
+  const noRules = runCli({
+    tool: "inventory",
+    input: { repoPath: committedRepo, mode: "diff", base: "HEAD~1", head: "HEAD", maxSliceTokens: 12000, includeRules: false },
+  }, "main").data;
+  const withRules = runCli({ tool: "slice", input: { reviewId: committed.reviewId, sliceId: fooSliceId } }, "main").data;
+  const bare = runCli({ tool: "slice", input: { reviewId: noRules.reviewId, sliceId: fooSliceId } }, "main").data;
+  assert.ok(Array.isArray(withRules.ruleGroups) && withRules.ruleGroups.length >= 1);
+  assert.deepEqual(bare.ruleGroups ?? [], []);
+  assert.ok(withRules.estimatedTokens > bare.estimatedTokens, `${withRules.estimatedTokens} 应 > ${bare.estimatedTokens}`);
+  const batch = runCli({ tool: "slice", input: { reviewId: committed.reviewId, sliceIds: [fooSliceId] } }, "main").data;
+  assert.ok(batch.estimatedTokens > bare.estimatedTokens);
+});
+
+test("inventory：6e. committed review 中超过 MAX_SNAPSHOT_BYTES 的 tracked blob 以 too_large 排除", () => {
+  const dir = initRepo();
+  mkdirSync(join(dir, "src"));
+  writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "init"]);
+  writeFileSync(join(dir, "src", "huge.txt"), Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
+  writeFileSync(join(dir, "src", "b.ts"), "export const b = 2;\n");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", "big"]);
+  const r = runCli({ tool: "inventory", input: { repoPath: dir, mode: "diff", base: "HEAD~1", head: "HEAD" } }).data;
+  const paths: string[] = r.files.map((f: any) => f.fileRef.path);
+  assert.ok(paths.includes("src/b.ts") && !paths.includes("src/huge.txt"), paths.join(","));
+  assert.equal(r.excludedFiles.find((e: any) => e.path === "src/huge.txt")?.reason, "too_large");
+});
+
 test("server：6b. renderSliceMarkdown 渲染附带 ruleGroups（source / pattern / truncated）", async () => {
   const { renderSliceMarkdown, renderBatchSliceMarkdown } = await import("../src/server.ts");
   const ruleGroups = committed.ruleGroups.map((g: any) => ({ ...g, text: g.text.slice(0, 2000), charCount: 2000 }));

@@ -78,6 +78,21 @@ test("双仓 14 文件：header_source / test_source / i18n_variant / shared_sym
   assert.deepEqual(buildSemanticGroups([...files].reverse()).map((g) => g.files), groups.map((g) => g.files));
 });
 
+test("亲和原因按并查集根节点收集：小树后并入大树时 affinityReasons 不丢失", () => {
+  const files: GroupableFile[] = [
+    f("r", "src/aaa.ts"),
+    f("r", "src/bar.test.ts"),
+    f("r", "src/bar.ts"),
+    ...Array.from({ length: 9 }, (_, i) => f("r", `lone/f${i}.txt`)),
+  ];
+  const groups = buildSemanticGroups(files);
+  const g = groups.find((x) => x.files.includes("r:src/aaa.ts"));
+  assert.ok(g, JSON.stringify(groups));
+  assert.deepEqual(g.files, ["r:src/aaa.ts", "r:src/bar.test.ts", "r:src/bar.ts"]);
+  assert.deepEqual(g.affinityReasons, ["test_source", "same_directory"]);
+  assert.equal(g.estimatedTokens, 3000);
+});
+
 test("maxFilesPerGroup / maxGroupTokens 限制合并", () => {
   const files = Array.from({ length: 12 }, (_, i) => f("r", `src/f${i}.ts`));
   const groups = buildSemanticGroups(files, { maxFilesPerGroup: 4 });
