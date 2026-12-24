@@ -41,6 +41,7 @@ import type {
   SymbolInfo,
   SymbolKind,
 } from "./types.ts";
+import { isAmbiguousExtension, sniffLanguageFromContent } from "./sniffer.ts";
 import { DEFAULT_CONTEXT_LINES, DEFAULT_MAX_LINES_PER_HUNK, setupHintFor } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -340,13 +341,20 @@ const LANGUAGE_BY_BASENAME_LOWER: ReadonlyMap<string, string> = new Map(
   Object.entries(LANGUAGE_BY_BASENAME).map(([basename, language]) => [basename.toLowerCase(), language] as const),
 );
 
-/** 识别文件语言；不支持的语言返回 null（对应 `unsupported_language` 降级）。 */
-export function detectLanguage(filePath: string): string | null {
+/**
+ * 识别文件语言；不支持的语言返回 null（对应 `unsupported_language` 降级）。
+ * 传入 `contentHead` 时，对歧义后缀（`.m` / `.h`）按内容消歧：MATLAB `.m` 返回 null，`.h` 按内容分为 c / cpp / objc。
+ */
+export function detectLanguage(filePath: string, contentHead?: string): string | null {
   const normalized = filePath.replace(/\\/g, "/");
   const base = normalized.slice(normalized.lastIndexOf("/") + 1);
   const extension = extname(base).slice(1).toLowerCase();
   const byExtension = extension ? LANGUAGE_BY_EXTENSION[extension] : undefined;
-  if (byExtension) return byExtension;
+  if (byExtension) {
+    if (contentHead === undefined || !isAmbiguousExtension(filePath)) return byExtension;
+    const sniffed = sniffLanguageFromContent(filePath, contentHead);
+    return sniffed === "matlab" ? null : sniffed;
+  }
   const byBase = LANGUAGE_BY_BASENAME_LOWER.get(base.toLowerCase());
   if (byBase) return byBase;
   const pattern = BASENAME_LANGUAGE_PATTERNS.find(([regexp]) => regexp.test(base));
@@ -3001,9 +3009,6 @@ export const LANGUAGE_PROFILES: Readonly<Record<string, LanguageProfile>> = Obje
 /** 无符号规则的已开启语法（Dockerfile / asm 及 SFC 外层树）仍参与解析：仅做 hunk 语法扩展与引用过滤。 */
 const FALLBACK_PROFILE: LanguageProfile = { rules: [], wrappers: [], exported: () => false };
 
-/** ObjC 头文件指令：出现在 .h 中时升级为 objc 文法。 */
-const OBJC_DIRECTIVE = /^\s*@(?:interface|protocol|implementation|class)\b/m;
-
 // ---------------------------------------------------------------------------
 // 文本归一化与哈希
 // ---------------------------------------------------------------------------
@@ -3137,10 +3142,9 @@ function countLines(content: string): number {
 }
 
 async function prepareParse(filePath: string, content: string, loader: WasmRuntimeLoader): Promise<{ ok: true; prep: ParsePreparation } | { ok: false; status: AstRuntimeStatus }> {
-  let language = detectLanguage(filePath);
+  // 复用已加载的 content 做歧义后缀消歧（.m MATLAB → null；.h → c / cpp / objc），零额外 I/O
+  let language = detectLanguage(filePath, content);
   if (!language) return { ok: false, status: fallbackStatus("unsupported_language") };
-  // .h 按 Spec 映射为 C；但含 ObjC 指令的头文件（iOS 工程常态）按 objc 语法解析，objc 文法是 C 的超集
-  if (language === "c" && OBJC_DIRECTIVE.test(content)) language = "objc";
   if (RUNTIME_INCOMPATIBLE_LANGUAGES.has(language)) return { ok: false, status: incompatibleGrammarStatus(language) };
   const resolved = await resolveRuntime(loader);
   if (!resolved.ok) return resolved;
