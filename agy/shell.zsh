@@ -64,7 +64,7 @@ _agy_launch_with_proxy() {
     fi
 
     if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
-      echo "未检测到图形会话（WAYLAND_DISPLAY / DISPLAY 均为空），请在图形环境或合成器内运行。" >&2
+      echo "No graphical session detected (WAYLAND_DISPLAY and DISPLAY are unset). Run inside a desktop/compositor." >&2
       return 1
     fi
 
@@ -113,10 +113,27 @@ _agy_launch_with_proxy() {
   return 1
 }
 
+_agy_find_external_cmd() {
+  local name="$1"
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    whence -p "$name" 2>/dev/null || true
+  else
+    type -P "$name" 2>/dev/null || true
+  fi
+}
+
 agyui() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     _agy_launch_with_proxy "Antigravity" 'Antigravity\.app/Contents/MacOS/Antigravity' "$@"
   else
+    if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+      local ext_bin
+      ext_bin="$(_agy_find_external_cmd agyui)"
+      if [[ -n "$ext_bin" && -x "$ext_bin" ]]; then
+        "$ext_bin" "$@"
+        return $?
+      fi
+    fi
     _agy_launch_with_proxy "antigravity-app" '/opt/Antigravity/antigravity-app' "$@"
   fi
 }
