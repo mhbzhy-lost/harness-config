@@ -29,7 +29,7 @@ Qwen Code / Pi / Antigravity（AGY）个人配置与插件的多机同步仓库�
 | `qwen/QWEN.md` | 全局指令与子代理路由表，软链接为 `~/.qwen/QWEN.md`（对所有项目生效） |
 | `qwen/agents/` | subagent 定义（test-runner 只读验证与失败日志压缩，frontmatter 声明 `model: fast`；review-agent 重模型覆盖；harness-evaluator 只读 Harness 评测，`model: inherit`；antigravity 外部执行器委托 `agy acp`），逐文件软链接进 `~/.qwen/agents/` |
 | `qwen/extensions/` | 原生 Qwen extension（cliproxyapi：/cliproxyapi-login、/cliproxyapi-status + 生命周期脚本，CLIProxyAPI 多渠道 OAuth 桥接；comfyui-draw：`/draw` 生图命令，基于 Mods `hooks/register.js` 实现，需开启 `experimental.mods`），软链接进 `~/.qwen/extensions/` |
-| `skills/` | 跨项目独立 skill（superpowers 改写版：`writing-skills` / `writing-plans`），分别注入 Qwen `skills.directories`、AGY `skills.json` 与 Pi `skills` 加载 |
+| `skills/` | 跨项目独立 skill（`writing-skills` / `writing-plans` / `clean-room-refactoring`），分别注入 Qwen `skills.directories`、AGY `skills.json` 与 Pi `skills` 加载 |
 | `.agents/skills/` | 仅在本仓加载的项目级 skill：`pi-manage-provider`（安全管理 `~/.pi/agent/models.json` 与 `/dev/tty` 凭据录入）、`pi-docs`（Pi 官方文档索引，本机 `docs`/`examples`/`schemas`/`README.md` 软链由 `init-pi.sh` 自动生成且 gitignore）、`cliproxyapi-manage-models`（为走 CLIProxyAPI 的服务编写 Qwen Code 与 Pi 模型定义） |
 | `plugins/` | Agent Plugins v1 插件：deepseek-search / home-connect / pi-worker / playwright |
 | `harness-eval/` | 六大 Harness（AGY / Pi / Qwen Code / Claude Code / Codex / OpenCode）只读评测套件：零依赖 Node 脚本 + `guides/*.md` 评测规程。**私有、非技能**：严禁 `SKILL.md` / `skills/` 子目录，不注册进任何全局 skills，仅经三端 `harness-evaluator` 角色按需调用；见 `harness-eval/README.md` |
