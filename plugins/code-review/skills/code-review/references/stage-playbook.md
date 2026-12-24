@@ -26,9 +26,10 @@
 ### Stage 1 — 主 Agent 建账与分发
 
 1. 明确范围：`repoPath`、`mode`、`relatedRepos`（跨仓时）、`base` / `head` 或 `sinceReviewId`（增量复审）、`effort`（用户未指定按上表选，默认 `medium`）。
-2. 调 `code_review_inventory`，记录 `reviewId`、`baseRef`、`headCommit`、`isWorkingTree`、`slices[]`、`contextFiles[]`、`inheritedFindings?`、`recommendedStrategy`。
+2. 调 `code_review_inventory`，记录 `reviewId`、`baseRef`、`headCommit`、`isWorkingTree`、`slices[]`、`contextFiles[]`、`inheritedFindings?`、`recommendedStrategy`、`ruleGroups[]`、`excludedFiles[]` / `excludedTotal`、`recommendedGroups?`、`warnings?`。需要自定义规则时传 `ruleConfigPath`（须位于 `repoPath` / `relatedRepos` 内），不解析规则传 `includeRules: false`。
+   - **全部排除兜底**：`files: []` 且 `excludedTotal > 0` 表示所有变更均被排除（`.env` / 凭据、`node_modules` 等）。不派 Detector、不调 `render_report`，直接向用户汇报「本次变更无可审查文件」，列出 `excludedFiles[]` 的 `reason` 分布与 `warnings[]`，不得表述为「审查通过 / 无问题」。
 3. 按上文「运行时降级指引」处理 `astRuntimeStatus`。
-4. 分发：按 `recommendedStrategy.passes` × `shuffleSeeds[i]` 准备 Detector 派单。各路都拿到**全部**切片，只是阅读顺序不同（`shuffleSeed` 不同）；切片过多时也可按路分片，但所有切片的总覆盖率必须闭合。`high` / `max` 把 `signature_change` 等风险标签写进派单。
+4. 分发：按 `recommendedStrategy.passes` × `shuffleSeeds[i]` 准备 Detector 派单。各路都拿到**全部**切片，只是阅读顺序不同（`shuffleSeed` 不同）；切片过多时也可按路分片，但所有切片的总覆盖率必须闭合。`high` / `max` 把 `signature_change` 等风险标签写进派单。变更 **> 10 文件**时 inventory 返回 `recommendedGroups[]`（`header_source` / `test_source` / `i18n_variant` / `shared_symbol` / `same_directory` 语义亲和分组）：以 `groupId` 为单位并发派单，每组从其 `sliceIds[]` 起读并轮转覆盖其余分组；总覆盖率仍须闭合。
 5. 记录每路 `passId`（建议 `p{i}-<执行器>`）与 `voterId` 命名（`v{j}-<执行器>`），Detector 与 Verifier 严禁复用。
 
 ### Stage 2 — 独立只读 Detector：Recall-first 自主深挖
@@ -47,6 +48,7 @@
 - **门控**：`low` / `medium` 档且全部候选最高严重度 `<= low` → 不起 Verifier，主 Agent 逐条读 `file:line` 快核后在汇报中原样转述（保持 `unverified`）；否则另派独立验证子代理（fresh context、`voterId` 不同于所有 Detector），使用下方 **Verifier 模板**。
 - **两步查账（只读，不改变状态）**：先 `get_findings(status="unverified")` 取紧凑索引（`hasMore` 时按 `offset` / `limit` 翻页），再按需 `get_findings(findingIds=[4..6 条], includeDetails=true)` 分批取 `description` / `evidence` 等完整详情；`render_report(requireVerification: false)` 仍可用但输出更大，不作为首选。
 - 对每个 finding 独立重新核验源码后分别投三票：`REACHABILITY`（决定性位置在 `headCommit` / 快照下是否存在、是否可触发）、`IMPACT`（成立时的实际影响是否与 `severity` 相称）、`DEFENSES`（上游校验、捕获、测试、开关等既有防御是否使其不成立 → `FALSE_POSITIVE`）。
+- **不对称错误成本（P3）**：漏删一条误报只多花人工几秒钟，误杀一条真实缺陷则永远丢失。`FALSE_POSITIVE` 票（尤其 `DEFENSES`）的 `rationale` 必须给出磁盘可核验的防御代码位置或证伪路径，严禁以「看起来没问题 / 无法确认」投否决票；无法核实则投 `TRUE_POSITIVE` 并写明疑点交主 Agent 裁决。`decisiveLocation` 可附 `existingCode`（唯一片段，≤ 2000 字符）自动校准行号，因歧义被拒时加长唯一片段后重提。
 - **一次 `record_votes` 提交全部票**（全部 finding × 三透镜拼成一个 `votes[]`，顶层 `voterId`；`> 100` 条时按 100 分批）：每票 `decisiveLocation` 必须是验证者亲自核对过的 `file:line`；响应 `rejected[]` 中的票按 `reason` 修正后用同一 `record_votes` 重提（已入账的票不必重投，同 lens 重投只覆盖）。**禁止**逐条串行 `record_vote`。
 - `max` 档：对 `high` / `critical` 候选尝试运行项目自带测试或最小反证命令（只读）再投票。
 - Verifier 不新增 finding；发现的新问题写入返回，由主 Agent 决定是否追加一路 Detector（新 `passId`）。
