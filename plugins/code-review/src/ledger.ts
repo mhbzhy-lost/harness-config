@@ -69,6 +69,7 @@ import type {
   LedgerState,
   MergedFindingDetail,
   RejectedSubmission,
+  RelocationMeta,
   RenderedFinding,
   SlicePartRef,
   SnapshotFileMeta,
@@ -93,7 +94,9 @@ import {
   LEDGER_SCHEMA_VERSION,
   MAX_GET_FINDINGS_IDS,
   MAX_GET_FINDINGS_LIMIT,
+  MAX_EXISTING_CODE_CHARS,
   MAX_RECORD_VOTES,
+  MAX_SUGGESTION_CODE_CHARS,
   REVIEW_MODES,
   VERIFICATION_STATUSES,
   VOTE_LENSES,
@@ -108,6 +111,7 @@ import {
   resolveFileRef,
   severityRank,
 } from "./types.ts";
+import { normalizeCodeSnippet, relocateLineInContent, type RelocateResult } from "./relocate.ts";
 
 // ---------------------------------------------------------------------------
 // 常量与对外类型
@@ -734,14 +738,19 @@ function gitShowBlob(repo: string, gitRef: string, relativePath: string): string
 }
 
 /** 非 git 关联仓回退：经边界校验后读取磁盘文件（符号链接逃逸会被 assertPathWithinRepos 拒绝）。 */
-function countDiskFile(ref: FileRef): number | null {
+function readDiskFile(ref: FileRef): string | null {
   try {
     const real = assertPathWithinRepos(join(ref.repo, ref.path), [ref.repo]);
     if (!statSync(real).isFile()) return null;
-    return countLines(readFileSync(real, "utf8"));
+    return readFileSync(real, "utf8");
   } catch {
     return null;
   }
+}
+
+function countDiskFile(ref: FileRef): number | null {
+  const content = readDiskFile(ref);
+  return content === null ? null : countLines(content);
 }
 
 /** committed review 的 pinned 提交（关联仓取 repoHeadCommits，主仓回退 headCommit）；非 git 关联仓为 undefined。 */
@@ -758,22 +767,35 @@ function lookupLineCount(state: LedgerState, ref: FileRef): number | null {
     if (inventory && Number.isInteger(inventory.lineCount)) return inventory.lineCount;
     return countDiskFile(ref);
   }
-  if (inventory?.status === "deleted") {
-    // 已删除文件：按 baseRef 旧 blob 校验；真实 buildInventory 的纯删除条目无 oldFileRef，旧路径即当前路径
-    const oldPath = inventory.oldFileRef?.path ?? ref.path;
-    const oldContent = gitShowBlob(ref.repo, state.baseRef, oldPath);
-    if (oldContent !== null) return countLines(oldContent);
-  } else {
-    const commit = pinnedCommitOf(state, ref.repo);
-    if (commit) {
-      const content = gitShowBlob(ref.repo, commit, ref.path);
-      if (content !== null) return countLines(content);
-    }
-  }
+  const content = lookupFileContent(state, ref);
+  if (content !== null) return countLines(content);
   if (inventory && Number.isInteger(inventory.lineCount)) return inventory.lineCount;
   // committed 快照隔离：已登记 git 仓在 blob 与 inventory 均未命中时视为不可用，绝不回退工作区磁盘；
   // 仅非 git 关联仓（无 pinned 提交）回退磁盘
   return pinnedCommitOf(state, ref.repo) === undefined ? countDiskFile(ref) : null;
+}
+
+/**
+ * 解析文件完整内容（行号校准用）：working tree 取快照文件、缺失时读磁盘；committed 取 pinned 提交 blob（已删除文件取 baseRef 旧 blob）。
+ * 无法解析返回 null，调用方据此决定跳过校准或拒绝。
+ */
+function lookupFileContent(state: LedgerState, ref: FileRef): string | null {
+  if (state.isWorkingTree) {
+    const snapshot = readSnapshotFile(state.reviewId, ref);
+    if (snapshot !== null) return snapshot;
+    return readDiskFile(ref);
+  }
+  const inventory = findInventoryFile(state, ref);
+  if (inventory?.status === "deleted") {
+    return gitShowBlob(ref.repo, state.baseRef, inventory.oldFileRef?.path ?? ref.path);
+  }
+  const commit = pinnedCommitOf(state, ref.repo);
+  if (commit) {
+    const content = gitShowBlob(ref.repo, commit, ref.path);
+    if (content !== null) return content;
+  }
+  // 与 lookupLineCount 的 committed 快照隔离一致：仅非 git 关联仓回退磁盘
+  return commit === undefined ? readDiskFile(ref) : null;
 }
 
 function resolveRegisteredFileRef(state: LedgerState, input: { repo?: string; file: string }): FileRef {
@@ -1161,6 +1183,14 @@ function ingestCandidate(
     if (typeof raw[field] !== "string" || raw[field].trim() === "") return rejected(`${field} 不能为空`);
   }
   if (raw.suggestedFix !== undefined && typeof raw.suggestedFix !== "string") return rejected("suggestedFix 必须是字符串");
+  if (raw.existingCode !== undefined && typeof raw.existingCode !== "string") return rejected("existingCode 必须是字符串");
+  if (raw.suggestionCode !== undefined && typeof raw.suggestionCode !== "string") return rejected("suggestionCode 必须是字符串");
+  if (raw.existingCode !== undefined && raw.existingCode.length > MAX_EXISTING_CODE_CHARS) {
+    return rejected(`existingCode 超长: ${raw.existingCode.length} 字符（上限 ${MAX_EXISTING_CODE_CHARS}），请仅保留问题处最关键的代码行`);
+  }
+  if (raw.suggestionCode !== undefined && raw.suggestionCode.length > MAX_SUGGESTION_CODE_CHARS) {
+    return rejected(`suggestionCode 超长: ${raw.suggestionCode.length} 字符（上限 ${MAX_SUGGESTION_CODE_CHARS}），请仅保留修复后的最关键代码行`);
+  }
   if (!FINDING_SEVERITIES.includes(raw.severity)) return rejected(`severity 非法: ${String(raw.severity)}`);
   if (!Number.isInteger(raw.startLine) || (raw.startLine as number) < 1) return rejected(`startLine 非法: ${String(raw.startLine)}`);
   const startLine = raw.startLine as number;
@@ -1185,13 +1215,33 @@ function ingestCandidate(
     return rejected(`行号越界: ${startLine}-${String(endLine)} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
   }
 
+  // 确定性行号校准：给出 existingCode 且文件内容可解析时，先校准再去重；歧义 / 未命中一律拒收，绝不静默选一处
+  const existingCode = normalizeCodeSnippet(raw.existingCode).length > 0 ? (raw.existingCode as string) : undefined;
+  let relocation: RelocationMeta | undefined;
+  let resolvedStart = startLine;
+  let resolvedEnd = endLine as number;
+  if (existingCode) {
+    const content = lookupFileContent(state, ref);
+    if (content !== null) {
+      const relocated = relocateLineInContent({ fileContent: content, reportedLine: startLine, reportedEndLine: resolvedEnd, existingCode });
+      if (!relocated.ok) {
+        return rejected(
+          `existingCode 行号校准失败（${relocated.reason}）: ${startLine}-${String(endLine)} ${describeRelocationFailure(relocated.reason, canonicalFileKey(ref))}`,
+        );
+      }
+      resolvedStart = relocated.line;
+      resolvedEnd = relocated.endLine ?? resolvedEnd;
+      relocation = relocated.relocation;
+    }
+  }
+
   const category = raw.category.trim();
   const tokens = titleTokens(raw.title);
   const now = nowIso();
   let match: StoredFinding | undefined;
   let matchRule: DedupMatchRule | null = null;
   for (const existing of state.findings) {
-    matchRule = matchDuplicateRule(existing, ref, category, startLine, endLine as number, tokens, context.crossPassCandidateIds.has(existing.findingId));
+    matchRule = matchDuplicateRule(existing, ref, category, resolvedStart, resolvedEnd, tokens, context.crossPassCandidateIds.has(existing.findingId));
     if (matchRule) {
       match = existing;
       break;
@@ -1213,13 +1263,25 @@ function ingestCandidate(
       match.severity = raw.severity;
       changed = true;
     }
-    if (startLine < match.startLine || (endLine as number) > match.endLine) {
-      match.startLine = Math.min(startLine, match.startLine);
-      match.endLine = Math.max(endLine as number, match.endLine);
+    if (resolvedStart < match.startLine || resolvedEnd > match.endLine) {
+      match.startLine = Math.min(resolvedStart, match.startLine);
+      match.endLine = Math.max(resolvedEnd, match.endLine);
       changed = true;
     }
     if (!match.suggestedFix && raw.suggestedFix) {
       match.suggestedFix = raw.suggestedFix;
+      changed = true;
+    }
+    if (!match.existingCode && existingCode) {
+      match.existingCode = existingCode;
+      changed = true;
+    }
+    if (!match.suggestionCode && raw.suggestionCode) {
+      match.suggestionCode = raw.suggestionCode;
+      changed = true;
+    }
+    if (!match.relocation && relocation) {
+      match.relocation = relocation;
       changed = true;
     }
     if (changed) match.updatedAt = now;
@@ -1227,17 +1289,20 @@ function ingestCandidate(
   }
 
   const finding: StoredFinding = {
-    findingId: allocateFindingId(state, ref, category, startLine, endLine as number, raw.title),
+    findingId: allocateFindingId(state, ref, category, resolvedStart, resolvedEnd, raw.title),
     reviewId: state.reviewId,
     category,
     severity: raw.severity,
     title: raw.title.trim(),
     description: raw.description,
     ...(raw.suggestedFix ? { suggestedFix: raw.suggestedFix } : {}),
+    ...(existingCode ? { existingCode } : {}),
+    ...(raw.suggestionCode ? { suggestionCode: raw.suggestionCode } : {}),
+    ...(relocation ? { relocation } : {}),
     evidence: raw.evidence,
     fileRef: ref,
-    startLine,
-    endLine: endLine as number,
+    startLine: resolvedStart,
+    endLine: resolvedEnd,
     reportedByPasses: [context.passId],
     reviewerModels: context.reviewerModel ? [context.reviewerModel] : [],
     votes: {},
@@ -1251,6 +1316,35 @@ function ingestCandidate(
 }
 
 type RejectionRecord = { index: number; file: string; reason: string };
+
+/** 行号校准失败的可操作提示。 */
+function describeRelocationFailure(reason: RelocateResult["reason"], where: string): string {
+  switch (reason) {
+    case "ambiguous":
+      return `existingCode 在 ${where} 中多处出现，无法唯一定位；请补充前后文使片段唯一，或去掉 existingCode 仅按行号提交`;
+    case "not_found":
+      return `existingCode 在 ${where} 中未找到；请原样粘贴问题处现有代码（不含 diff 标记亦可）后重试`;
+    case "out_of_range":
+      return `行号超出 ${where} 文件范围；请核对文件与行号`;
+    default:
+      return `无法在 ${where} 中定位（${String(reason)}）`;
+  }
+}
+
+/**
+ * 投票 / 候选共用：给出 existingCode 时总是校准。content 为 null 表示文件内容不可解析，调用方自行决定跳过或拒绝。
+ */
+function relocateAgainstContent(
+  content: string,
+  where: string,
+  location: { line: number; existingCode?: string },
+): { line: number; relocation?: RelocationMeta } {
+  const existingCode = location.existingCode;
+  if (existingCode === undefined || normalizeCodeSnippet(existingCode).length === 0) return { line: location.line };
+  const result = relocateLineInContent({ fileContent: content, reportedLine: location.line, existingCode });
+  if (!result.ok) throw new Error(describeRelocationFailure(result.reason, where));
+  return result.relocation ? { line: result.line, relocation: result.relocation } : { line: result.line };
+}
 
 function recordRejections(state: LedgerState, passId: string, rejections: RejectionRecord[]): boolean {
   const now = nowIso();
@@ -1385,6 +1479,13 @@ function validateVoteInput(input: RecordVoteInput, defaultVoterId?: string): Nor
   if (!VOTE_LENSES.includes(input.lens)) throw new Error(`lens 非法: ${String(input.lens)}（仅允许 ${VOTE_LENSES.join(" / ")}）`);
   if (!VOTE_VERDICTS.includes(input.verdict)) throw new Error(`verdict 非法: ${String(input.verdict)}（仅允许 ${VOTE_VERDICTS.join(" / ")}）`);
   const rationale = assertNonEmptyString(input.rationale, "rationale");
+  if (input.decisiveLocation.existingCode !== undefined) {
+    const existingCode = input.decisiveLocation.existingCode;
+    if (typeof existingCode !== "string") throw new Error("decisiveLocation.existingCode 必须是字符串");
+    if (existingCode.length > MAX_EXISTING_CODE_CHARS) {
+      throw new Error(`decisiveLocation.existingCode 超长: ${existingCode.length} 字符（上限 ${MAX_EXISTING_CODE_CHARS}）`);
+    }
+  }
   const voterId = normalizeOptionalString(input.voterId, "voterId") ?? defaultVoterId;
   if (!input.decisiveLocation || typeof input.decisiveLocation !== "object") throw new Error("decisiveLocation 不能为空");
   const line = input.decisiveLocation.line;
@@ -1410,12 +1511,22 @@ function applyVoteToState(state: LedgerState, vote: NormalizedVote): StoredFindi
   if (line > Math.max(1, lineCount)) {
     throw new Error(`decisiveLocation 行号越界: ${line} 超出文件行数 ${lineCount}（${canonicalFileKey(ref)}）`);
   }
+  // 给出 existingCode 时总是校准（即使行号在范围内）；歧义 / 未命中直接拒票
+  let resolvedLine = line;
+  let relocation: RelocationMeta | undefined;
+  if (vote.decisiveLocation.existingCode !== undefined) {
+    const content = lookupFileContent(state, ref);
+    if (content === null) throw new Error(`无法读取 decisiveLocation 文件内容以校准 existingCode: ${canonicalFileKey(ref)}`);
+    const relocated = relocateAgainstContent(content, canonicalFileKey(ref), { line, existingCode: vote.decisiveLocation.existingCode });
+    resolvedLine = relocated.line;
+    relocation = relocated.relocation;
+  }
   finding.votes ??= {};
   const previous = finding.votes[vote.lens];
   const record: VoteRecord = {
     lens: vote.lens,
     verdict: vote.verdict,
-    decisiveLocation: { fileRef: ref, line },
+    decisiveLocation: { fileRef: ref, line: resolvedLine, ...(relocation ? { relocation } : {}) },
     rationale: vote.rationale,
     ...(vote.voterId ? { voterId: vote.voterId } : {}),
     recordedAt: nowIso(),
@@ -1630,7 +1741,13 @@ function renderFindingBlock(finding: RenderedFinding, ordinal: number): string[]
   lines.push(`- 上报 pass: ${passes}${models}`);
   lines.push(`- 描述: ${singleLine(finding.description)}`);
   lines.push(`- 证据:`, "", indentBlock(fence(finding.evidence), "  "), "");
-  if (finding.suggestedFix) lines.push(`- 建议修复:`, "", indentBlock(fence(finding.suggestedFix), "  "), "");
+  if (finding.suggestedFix || finding.suggestionCode) {
+    lines.push(`- 建议修复:`);
+    if (finding.suggestedFix) lines.push("", indentBlock(fence(finding.suggestedFix), "  "));
+    // suggestionCode 嵌套在同一列表项下（子列表项 + 缩进围栏），不插入 #### 等跳级标题
+    if (finding.suggestionCode) lines.push("", "  - 建议代码:", "", indentBlock(fence(finding.suggestionCode), "    "));
+    lines.push("");
+  }
   if (finding.totalVotes > 0) {
     lines.push(`- 投票明细:`);
     for (const lens of VOTE_LENSES) {
