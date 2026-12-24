@@ -115,6 +115,70 @@ export const DEFAULT_MAX_MATCHES_PER_FILE = 5;
 export const DEFAULT_BLAST_RADIUS_MAX_TOKENS = 8000;
 /** 影响面 omittedByFile 省略分布每个符号最多列出的文件数（其余折叠进 omittedFilesOverflowCount / omittedFilesOverflowCallers）。 */
 export const MAX_OMITTED_FILES_PER_SYMBOL = 20;
+
+/** 单文件快照读取上限（8 MiB）；`statSync` 阶段预检，超限记入 `too_large`，不触发全量读取。 */
+export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+/** 候选 finding / 投票携带的 `existingCode` 字符上限。 */
+export const MAX_EXISTING_CODE_CHARS = 2000;
+/** 候选 finding 携带的 `suggestionCode` 字符上限。 */
+export const MAX_SUGGESTION_CODE_CHARS = 4000;
+
+/** 规则来源四层，索引即优先级：custom > project > global > system。 */
+export const RULE_SOURCES = ["custom", "project", "global", "system"] as const;
+export type RuleSource = (typeof RULE_SOURCES)[number];
+
+/** 按规则聚合的文件组（inventory 摘要与 slice 按相交文件投递）。 */
+export interface RuleGroup {
+  id: string;
+  source: RuleSource;
+  pattern: string;
+  ruleFile?: string;
+  text: string;
+  files: string[];
+  fileCount: number;
+  charCount: number;
+  truncated?: boolean;
+  originalChars?: number;
+}
+
+/** 文件被排除的封闭原因词表；`secret_exclude` 与 `provider_directory` 在 diff / audit 双模式均不可绕过。 */
+export const EXCLUDE_REASONS = [
+  "user_exclude",
+  "default_path",
+  "provider_directory",
+  "secret_exclude",
+  "binary",
+  "too_large",
+  "snapshot_size_limit",
+] as const;
+export type ExcludeReason = (typeof EXCLUDE_REASONS)[number];
+
+export interface ExcludedFileEntry {
+  repo: string;
+  path: string;
+  reason: ExcludeReason;
+}
+
+/** 大变更语义亲和分组的封闭原因词表。 */
+export const AFFINITY_REASONS = ["header_source", "test_source", "i18n_variant", "shared_symbol", "same_directory"] as const;
+export type AffinityReason = (typeof AFFINITY_REASONS)[number];
+
+export interface ReviewFileGroup {
+  groupId: string;
+  files: string[];
+  sliceIds: string[];
+  estimatedTokens: number;
+  affinityReasons: AffinityReason[];
+}
+
+/** 基于 `existingCode` 的确定性行号校准结果（仅唯一命中时生效）。 */
+export interface RelocationMeta {
+  originalLine: number;
+  resolvedLine: number;
+  resolvedEndLine?: number;
+  strategy: "window" | "file_unique";
+}
+
 /** 影响面 snippet（与 Markdown 签名行）的单行字符上限：超出截断并加 …[truncated]，杜绝 minified 单行撑爆响应。 */
 export const MAX_BLAST_SNIPPET_LINE_CHARS = 500;
 /** diff 模式小变更阈值：核心源码（非测试 / 非文档 / 非二进制）变更 < SMALL_DIFF_LINES 行且 <= SMALL_DIFF_FILES 个文件时自动收缩为单路。 */
@@ -700,6 +764,10 @@ export interface InventoryParams {
   excludeGlobs?: string[];
   maxSliceTokens?: number;
   effort?: EffortLevel;
+  /** 项目级规则配置路径（须位于 [repoPath, ...relatedRepos] 根目录内）。 */
+  ruleConfigPath?: string;
+  /** 是否解析并透出 `ruleGroups`。 */
+  includeRules?: boolean;
 }
 
 export interface InventoryResult {
@@ -730,6 +798,15 @@ export interface InventoryResult {
   coreChangedLines: number;
   coreChangedFileCount: number;
   totalEstimatedTokens: number;
+  /** 规则组（按命中文件数降序，确定性排序）；仅在 includeRules 时给出。 */
+  ruleGroups?: RuleGroup[];
+  /** 被排除文件明细（确定性排序）。 */
+  excludedFiles?: ExcludedFileEntry[];
+  excludedTotal?: number;
+  /** 大变更时的语义亲和分组建议。 */
+  recommendedGroups?: ReviewFileGroup[];
+  /** 非致命告警（如规则配置解析失败）。 */
+  warnings?: string[];
 }
 
 export interface SliceBlock {
@@ -832,6 +909,11 @@ export interface CandidateFindingInput {
   description: string;
   evidence: string;
   suggestedFix?: string;
+  /** 问题处现有代码（≤ MAX_EXISTING_CODE_CHARS），用于确定性行号校准。 */
+  existingCode?: string;
+  /** 建议修复代码（≤ MAX_SUGGESTION_CODE_CHARS）。 */
+  suggestionCode?: string;
+  relocation?: RelocationMeta;
 }
 
 /** 投票的决定性位置（工具入参形态）。 */
@@ -839,11 +921,14 @@ export interface DecisiveLocationInput {
   repo?: string;
   file: string;
   line: number;
+  /** ≤ MAX_EXISTING_CODE_CHARS；给出时总是执行行号校准，失败则拒票。 */
+  existingCode?: string;
 }
 
 export interface DecisiveLocation {
   fileRef: FileRef;
   line: number;
+  relocation?: RelocationMeta;
 }
 
 export interface VoteRecord {
@@ -870,6 +955,9 @@ export interface StoredFinding {
   startLine: number;
   endLine: number;
   reportedByPasses: string[];
+  existingCode?: string;
+  suggestionCode?: string;
+  relocation?: RelocationMeta;
   reviewerModels: string[];
   /** 每个透镜至多一条（最新投票）。 */
   votes: Partial<Record<VoteLens, VoteRecord>>;
@@ -985,6 +1073,18 @@ export function runTypesSelfCheck(): void {
 
   // 常量、键与 partId
   assert.equal(EMPTY_TREE_HASH.length, 40);
+  // Task 1 新增常量：精确值、封闭词表、无重复
+  assert.equal(MAX_SNAPSHOT_BYTES, 8 * 1024 * 1024);
+  assert.equal(MAX_EXISTING_CODE_CHARS, 2000);
+  assert.equal(MAX_SUGGESTION_CODE_CHARS, 4000);
+  assert.deepEqual(RULE_SOURCES, ["custom", "project", "global", "system"]);
+  assert.deepEqual(EXCLUDE_REASONS, ["user_exclude", "default_path", "provider_directory", "secret_exclude", "binary", "too_large", "snapshot_size_limit"]);
+  assert.deepEqual(AFFINITY_REASONS, ["header_source", "test_source", "i18n_variant", "shared_symbol", "same_directory"]);
+  for (const vocab of [RULE_SOURCES, EXCLUDE_REASONS, AFFINITY_REASONS]) assert.equal(new Set(vocab).size, vocab.length);
+  for (const reason of ["secret_exclude", "provider_directory"]) assert.ok(EXCLUDE_REASONS.includes(reason as ExcludeReason));
+  // 行号校准策略为封闭二元集
+  const relocationStrategies: RelocationMeta["strategy"][] = ["window", "file_unique"];
+  assert.equal(new Set(relocationStrategies).size, 2);
   assert.equal(canonicalFileKey({ repo: "/r", path: "src/a.ts" }), "/r:src/a.ts");
   assert.equal(locationKey({ repo: "/r", path: "src/a.ts" }, 3, 9), "/r:src/a.ts:3-9");
   assert.equal(buildPartId("src/a.ts"), "src/a.ts");

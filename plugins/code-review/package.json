@@ -10,6 +10,7 @@
   },
   "scripts": {
     "setup": "bash scripts/setup.sh",
+    "test": "node --test \"tests/*.test.ts\"",
     "selfcheck": "node src/types.ts"
   },
   "dependencies": {
