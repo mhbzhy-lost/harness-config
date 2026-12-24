@@ -5,7 +5,7 @@
 #   3. 确保 ~/.gemini/config/skills.json 的 entries 含 <仓库根>/skills（保留已有条目）
 #   4. agy/rules/*.md 逐文件软链接进 ~/.gemini/config/rules/（全局规则）
 #   5. agy/agents/*.md 逐文件软链接进 ~/.gemini/config/agents/（自定义 subagent）
-#   6. 注入受管 hooks（pi-worker 会话注入 / git commit 规范守卫）到 ~/.gemini/config/hooks.json（按名幂等管理，并清理已退役受管 hook）
+#   6. 注入受管 hooks（pi-worker 会话注入 / pi-worker 最近前台对话记录 / git commit 规范守卫）到 ~/.gemini/config/hooks.json（按名幂等管理，并清理已退役受管 hook）
 #   7. agy/shell.zsh 注册 source 进 ~/.zshrc 或 ~/.bashrc（按登录 shell 自动选择，标记块，幂等；提供跨平台 agyui / agyide 代理启动器）
 set -euo pipefail
 
@@ -298,6 +298,21 @@ git_commit_fast_cmd = (
     'esac'
 )
 managed_hooks = {
+    "harness-config-pi-worker-active-session": {
+        # UserPromptSubmit：记录最近前台对话（conversationId/cwd/标题）到
+        # ~/.pi/agent/pi-worker/last-active-session.json，供 Pi Worker 监控面板免 LLM 选择会话；hook 内部 fail-open
+        "UserPromptSubmit": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"python3 {shlex.quote(pi_worker_hook_script)} --record-active-session",
+                        "timeout": 2,
+                    }
+                ],
+            }
+        ]
+    },
     "harness-config-pi-worker-session-injector": {
         "PreToolUse": [
             {

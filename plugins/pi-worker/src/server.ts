@@ -20,6 +20,7 @@ import {
 import type { TaskRecord, TaskSessionGroup, TaskStatus, WorkerTier } from "./store.ts";
 import { formatTerminalLine, readFormattedEventsDelta } from "./stream.ts";
 import type { FormattedStreamEvent } from "./stream.ts";
+import { activeSessionPath, readSuggestedSessionId } from "./active-session.ts";
 
 interface ToolDefinition {
   name: string;
@@ -236,6 +237,10 @@ const AGY_APP_TOOLS: ToolDefinition[] = [
         offset: { type: "integer", minimum: 0, description: "可选：events.jsonl 增量字节偏移" },
         tasksLimit: { type: "integer", minimum: 1, maximum: 100, description: "可选：任务列表条数上限（默认 50）" },
         maxEvents: { type: "integer", minimum: 1, maximum: 200, description: "可选：单次增量事件条数上限（默认 100）" },
+        listSessionsOnly: {
+          type: "boolean",
+          description: "可选：仅轻量返回全部活跃会话分组（groups + suggestedSessionId），不返回任务详情与事件流，供会话选择器展示",
+        },
       },
       additionalProperties: false,
     },
@@ -509,13 +514,30 @@ async function buildMonitorPayload(opts: {
   offset?: number;
   tasksLimit?: number;
   maxEvents?: number;
+  /** 仅列出全部活跃会话分组（忽略作用域过滤，不返回任务详情与事件流） */
+  listSessionsOnly?: boolean;
 }): Promise<{
   scope: { parentSessionId: string | null; parentSessionTitle: string | null; cwd: string | null };
   tasks: ReturnType<PiWorkerRunner["list"]>;
   groups: TaskSessionGroup[];
   task: Omit<TaskRecord, "recentEvents"> | null;
   stream: ReturnType<typeof readFormattedEventsDelta> | null;
+  suggestedSessionId: string | null;
 }> {
+  const suggestedSessionId = readSuggestedSessionId(activeSessionPath());
+  if (opts.listSessionsOnly) {
+    const allTasks = runner.list({ limit: opts.tasksLimit ?? 100 });
+    const groups = groupTasksByParentSession(allTasks);
+    await backfillSessionTitles(groups);
+    return {
+      scope: { parentSessionId: null, parentSessionTitle: null, cwd: null },
+      tasks: [],
+      groups,
+      task: null,
+      stream: null,
+      suggestedSessionId,
+    };
+  }
   // 会话作用域优先：同时传入 parentSessionId 与 cwd 时仅按会话过滤，
   // 避免漏掉同会话在 git worktree 等其他目录派发的任务。
   const tasks = runner.list({
@@ -564,6 +586,7 @@ async function buildMonitorPayload(opts: {
     groups,
     task: monitorTask,
     stream,
+    suggestedSessionId,
   };
 }
 
@@ -724,7 +747,8 @@ async function callTool(
       const offset = optionalNumber(args.offset, "offset");
       const tasksLimit = optionalNumber(args.tasksLimit, "tasksLimit");
       const maxEvents = optionalNumber(args.maxEvents, "maxEvents");
-      const payload = await buildMonitorPayload({ taskId, parentSessionId, parentSessionTitle, cwd, offset, tasksLimit, maxEvents });
+      const listSessionsOnly = args.listSessionsOnly === true;
+      const payload = await buildMonitorPayload({ taskId, parentSessionId, parentSessionTitle, cwd, offset, tasksLimit, maxEvents, listSessionsOnly });
       return textResult(payload, false, "ok");
     }
 

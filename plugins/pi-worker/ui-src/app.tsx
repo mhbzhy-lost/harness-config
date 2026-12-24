@@ -18,10 +18,13 @@ import {
   formatGroupLabel,
   formatSessionBadge,
   formatTaskOptionLabel,
+  initialFallbackListSessionsOnly,
   isConversationSurface,
   isSessionLocked,
+  isSuggestedGroup,
   mergeToolResultScope,
   parseToolInputScope,
+  pickAvailableGroups,
   resolvePollDelayMs,
   resolveScopeMode,
   shouldPollOnToolInput,
@@ -98,6 +101,8 @@ interface MonitorPayload {
   groups?: TaskSessionGroup[];
   task?: TaskRecord | null;
   stream?: EventsDeltaResult | null;
+  /** 服务端最近前台对话（≤30 分钟），用于会话快捷列表置顶「最近对话」 */
+  suggestedSessionId?: string | null;
 }
 
 const ToggleAuxPaneResultSchema = z.object({
@@ -597,6 +602,12 @@ function MonitorApp() {
   // 是否处于对话内侧面板：连接就绪前按 fail-closed 视为 true，禁止无作用域全量快照
   const [inConversationSurface, setInConversationSurface] = useState(true);
   const [showScrollTop, setShowScrollTop] = useState(false);
+  // 对话面未锁定时的可选会话列表（仅含带 parentSessionId 的分组）与最近前台对话提示
+  const [availableGroups, setAvailableGroups] = useState<ScopeGroupLike[]>([]);
+  const [suggestedSessionId, setSuggestedSessionId] = useState<string | null>(null);
+  // 已锁定态「切换会话」选择器（与快捷列表共用可选会话数据）
+  const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
+  const [sessionPickerLoading, setSessionPickerLoading] = useState(false);
 
   const appRef = useRef<McpApp | null>(null);
   const offsetRef = useRef(0);
@@ -723,6 +734,30 @@ function MonitorApp() {
     return poller.trigger({ forceReset });
   }, [poller]);
 
+  const applySessionList = useCallback((payload: MonitorPayload) => {
+    const list = Array.isArray(payload.groups)
+      ? payload.groups
+      : fallbackGroupTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+    setAvailableGroups(pickAvailableGroups(list, payload.suggestedSessionId));
+    setSuggestedSessionId(payload.suggestedSessionId?.trim() || null);
+  }, []);
+
+  // 轻量拉取全部活跃会话分组（listSessionsOnly：不传事件流与单任务详情，不影响当前已锁定会话的任务列表）
+  const fetchSessionList = useCallback(async () => {
+    const mcpApp = appRef.current;
+    if (!mcpApp) return;
+    try {
+      const res = await mcpApp.callServerTool({
+        name: "pi_worker_app_snapshot",
+        arguments: { listSessionsOnly: true },
+      });
+      const sc = (res as { structuredContent?: MonitorPayload } | undefined)?.structuredContent;
+      if (sc) applySessionList(sc);
+    } catch {
+      // 静默：会话列表拉取失败不阻塞面板
+    }
+  }, [applySessionList]);
+
   schedulePollRef.current = (hasMore: boolean, nextTask: TaskRecord | null, nextTasks: TaskSummary[]) => {
     clearPoll();
     // 后台标签页：暂停定时调度，恢复可见时由 visibilitychange 立即刷新一次
@@ -764,7 +799,10 @@ function MonitorApp() {
         return false;
       }
       if (!decision.acceptPayload) {
-        // 对话面尚未绑定会话：fail-closed，不展示任何其他会话任务
+        // 对话面尚未绑定会话：fail-closed，不展示任何其他会话任务/事件流，仅保留 groups 作为可选会话列表
+        if (decision.keepAsAvailableGroups) {
+          applySessionList(payload);
+        }
         initialScopeRef.current = decision.nextScope;
         setInitialScope(decision.nextScope);
         scopeModeRef.current = resolveScopeMode(decision.nextScope);
@@ -926,7 +964,7 @@ function MonitorApp() {
 
   useEffect(() => {
     if (!isConnected) return;
-    // 连接就绪：同步宿主面类型；600ms 兜底快照仅用于无所属对话的 global 视图
+    // 连接就绪：同步宿主面类型；600ms 兜底：global 视图发全量快照，对话面未锁定仅拉轻量会话列表
     syncConversationSurface();
     const convSurface = isConversationSurface(app?.getHostCapabilities());
     if (
@@ -936,7 +974,16 @@ function MonitorApp() {
     ) {
       fallbackTimerRef.current = window.setTimeout(() => {
         fallbackTimerRef.current = null;
-        if (!receivedToolEventRef.current && !currentTaskIdRef.current) {
+        if (receivedToolEventRef.current || currentTaskIdRef.current) return;
+        if (
+          initialFallbackListSessionsOnly(
+            inConversationSurfaceRef.current,
+            isSessionLocked(initialScopeRef.current),
+          )
+        ) {
+          void fetchSessionList();
+          setLoadingInitial(false);
+        } else {
           void pollSnapshot(true);
         }
       }, INITIAL_FALLBACK_MS);
@@ -945,7 +992,7 @@ function MonitorApp() {
       clearPoll();
       clearFallback();
     };
-  }, [isConnected, app, pollSnapshot, clearPoll, clearFallback, syncConversationSurface]);
+  }, [isConnected, app, pollSnapshot, fetchSessionList, clearPoll, clearFallback, syncConversationSurface]);
 
   // 后台暂停 + 恢复立即刷新：document.hidden 时停止轮询；恢复可见时归零退避计数并立即拉一次快照
   useEffect(() => {
@@ -1019,6 +1066,52 @@ function MonitorApp() {
     idleStreakRef.current = 0;
     void pollSnapshot(false);
   }, [pollSnapshot]);
+
+  // 一键锁定到所选会话（0 LLM 往返）：立即按该会话拉取快照与流式思考
+  const lockSession = useCallback((group: ScopeGroupLike) => {
+    const nextScope: MonitorScope = {
+      parentSessionId: group.parentSessionId,
+      parentSessionTitle: group.parentSessionTitle ?? null,
+      cwd: group.cwd ?? null,
+    };
+    setSessionPickerOpen(false);
+    setSessionPickerLoading(false);
+    initialScopeRef.current = nextScope;
+    setInitialScope(nextScope);
+    scopeModeRef.current = "session";
+    setScopeMode("session");
+    setSelectedGroupKey(null);
+    selectedTaskIdRef.current = null;
+    setSelectedTaskId(null);
+    currentTaskIdRef.current = null;
+    currentTaskRef.current = null;
+    setCurrentTask(null);
+    tasksRef.current = [];
+    groupsRef.current = [];
+    setTasks([]);
+    setGroups([]);
+    setEvents([]);
+    setStreamHasMore(false);
+    offsetRef.current = 0;
+    idleStreakRef.current = 0;
+    requestEpochRef.current += 1;
+    clearPoll();
+    setLoadingInitial(true);
+    void pollSnapshot(true);
+  }, [clearPoll, pollSnapshot]);
+
+  // 已锁定态「切换会话」：打开选择器并重拉轻量会话列表
+  const openSessionPicker = useCallback(async () => {
+    setSessionPickerOpen(true);
+    setSessionPickerLoading(true);
+    await fetchSessionList();
+    setSessionPickerLoading(false);
+  }, [fetchSessionList]);
+
+  const closeSessionPicker = useCallback(() => {
+    setSessionPickerOpen(false);
+    setSessionPickerLoading(false);
+  }, []);
 
   const handleCancel = useCallback(async () => {
     const mcpApp = appRef.current;
@@ -1108,6 +1201,41 @@ function MonitorApp() {
 
   const isRunning = currentTask?.status === "running";
 
+  // 未锁定对话面的「选择要绑定的会话」快捷列表（仅会话分组；suggested 置顶 / 运行中优先 / 活跃倒序）
+  const sessionChoices = useMemo(
+    () => pickAvailableGroups(availableGroups, suggestedSessionId),
+    [availableGroups, suggestedSessionId],
+  );
+
+  const renderSessionList = useCallback((busy: boolean) => (
+    <div className="session-list" role="list" aria-label="选择要绑定的会话">
+      {busy && <div className="session-list-hint">正在加载会话列表...</div>}
+      {!busy && sessionChoices.length === 0 && (
+        <div className="session-list-hint">暂无可绑定的会话（会话派发过 pi-worker 任务后会出现在这里）</div>
+      )}
+      {!busy && sessionChoices.map((grp) => (
+        <button
+          key={grp.groupKey}
+          type="button"
+          role="listitem"
+          className="session-card"
+          title={grp.parentSessionId ?? undefined}
+          onClick={() => lockSession(grp)}
+        >
+          <span className="session-card-title">
+            {isSuggestedGroup(grp, suggestedSessionId) && <span className="tag tag-recent">最近对话</span>}
+            {formatSessionBadge(grp.parentSessionId ?? "", grp.parentSessionTitle)}
+          </span>
+          <span className="session-card-meta">
+            {grp.runningCount > 0 && <span className="dot-running" aria-label="running" />}
+            <span className="mono">{shortDir(grp.cwd)}</span>
+            <span>· {grp.tasks.length} 个任务{grp.runningCount > 0 ? ` · ${grp.runningCount} 运行中` : ""}</span>
+          </span>
+        </button>
+      ))}
+    </div>
+  ), [sessionChoices, suggestedSessionId, lockSession]);
+
   // 增量时间线归约（与全量入口同名，保持 useMemo 契约）：事件为纯追加时仅归约新事件，
   // 未受影响的历史 item 保持原引用；streamReset / 窗口裁剪头部（前缀引用不匹配）时全量重建。
   const reduceTimelineItems = useCallback((nextEvents: readonly TimelineEventLike[], running: boolean): TimelineItem[] => {
@@ -1182,6 +1310,20 @@ function MonitorApp() {
 
   return (
     <div className="shell">
+      {sessionPickerOpen && (
+        <div className="picker-overlay" role="dialog" aria-modal="true" aria-label="切换会话">
+          <div className="card picker-card">
+            <div className="picker-head">
+              <span className="section-title">切换会话</span>
+              <button type="button" className="btn" onClick={closeSessionPicker}>
+                取消
+              </button>
+            </div>
+            <p className="session-pick-hint">选择另一会话后立即锁定；点「取消」返回当前会话。</p>
+            {renderSessionList(sessionPickerLoading)}
+          </div>
+        </div>
+      )}
       <header className="topbar">
         <span className="brand">Pi Worker</span>
         <select
@@ -1232,12 +1374,23 @@ function MonitorApp() {
       {showGroupBar && (
         <div className="scopebar" role="toolbar" aria-label="父会话与项目分组">
           {sessionLocked ? (
+            <>
             <span
               className="scope-pill active scope-locked"
               title={initialScope.parentSessionId ?? undefined}
             >
               🔒 当前会话 · {formatSessionBadge(initialScope.parentSessionId ?? "", initialScope.parentSessionTitle)} ({tasks.length})
             </span>
+            <button
+              type="button"
+              className="btn btn-switch"
+              title="切换要绑定的会话"
+              disabled={sessionPickerOpen}
+              onClick={() => void openSessionPicker()}
+            >
+              ⇄ 切换
+            </button>
+            </>
           ) : hasInitialScope ? (
             <>
               {initialScope.parentSessionId && (
@@ -1304,6 +1457,13 @@ function MonitorApp() {
             )}
 
             {!currentTask ? (
+              inConversationSurface && !sessionLocked && sessionChoices.length > 0 ? (
+                <div className="card session-pick-card">
+                  <div className="section-title">选择要绑定的会话</div>
+                  <p className="session-pick-hint">点击任意会话立即锁定并查看其 Pi Worker 任务实时进度（无需发送消息）。</p>
+                  {renderSessionList(false)}
+                </div>
+              ) : (
               <div className="empty">
                 {loadingInitial ? (
                   "正在加载 Pi Worker 监控数据..."
@@ -1319,6 +1479,7 @@ function MonitorApp() {
                   </>
                 )}
               </div>
+              )
             ) : (
               <>
                 <div className="card">

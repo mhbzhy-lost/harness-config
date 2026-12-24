@@ -883,3 +883,116 @@ html, body, #root {
   border-color: var(--color-border-info, rgba(9, 105, 218, 0.4));
   background: var(--color-background-info, rgba(9, 105, 218, 0.08));
 }
+
+/* 会话快捷选择列表（未绑定对话面空视图 / 已锁定态「切换会话」选择器共用） */
+.session-pick-card {
+  margin-bottom: 12px;
+}
+
+.session-pick-hint {
+  margin: 0 0 10px;
+  color: var(--color-text-secondary, #57606a);
+  font-size: 12px;
+}
+
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.session-list-hint {
+  padding: 10px 0;
+  color: var(--color-text-secondary, #57606a);
+  font-size: 12px;
+  text-align: center;
+}
+
+.session-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-primary, rgba(127, 127, 127, 0.28));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-card:hover {
+  background: var(--color-background-tertiary, rgba(127, 127, 127, 0.12));
+  border-color: var(--color-border-info, rgba(9, 105, 218, 0.4));
+}
+
+.session-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--color-text-secondary, #57606a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot-running {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-text-success, #1a7f37);
+  box-shadow: 0 0 0 3px rgba(26, 127, 55, 0.18);
+  flex-shrink: 0;
+}
+
+.tag-recent {
+  border-color: var(--color-border-info, rgba(9, 105, 218, 0.4));
+  color: var(--color-text-info, #0969da);
+  flex-shrink: 0;
+}
+
+.btn-switch {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.picker-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12% 16px 16px;
+  background: var(--color-background-scrim, rgba(0, 0, 0, 0.35));
+}
+
+.picker-card {
+  width: 100%;
+  max-width: 560px;
+  max-height: 100%;
+  overflow: auto;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}

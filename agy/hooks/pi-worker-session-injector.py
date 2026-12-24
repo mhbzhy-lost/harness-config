@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""AGY PreToolUse hook: 为 pi_worker_start 与 pi_worker_monitor 自动补全父会话上下文。
+"""AGY hook: 为 pi_worker_start 与 pi_worker_monitor 自动补全父会话上下文。
+
+另提供 `--record-active-session` 模式（供 `UserPromptSubmit` hook 调用）：读取 stdin
+JSON 的 conversationId、cwd（回退 workspacePaths[0]）与 lastUserInput（清洗截断 48 字
+作标题），原子写入 ~/.pi/agent/pi-worker/last-active-session.json（0o600 私有文件，
+可经 PI_WORKER_ACTIVE_SESSION_PATH 覆盖），供 Pi Worker 监控面板在未绑定会话时给出
+「最近对话」建议；任何异常 fail-open 返回 {}，绝不阻塞用户输入。
 
 同时兼容 Eager 直接工具调用（如 mcp_pi-worker_pi-worker_pi_worker_start）与
 Lazy 间接调用（call_mcp_tool + ServerName/ToolName/Arguments）：
@@ -35,6 +41,7 @@ _TITLE_CACHE_FAIL_TTL_SECONDS = 30.0
 _TITLE_CACHE_MAX_ENTRIES = 128
 _MONITOR_BOUND_TTL_SECONDS = 86400.0
 _MONITOR_BOUND_MAX_ENTRIES = 256
+_ACTIVE_SESSION_TITLE_MAX_CHARS = 48
 
 
 def _non_empty_str(value) -> str | None:
@@ -167,6 +174,65 @@ def _monitor_bound_path() -> Path:
     if configured:
         return Path(configured).expanduser()
     return Path.home() / ".cache" / "harness-config" / "agy-pi-worker-monitor-bound.json"
+
+
+def _active_session_path() -> Path:
+    configured = _non_empty_str(os.environ.get("PI_WORKER_ACTIVE_SESSION_PATH"))
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".pi" / "agent" / "pi-worker" / "last-active-session.json"
+
+
+def _active_session_title(payload: dict) -> str | None:
+    """lastUserInput 清洗为单行并截断到 48 字，作为最近对话标题。"""
+    raw = payload.get("lastUserInput")
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return None
+    return cleaned[:_ACTIVE_SESSION_TITLE_MAX_CHARS]
+
+
+def record_active_session(payload: dict) -> dict:
+    """记录最近前台对话到 last-active-session.json（原子写入、0o600）；失败静默返回 {}。"""
+    conv_id = _non_empty_str(payload.get("conversationId"))
+    if not conv_id:
+        return {}
+    cwd = _extract_workspace_cwd(payload)
+    target = _active_session_path()
+    record = {
+        "conversationId": conv_id,
+        "cwd": cwd,
+        "title": _active_session_title(payload),
+        "updatedAt": time.time(),
+    }
+    try:
+        if not _ensure_private_dir(target.parent):
+            return {}
+        tmp_path = target.parent / f".{target.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                f.write(json.dumps(record, ensure_ascii=False))
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return {}
+    except Exception:
+        return {}
+    return {}
 
 
 def _monitor_bound_key(conv_id: str) -> str:
@@ -439,6 +505,16 @@ def inject_pi_worker_session(payload: dict) -> dict:
 
 
 def main() -> None:
+    if "--record-active-session" in sys.argv[1:]:
+        try:
+            raw = sys.stdin.read()
+            payload = json.loads(raw) if raw.strip() else {}
+            result = record_active_session(payload) if isinstance(payload, dict) else {}
+        except Exception:
+            result = {}
+        json.dump(result, sys.stdout, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}

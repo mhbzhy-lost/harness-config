@@ -196,6 +196,8 @@ export interface ToolResultScopeDecision {
   acceptPayload: boolean;
   /** payload 无作用域但本地已锁定会话：忽略 payload 并按已锁定会话重拉 */
   preservePreviousSession: boolean;
+  /** 对话面未锁定收到空作用域 payload：其 groups 可作为「选择要绑定的会话」候选列表 */
+  keepAsAvailableGroups: boolean;
 }
 
 /**
@@ -221,18 +223,21 @@ export function mergeToolResultScope(
       },
       acceptPayload: true,
       preservePreviousSession: false,
+      keepAsAvailableGroups: false,
     };
   }
   if (prevScope.parentSessionId) {
-    return { nextScope: prevScope, acceptPayload: false, preservePreviousSession: true };
+    return { nextScope: prevScope, acceptPayload: false, preservePreviousSession: true, keepAsAvailableGroups: false };
   }
   if (inConversationSurface) {
-    return { nextScope: EMPTY_SCOPE, acceptPayload: false, preservePreviousSession: false };
+    // fail-closed：不展示任何其他会话任务/事件流，但保留 groups 作为可选会话列表
+    return { nextScope: EMPTY_SCOPE, acceptPayload: false, preservePreviousSession: false, keepAsAvailableGroups: true };
   }
   return {
     nextScope: incomingScope ?? EMPTY_SCOPE,
     acceptPayload: true,
     preservePreviousSession: false,
+    keepAsAvailableGroups: false,
   };
 }
 
@@ -256,9 +261,45 @@ export function canFetchSnapshot(mode: ScopeMode, scope: MonitorScope, inConvers
   return true;
 }
 
-/** 连接后 600ms 兜底快照仅用于 global 视图 */
-export function shouldScheduleInitialFallback(inConversationSurface: boolean): boolean {
-  return !inConversationSurface;
+/**
+ * 连接后 600ms 兜底：global 视图发一次全量快照；对话面未锁定时仅允许 listSessionsOnly 轻量会话列表。
+ * 任一 ontoolinput / ontoolresult 到达即取消。
+ */
+export function shouldScheduleInitialFallback(_inConversationSurface: boolean): boolean {
+  return true;
+}
+
+/** 兜底请求是否仅拉会话列表（对话面未锁定不得发无作用域全量快照） */
+export function initialFallbackListSessionsOnly(
+  inConversationSurface: boolean,
+  sessionLocked: boolean,
+): boolean {
+  return inConversationSurface && !sessionLocked;
+}
+
+/**
+ * 未锁定对话面的可选会话列表：仅保留带 parentSessionId 的分组，不混入未标记会话的任务；
+ * 排序：suggestedSessionId 置顶（最近对话）→ 运行中优先 → latestActivityAt 倒序。
+ */
+export function pickAvailableGroups(
+  groups: readonly ScopeGroupLike[] | null | undefined,
+  suggestedSessionId?: string | null,
+): ScopeGroupLike[] {
+  const suggested = suggestedSessionId?.trim() || null;
+  const rank = (g: ScopeGroupLike): number => (suggested && g.parentSessionId === suggested ? 0 : 1);
+  return (groups ?? [])
+    .filter((g) => Boolean(g.parentSessionId?.trim()))
+    .slice()
+    .sort((a, b) =>
+      rank(a) - rank(b)
+      || Number(b.runningCount > 0) - Number(a.runningCount > 0)
+      || (b.latestActivityAt || "").localeCompare(a.latestActivityAt || ""));
+}
+
+/** 快捷列表/切换器是否展示「最近对话」标签 */
+export function isSuggestedGroup(group: ScopeGroupLike, suggestedSessionId?: string | null): boolean {
+  const suggested = suggestedSessionId?.trim();
+  return Boolean(suggested && group.parentSessionId === suggested);
 }
 
 /** 自动聚焦：优先最新运行中任务，否则列表首个（列表已按活跃倒序） */
