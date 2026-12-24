@@ -4,7 +4,9 @@ ROOT="${HOME_CONNECT_ROOT:-${SKILL_ROOT_OVERRIDE:-$(cd "$(dirname "${BASH_SOURCE
 CONFIG="$ROOT/config/lan.env"
 ROUTE_BIN="${ROUTE_BIN:-/sbin/route}"
 IPCONFIG_BIN="${IPCONFIG_BIN:-/usr/sbin/ipconfig}"
-NC_BIN="${NC_BIN:-$(command -v nc)}"
+IP_BIN="${IP_BIN:-$(command -v ip 2>/dev/null || true)}"
+NC_BIN="${NC_BIN:-$(command -v nc 2>/dev/null || true)}"
+UNAME_S="${LAN_UNAME_S:-$(uname -s)}"
 [[ -f "$CONFIG" ]] || { echo 'home-connect LAN config is missing' >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$CONFIG"
@@ -15,23 +17,47 @@ for v in LAN_HOST LAN_CIDR LAN_WINDOWS_SSH_PORT; do [[ -n "${!v:-}" ]] || { echo
 [[ "$LAN_WINDOWS_SSH_PORT" =~ ^[0-9]+$ ]]
 chmod 600 "$CONFIG"
 
+tcp_probe() {
+  local host="$1" port="$2"
+  if [[ -n "$NC_BIN" && -x "$NC_BIN" ]]; then
+    if [[ "$UNAME_S" == Darwin ]]; then
+      "$NC_BIN" -z -G 3 "$host" "$port" >/dev/null 2>&1
+    else
+      "$NC_BIN" -z -w 3 "$host" "$port" >/dev/null 2>&1
+    fi
+    return "$?"
+  fi
+  python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3)
+s.close()
+PY
+}
+
 probe() {
   local port="$1" route_info iface local_ip
-  route_info="$($ROUTE_BIN -n get "$LAN_HOST" 2>/dev/null)" || return 1
-  iface="$(awk '/interface:/{print $2;exit}' <<<"$route_info")"
-  [[ "$iface" =~ ^en[0-9]+$ ]] || return 1
-  local_ip="$($IPCONFIG_BIN getifaddr "$iface" 2>/dev/null)" || return 1
+  if [[ "$UNAME_S" == Darwin ]]; then
+    route_info="$($ROUTE_BIN -n get "$LAN_HOST" 2>/dev/null)" || return 1
+    iface="$(awk '/interface:/{print $2;exit}' <<<"$route_info")"
+    [[ "$iface" =~ ^en[0-9]+$ ]] || return 1
+    local_ip="$($IPCONFIG_BIN getifaddr "$iface" 2>/dev/null)" || return 1
+  else
+    [[ -n "$IP_BIN" && -x "$IP_BIN" ]] || return 1
+    route_info="$("$IP_BIN" -4 route get "$LAN_HOST" 2>/dev/null | head -1)" || return 1
+    # 必须是二层直连路由（不经过网关 via），且排除回环/隧道/容器网卡
+    [[ " $route_info " != *" via "* ]] || return 1
+    iface="$(awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$route_info")"
+    local_ip="$(awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$route_info")"
+    [[ -n "$iface" && -n "$local_ip" ]] || return 1
+    [[ ! "$iface" =~ ^(lo|tun|tap|utun|tailscale|wg|docker|br-|veth) ]] || return 1
+  fi
   python3 - "$local_ip" "$LAN_HOST" "$LAN_CIDR" <<'PY' >/dev/null
 import ipaddress,sys
 local=ipaddress.ip_address(sys.argv[1]); host=ipaddress.ip_address(sys.argv[2]); net=ipaddress.ip_network(sys.argv[3],strict=False)
 raise SystemExit(0 if local in net and host in net else 1)
 PY
   [[ $? -eq 0 ]] || return 1
-  if [[ "$(uname -s)" == Darwin ]]; then
-    "$NC_BIN" -z -G 3 "$LAN_HOST" "$port" >/dev/null 2>&1
-  else
-    "$NC_BIN" -z -w 3 "$LAN_HOST" "$port" >/dev/null 2>&1
-  fi
+  tcp_probe "$LAN_HOST" "$port"
 }
 
 case "${1:-status}" in

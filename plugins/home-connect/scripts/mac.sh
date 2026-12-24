@@ -54,23 +54,48 @@ expand_path() {
 # shellcheck disable=SC1090
 source "${CONFIG_FILE}"
 
-[[ "${REMOTE_PORT}" =~ ^[0-9]+$ ]] || {
-  printf 'REMOTE_PORT must be numeric\n' >&2
+[[ -n "${HOME_MAC_IDENTITY:-}" ]] || {
+  printf 'Missing HOME_MAC_IDENTITY in %s\n' "${CONFIG_FILE}" >&2
   exit 1
 }
-[[ "${REMOTE_BIND_HOST}" =~ ^[A-Za-z0-9_.:-]+$ ]] || {
-  printf 'REMOTE_BIND_HOST contains unsupported characters\n' >&2
+HOME_MAC_IDENTITY="$(expand_path "${HOME_MAC_IDENTITY}")"
+[[ -f "${HOME_MAC_IDENTITY}" ]] || {
+  printf 'Missing identity file: %s\n' "${HOME_MAC_IDENTITY}" >&2
   exit 1
 }
 
-RELAY_IDENTITY="$(expand_path "${RELAY_IDENTITY}")"
-HOME_MAC_IDENTITY="$(expand_path "${HOME_MAC_IDENTITY}")"
-for key in "${RELAY_IDENTITY}" "${HOME_MAC_IDENTITY}"; do
-  [[ -f "${key}" ]] || {
-    printf 'Missing identity file: %s\n' "${key}" >&2
+require_lan_config() {
+  [[ -n "${HOME_MAC_USER:-}" ]] || {
+    printf 'Missing HOME_MAC_USER in %s\n' "${CONFIG_FILE}" >&2
     exit 1
   }
-done
+  [[ -n "${HOME_MAC_LAN_HOST:-}" ]] || {
+    printf 'Missing HOME_MAC_LAN_HOST in %s\n' "${CONFIG_FILE}" >&2
+    exit 1
+  }
+}
+
+require_relay_config() {
+  [[ "${REMOTE_PORT:-}" =~ ^[0-9]+$ ]] || {
+    printf 'REMOTE_PORT must be numeric\n' >&2
+    exit 1
+  }
+  [[ "${REMOTE_BIND_HOST:-}" =~ ^[A-Za-z0-9_.:-]+$ ]] || {
+    printf 'REMOTE_BIND_HOST contains unsupported characters\n' >&2
+    exit 1
+  }
+  for var in RELAY_HOST RELAY_ADMIN_USER RELAY_SSH_ALIAS HOME_SSH_ALIAS HOME_HOST_KEY_ALIAS HOME_MAC_USER RELAY_IDENTITY; do
+    [[ -n "${!var:-}" ]] || {
+      printf 'Missing %s in %s\n' "${var}" "${CONFIG_FILE}" >&2
+      exit 1
+    }
+  done
+  RELAY_IDENTITY="$(expand_path "${RELAY_IDENTITY}")"
+  [[ -f "${RELAY_IDENTITY}" ]] || {
+    printf 'Missing identity file: %s\n' "${RELAY_IDENTITY}" >&2
+    exit 1
+  }
+}
 
 tmp_config=""
 tmp_download=""
@@ -101,6 +126,7 @@ relay_ssh() {
   return "${rc}"
 }
 lan_ssh() {
+  require_lan_config
   local rc=0
   new_errtmp >"/dev/null"
   ssh -i "${HOME_MAC_IDENTITY}" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \
@@ -112,6 +138,7 @@ lan_ssh() {
 
 create_relay_config() {
   [[ -n "${tmp_config}" ]] && return
+  require_relay_config
   tmp_config="$(mktemp "${TMPDIR:-/tmp}/home-mac-ssh.XXXXXX")"
   cat >"${tmp_config}" <<SSHCONFIG
 Host ${RELAY_SSH_ALIAS}
@@ -175,6 +202,7 @@ case "${mode}" in
     exit "$?"
     ;;
   lan-check)
+    require_lan_config
     new_errtmp >/dev/null
     rc=0
     ssh -i "${HOME_MAC_IDENTITY}" -o BatchMode=yes -o ConnectTimeout=5 \
@@ -248,6 +276,7 @@ case "${mode}" in
     esac
     ;;
   get-lan)
+    require_lan_config
     [[ $# -ge 2 && $# -le 3 ]] || {
       usage >&2
       exit 2
@@ -269,6 +298,7 @@ case "${mode}" in
     exit "${rc}"
     ;;
   put-lan)
+    require_lan_config
     [[ $# -eq 3 ]] || {
       usage >&2
       exit 2
