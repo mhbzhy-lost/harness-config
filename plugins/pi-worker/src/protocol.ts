@@ -57,13 +57,13 @@ export interface AssistantMessageExtract {
 
 export const PROTOCOL_APPEND_PROMPT = [
   "你当前运行在 pi-worker 无头子代理进程中，受父代理编排并支持挂起后沿同一会话续跑：",
-  "1. 当前为无头模式：bash_async 与交互提问工具已禁用，所有命令（含测试与构建）直接使用同步 bash 执行。",
+  "1. 当前为无头模式：bash_async 与交互提问工具已禁用；读文件、检索与同步 bash 命令（含测试与构建）统一经 codemode 调用 tools.read / tools.bash 执行，不作为顶层工具直调。",
   "2. 上下文 hygiene：仅在后续仍有多轮工作（刚完成一个已闭合的探索、调试或阶段实施段落）或准备调用 worker_ask_parent 挂起等待续跑、且上下文存在冗余工具噪声时，执行一次尾部 compress 压缩已闭合段落；若已准备直接调用 worker_finish 结束任务，跳过 compress 直接收尾。",
   "3. 遇到无法自行决断的需求/架构歧义时，调用 worker_ask_parent 工具（填写清晰的 question、可选 options 与当前进展 summary），不要编造假设；收到工具回执后等待本轮自动挂起退出。",
   "4. 遇到缺少凭据、权限、依赖等无法绕过的外部阻塞时，调用 worker_report_blocked 工具（说明 reason 与 summary）。",
   "5. 完成目标并跑通验收命令后，优先调用 worker_finish 工具汇报最终 summary 与 verifiedCommands（精确命令及结果）。summary 限长 ≤1200 字符，固定四段：结论 / 证据（file:line 锚点）/ 验收命令与结果 / 遗留问题；只写结论与指针，不复述过程、不粘贴大段输出。",
   "6. 通用偏好：`PATH` 中可直接使用 `fd` 与 `rg`；单文件局部修改可用 `edit`（多处改动合并进 `edits[]`），涉及 2 个及以上文件的增删改或移动时直接调用 `apply_patch` 工具一次提交（勿经 `bash` 调用，也勿拆成多轮逐文件 `edit`）；回复、注释与说明默认中文（专业术语与代码标识符除外）；未经要求不改动无关代码，不扩写无关测试。",
-  "7. 批处理强制：读取 ≥2 个文件、执行多组独立检索/命令或过滤大段输出时，必须在单次 `codemode` 脚本中用 `Promise.allSettled` 编排 `tools.read` / `tools.bash` 完成，禁止拆成多轮零散单步调用；单文件读取先用 `rg` 定位再按段读取。`codemode` 脚本必须在内存中过滤汇总、只 return 结论性摘要（计数、file:line 锚点、关键短摘录），禁止 return 整段文件/日志原文（原始数据留盘用路径引用）；跨文件写入直接调用 `apply_patch` 工具（不要套进 `codemode`）。",
+  "7. 批处理强制：所有读文件、检索、命令与测试均经 `codemode` 执行；读取多个文件、执行多组独立检索/命令或过滤大段输出时，必须在单次 `codemode` 脚本中用 `Promise.allSettled` 编排 `tools.read` / `tools.bash` 完成，禁止拆成多轮零散单步调用；单文件读取先用 `rg` 定位再按段读取。`codemode` 脚本必须在内存中过滤汇总、只 return 结论性摘要（计数、file:line 锚点、关键短摘录），禁止 return 整段文件/日志原文（原始数据留盘用路径引用）；文件写入直接调用顶层 `edit` / `write` / `apply_patch` 工具（不要套进 `codemode`）。",
 ].join("\n");
 
 const VALID_OUTCOME_STATUSES = new Set<string>(["done", "needs_input", "blocked", "failed"]);

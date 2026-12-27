@@ -1496,24 +1496,45 @@ test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) =
       name: "read",
       description: "Read file contents.",
       parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
-      // 非文本 outputSchema：Pi 1.9.0+ 的 on 模式只为脚本调用有返回值形状的 direct 工具追加说明
       outputSchema: { type: "object", properties: { text: { type: "string" } } },
+    };
+    const bashTool = {
+      name: "bash",
+      description: "Execute a bash command.",
+      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+    };
+    const editTool = {
+      name: "edit",
+      description: "Edit a file in place.",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    };
+    const writeTool = {
+      name: "write",
+      description: "Write a file.",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    };
+    const applyPatchTool = {
+      name: "apply_patch",
+      description: "Apply a multi-file patch.",
+      parameters: { type: "object", properties: { patch: { type: "string" } }, required: ["patch"] },
     };
     const mcpTool = {
       name: "mcp__demo__ping",
       description: "Ping demo server.",
       parameters: { type: "object", properties: {} },
     };
+    const directTools = [readTool, bashTool, editTool, writeTool, applyPatchTool];
     // Pi 1.9.0+ 的 before_agent_start 处理器按 getAllTools() 的 exposure 决定列哪些工具、按 active 集识别 only 模式隐藏的 direct 工具
     const toolInfos = [
-      { ...readTool, exposure: "direct", namespace: undefined, promptGuidelines: [] },
+      ...directTools.map((tool) => ({ ...tool, exposure: "direct", namespace: undefined, promptGuidelines: [] })),
       { ...mcpTool, exposure: "codemode", namespace: undefined, promptGuidelines: [] },
     ];
-    const activeTools = ["codemode", readTool.name, mcpTool.name];
+    const activeTools = ["codemode", ...directTools.map((tool) => tool.name), mcpTool.name];
+    const directNames = new Set(directTools.map((tool) => tool.name));
     const loadout = {
-      declared: [readTool, mcpTool],
-      callable: [readTool, mcpTool],
-      getExposure: (name) => (name === "read" ? "direct" : "codemode"),
+      declared: [...directTools, mcpTool],
+      callable: [...directTools, mcpTool],
+      getExposure: (name) => (directNames.has(name) ? "direct" : "codemode"),
       getNamespace: () => undefined,
       getPromptGuidelines: () => [],
     };
@@ -1531,24 +1552,32 @@ test("test_codemode_on_and_only_extensions_lock_mode_over_settings", async (t) =
       return { loaded, def };
     };
 
-    // 1. codemode-on-ext.ts：即使 settings 返回相反的 mode="only" 与 inlineBudget=9999，仍锁定 on + 预算 0（不隐藏 direct 工具）
-    const on = await load(CODEMODE_ON_EXTENSION_PATH, { codemode: { mode: "only", inlineBudget: 9999 } });
+    // 1. codemode-on-ext.ts（读写模式）：即使 settings 漂移为 mode="on" 与 inlineBudget=9999，
+    // 仍隐藏 read/bash 等非写 direct 工具并保留 edit/write/apply_patch 在顶层直连，且 MCP 遵循预算 0
+    const on = await load(CODEMODE_ON_EXTENSION_PATH, { codemode: { mode: "on", inlineBudget: 9999 } });
     const onRendered = renderCodemodeSection(on.loaded, on.def, loadout);
-    assert.deepEqual(onRendered.result.hiddenDeclarations ?? [], []);
-    assert.ok(onRendered.result.descriptions?.read?.includes("Codemode:"));
-    assert.ok(onRendered.section.length > 0, "on 模式应生成 codemode 提示段");
-    assertDeclarationNotInlined(onRendered.section, mcpTool, "on 模式");
+    assert.deepEqual([...(onRendered.result.hiddenDeclarations ?? [])].sort(), ["bash", "read"]);
+    assert.ok(onRendered.section.length > 0, "读写模式应生成 codemode 提示段");
+    assertDeclarationNotInlined(onRendered.section, mcpTool, "读写模式");
+    // before_agent_start 之后再次 prepareLoadout，结果保持一致
+    const onPostLoadout = on.def.prepareLoadout(loadout);
+    assert.deepEqual([...(onPostLoadout.hiddenDeclarations ?? [])].sort(), ["bash", "read"]);
 
-    // 2. codemode-only-ext.ts：即使 settings 返回相反的 mode="on" 与 inlineBudget=100，仍锁定 only + 预算 0（隐藏 direct 工具）
+    // 2. codemode-only-ext.ts（只读模式）：即使 settings 返回相反的 mode="on" 与 inlineBudget=100，仍锁定 only + 预算 0（隐藏全部 direct 工具）
     const only = await load(CODEMODE_ONLY_EXTENSION_PATH, { codemode: { mode: "on", inlineBudget: 100 } });
     const onlyRendered = renderCodemodeSection(only.loaded, only.def, loadout);
-    assert.deepEqual(onlyRendered.result.hiddenDeclarations, [readTool.name]);
+    assert.deepEqual([...(onlyRendered.result.hiddenDeclarations ?? [])].sort(), ["apply_patch", "bash", "edit", "read", "write"]);
     assert.ok(onlyRendered.section.length > 0, "only 模式应生成 codemode 提示段");
     assertDeclarationNotInlined(onlyRendered.section, mcpTool, "only 模式");
 
     if (onRendered.hasPromptSection && onlyRendered.hasPromptSection) {
-      // Pi 1.9.0+：预算 0 仍列出脚本可调用的工具名；only 模式隐藏的 direct 工具声明为内联豁免集，预算 0 也完整列出
-      assert.ok(onRendered.section.includes(mcpTool.name), "on 模式应列出脚本可调用的 codemode 工具名");
+      // Pi 1.9.0+：预算 0 仍列出脚本可调用的 MCP 工具名；被隐藏的 read/bash 为内联豁免集，完整列出声明；
+      // 保留在顶层直连的写工具（edit/write/apply_patch）不重复塞进读写模式的 codemode 提示段
+      assert.ok(onRendered.section.includes(mcpTool.name), "读写模式应列出脚本可调用的 codemode 工具名");
+      assert.ok(onRendered.section.includes(readTool.description), "读写模式应完整内联被隐藏的 read 声明");
+      assert.ok(onRendered.section.includes(bashTool.description), "读写模式应完整内联被隐藏的 bash 声明");
+      assert.ok(!onRendered.section.includes(editTool.description), "读写模式不应把顶层 edit 重复内联进 codemode 段");
+      assert.ok(!onRendered.section.includes(applyPatchTool.description), "读写模式不应把顶层 apply_patch 重复内联进 codemode 段");
       assert.ok(onlyRendered.section.includes(readTool.name), "only 模式应列出被隐藏的 direct 工具名");
       assert.ok(onlyRendered.section.includes(mcpTool.name), "only 模式应列出脚本可调用的 codemode 工具名");
       assert.ok(onlyRendered.section.includes(readTool.description), "only 模式应完整内联被隐藏的 read 声明");

@@ -158,9 +158,13 @@ test("worker（读写完整态）离线捕获：协议 prompt + 项目 AGENTS.md
   }
 
   const { toolNames } = stats;
-  for (const expected of ["read", "bash", "edit", "write", "apply_patch", "codemode", "worker_finish", "worker_ask_parent", "worker_report_blocked", "compress"]) {
-    assert.ok(toolNames.includes(expected), `worker 顶层工具缺少: ${expected}`);
-  }
+  assert.deepEqual(
+    [...toolNames].sort(),
+    ["apply_patch", "codemode", "compress", "edit", "worker_ask_parent", "worker_finish", "worker_report_blocked", "write"],
+    "读写模式顶层工具面必须严格等于 codemode + 写工具 + 控制面工具（read/bash 等收口进 codemode）",
+  );
+  assert.ok(systemPrompt.includes("### `read`"), "读写模式 codemode 提示段应完整内联被隐藏的 read 声明");
+  assert.ok(systemPrompt.includes("### `bash`"), "读写模式 codemode 提示段应完整内联被隐藏的 bash 声明");
   for (const forbidden of FORBIDDEN_WORKER_TOOLS) {
     assert.ok(!toolNames.includes(forbidden), `worker 顶层工具不得出现: ${forbidden}`);
   }
