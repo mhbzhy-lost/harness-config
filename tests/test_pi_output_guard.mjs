@@ -4,10 +4,18 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { DEFAULT_MAX_CHARS, HINT_RESERVE_CHARS, guardToolResult, normalizeTerminalOutput, resolveMaxChars } from "../pi/extensions/output-guard/guard.ts";
+import {
+  DEFAULT_CODEMODE_MAX_CHARS,
+  DEFAULT_MAX_CHARS,
+  HINT_RESERVE_CHARS,
+  guardToolResult,
+  normalizeTerminalOutput,
+  resolveCodemodeMaxChars,
+  resolveMaxChars,
+} from "../pi/extensions/output-guard/guard.ts";
 import outputGuard, { createOutputGuardExtension } from "../pi/extensions/output-guard/output-guard.ts";
 
-const TRANSIENT_TOOLS = ["codemode", "bash", "bash_async", "mcp__deepseek_search__web_search"];
+const TRANSIENT_TOOLS = ["bash", "bash_async", "mcp__deepseek_search__web_search"];
 
 function tempRoot() {
   return realpathSync(mkdtempSync(join(tmpdir(), "pi-output-guard-")));
@@ -122,17 +130,48 @@ for (const toolName of TRANSIENT_TOOLS) {
   });
 }
 
+test("output-guard: codemode 默认 40,000 字符批处理阈值：31.5K 正常放行，超 40K 头尾截断并提示 tools.read/tools.bash", () => {
+  const root = tempRoot();
+  try {
+    const spillDir = join(root, "spill");
+    // 典型 codemode 批量读 / 原生 10k-token 截断体量（~31.5K）及恰好等于 40K 时零开销放行
+    assert.equal(guardToolResult(makeEvent("codemode", "x".repeat(31_500)), { spillDir }), undefined);
+    assert.equal(guardToolResult(makeEvent("codemode", "x".repeat(DEFAULT_CODEMODE_MAX_CHARS)), { spillDir }), undefined);
+    assert.equal(existsSync(spillDir), false, "放行时不应创建落盘目录");
+
+    // 超过 40,000 字符（如脚本经 @options 放宽 max_output_tokens 后吐大输出）仍被头尾截断并落盘
+    const text = makeLines(800);
+    assert.ok(text.length > DEFAULT_CODEMODE_MAX_CHARS);
+    const patch = guardToolResult(makeEvent("codemode", text), { spillDir });
+    assert.ok(patch);
+    const out = patch.content[0].text;
+    assert.ok(out.length <= DEFAULT_CODEMODE_MAX_CHARS + HINT_RESERVE_CHARS);
+    assert.ok(out.startsWith("L0001 "));
+    const hint = hintOf(out);
+    const spillPath = join(spillDir, "codemode-call-1.txt");
+    assert.equal(
+      hint,
+      `[output-guard 已截断：原输出 ${text.length} 字符 / 800 行；完整内容已保存至 ${spillPath}，可用 tools.read(path, offset, limit) 或 tools.bash(rg) 按需查阅]`,
+    );
+    assert.equal(readFileSync(spillPath, "utf8"), text);
+    assert.equal(patch.details.outputGuard.truncated, true);
+    assert.equal(patch.details.outputGuard.spillPath, spillPath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("output-guard: 单行超长压缩 JSON 按字符硬切，头尾仍保留", () => {
   const root = tempRoot();
   try {
     const spillDir = join(root, "spill");
-    const text = `{"k":"${"x".repeat(20_000)}"}`;
+    const text = `{"k":"${"x".repeat(50_000)}"}`;
     const patch = guardToolResult(makeEvent("codemode", text), { spillDir });
     assert.ok(patch);
     const out = patch.content[0].text;
-    assert.ok(out.length <= DEFAULT_MAX_CHARS + HINT_RESERVE_CHARS);
-    assert.ok(out.startsWith(text.slice(0, 6_000)), "头部应按字符保留前缀");
-    assert.ok(out.includes(text.slice(-2_000)), "尾部应按字符保留后缀");
+    assert.ok(out.length <= DEFAULT_CODEMODE_MAX_CHARS + HINT_RESERVE_CHARS);
+    assert.ok(out.startsWith(text.slice(0, 24_000)), "头部应按字符保留前缀");
+    assert.ok(out.includes(text.slice(-8_000)), "尾部应按字符保留后缀");
     assert.ok(out.includes("[output-guard 已省略 "), "中间应插入省略标记");
     assert.equal(patch.details.outputGuard.originalLines, 1);
     assert.equal(readFileSync(patch.details.outputGuard.spillPath, "utf8"), text);
@@ -252,7 +291,7 @@ test("output-guard: 超长落盘路径压缩提示，截断后总长仍 ≤ maxC
     mkdirSync(spillDir, { recursive: true });
     const patch = guardToolResult(makeEvent("codemode", "z".repeat(50_000)), { spillDir });
     assert.ok(patch);
-    assert.ok(patch.content[0].text.length <= DEFAULT_MAX_CHARS + HINT_RESERVE_CHARS);
+    assert.ok(patch.content[0].text.length <= DEFAULT_CODEMODE_MAX_CHARS + HINT_RESERVE_CHARS);
     assert.equal(patch.details.outputGuard.spillPath, join(spillDir, "codemode-call-1.txt"));
     assert.ok(existsSync(patch.details.outputGuard.spillPath));
   } finally {
@@ -260,7 +299,7 @@ test("output-guard: 超长落盘路径压缩提示，截断后总长仍 ≤ maxC
   }
 });
 
-test("output-guard: PI_OUTPUT_GUARD_MAX_CHARS 环境变量生效，非法值回退默认", () => {
+test("output-guard: PI_OUTPUT_GUARD[_CODEMODE]_MAX_CHARS 环境变量生效，非法值回退默认", () => {
   assert.equal(resolveMaxChars({}), DEFAULT_MAX_CHARS);
   assert.equal(resolveMaxChars({ PI_OUTPUT_GUARD_MAX_CHARS: undefined }), DEFAULT_MAX_CHARS);
   assert.equal(resolveMaxChars({ PI_OUTPUT_GUARD_MAX_CHARS: "5000" }), 5000);
@@ -269,7 +308,10 @@ test("output-guard: PI_OUTPUT_GUARD_MAX_CHARS 环境变量生效，非法值回�
   assert.equal(resolveMaxChars({ PI_OUTPUT_GUARD_MAX_CHARS: "100000" }), 100_000, "上界合法");
   for (const bad of ["", "abc", "100", "1999", "100001", "3000.5", "-5000", "1e4"]) {
     assert.equal(resolveMaxChars({ PI_OUTPUT_GUARD_MAX_CHARS: bad }), DEFAULT_MAX_CHARS, `非法值 ${JSON.stringify(bad)} 应回退默认`);
+    assert.equal(resolveCodemodeMaxChars({ PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS: bad }), DEFAULT_CODEMODE_MAX_CHARS, `非法值 ${JSON.stringify(bad)} 应回退 codemode 默认`);
   }
+  assert.equal(resolveCodemodeMaxChars({}), DEFAULT_CODEMODE_MAX_CHARS);
+  assert.equal(resolveCodemodeMaxChars({ PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS: "25000" }), 25_000);
 
   const root = tempRoot();
   try {
@@ -278,6 +320,9 @@ test("output-guard: PI_OUTPUT_GUARD_MAX_CHARS 环境变量生效，非法值回�
     assert.ok(guardToolResult(makeEvent("bash", text), { spillDir, env: { PI_OUTPUT_GUARD_MAX_CHARS: "3000" } }), "合法覆盖应生效");
     assert.equal(guardToolResult(makeEvent("bash", text), { spillDir, env: { PI_OUTPUT_GUARD_MAX_CHARS: "100" } }), undefined, "非法值回退默认阈值后应放行");
     assert.ok(guardToolResult(makeEvent("bash", text), { spillDir, maxChars: 2000, env: { PI_OUTPUT_GUARD_MAX_CHARS: "9000" } }), "显式 maxChars 优先于环境变量，仍按 2000 截断");
+    assert.ok(guardToolResult(makeEvent("codemode", "x".repeat(25_000)), { spillDir, env: { PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS: "20000" } }), "codemode 专属环境变量覆盖应生效");
+    assert.equal(guardToolResult(makeEvent("codemode", "x".repeat(25_000)), { spillDir, env: { PI_OUTPUT_GUARD_MAX_CHARS: "3000" } }), undefined, "普通工具环境变量不应误伤 codemode 批处理阈值");
+    assert.ok(guardToolResult(makeEvent("codemode", "x".repeat(5_000)), { spillDir, maxChars: 2000 }), "显式 maxChars 统一覆盖含 codemode");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

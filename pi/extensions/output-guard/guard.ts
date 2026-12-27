@@ -13,10 +13,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const DEFAULT_MAX_CHARS = 10_000;
+/** codemode 为多工具并发批处理聚合出口，默认对齐 Pi 原生 10,000 tokens（40,000 字符）预算，避免二次腰斩。 */
+export const DEFAULT_CODEMODE_MAX_CHARS = 40_000;
 export const MIN_MAX_CHARS = 2_000;
 export const MAX_MAX_CHARS = 100_000;
 export const HINT_RESERVE_CHARS = 600;
 export const READ_TOOL_NAME = "read";
+export const CODEMODE_TOOL_NAME = "codemode";
 
 /** 头部 ~65% + 尾部 ~25%，剩余约 10% 留给省略标记。 */
 const HEAD_RATIO = 0.65;
@@ -70,8 +73,10 @@ export interface ToolResultPatch {
 }
 
 export interface GuardOptions {
-  /** 覆盖阈值；缺省读取 env.PI_OUTPUT_GUARD_MAX_CHARS，再回退 DEFAULT_MAX_CHARS。 */
+  /** 覆盖所有工具阈值；缺省按工具类型读取 env.PI_OUTPUT_GUARD[_CODEMODE]_MAX_CHARS 或默认值。 */
   maxChars?: number;
+  /** 覆盖 codemode 专属阈值；缺省读取 env.PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS，再回退 DEFAULT_CODEMODE_MAX_CHARS。 */
+  codemodeMaxChars?: number;
   /** 完整原文落盘目录；缺省 join(tmpdir(), "pi-output-guard")。 */
   spillDir?: string;
   /** 环境变量来源，便于单测隔离；缺省 process.env。 */
@@ -82,12 +87,21 @@ export function defaultSpillDir(): string {
   return join(tmpdir(), DEFAULT_SPILL_DIR_NAME);
 }
 
+function parseBoundedChars(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return fallback;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= MIN_MAX_CHARS && value <= MAX_MAX_CHARS ? value : fallback;
+}
+
 /** 解析 PI_OUTPUT_GUARD_MAX_CHARS：仅接受 [MIN_MAX_CHARS, MAX_MAX_CHARS] 内的纯整数，非法值回退默认。 */
 export function resolveMaxChars(env: Record<string, string | undefined> = process.env): number {
-  const raw = env.PI_OUTPUT_GUARD_MAX_CHARS?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_MAX_CHARS;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value >= MIN_MAX_CHARS && value <= MAX_MAX_CHARS ? value : DEFAULT_MAX_CHARS;
+  return parseBoundedChars(env.PI_OUTPUT_GUARD_MAX_CHARS, DEFAULT_MAX_CHARS);
+}
+
+/** 解析 PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS：仅接受 [MIN_MAX_CHARS, MAX_MAX_CHARS] 内的纯整数，非法值回退 DEFAULT_CODEMODE_MAX_CHARS。 */
+export function resolveCodemodeMaxChars(env: Record<string, string | undefined> = process.env): number {
+  return parseBoundedChars(env.PI_OUTPUT_GUARD_CODEMODE_MAX_CHARS, DEFAULT_CODEMODE_MAX_CHARS);
 }
 
 interface TextSlice {
@@ -255,7 +269,10 @@ export function guardToolResult(event: ToolResultEventLike, options: GuardOption
     else nonTextBlocks.push(block);
   }
   const originalChars = textParts.reduce((sum, part) => sum + part.length, 0);
-  const maxChars = options.maxChars ?? resolveMaxChars(options.env);
+  const isCodemode = event.toolName === CODEMODE_TOOL_NAME;
+  const maxChars =
+    options.maxChars ??
+    (isCodemode ? (options.codemodeMaxChars ?? resolveCodemodeMaxChars(options.env)) : resolveMaxChars(options.env));
   if (originalChars <= maxChars) return undefined;
 
   const text = textParts.join("\n");
@@ -301,8 +318,11 @@ export function guardToolResult(event: ToolResultEventLike, options: GuardOption
   const marker = `\n[output-guard 已省略 ${omittedLines} 行 / ${omittedChars} 字符]\n`;
   const callId = typeof event.toolCallId === "string" ? event.toolCallId : "result";
   const spill = spillText(norm.text, event.toolName, callId, options.spillDir ?? defaultSpillDir());
+  const readBackHint = isCodemode
+    ? "可用 tools.read(path, offset, limit) 或 tools.bash(rg) 按需查阅"
+    : "可用 read(path, offset, limit) 或 rg 按需查阅";
   const hint = spill.path
-    ? `[output-guard 已截断：原输出 ${originalChars} 字符 / ${originalLines} 行；完整内容已保存至 ${spill.path}，可用 read(path, offset, limit) 或 rg 按需查阅]`
+    ? `[output-guard 已截断：原输出 ${originalChars} 字符 / ${originalLines} 行；完整内容已保存至 ${spill.path}，${readBackHint}]`
     : `[output-guard 已截断：原输出 ${originalChars} 字符 / ${originalLines} 行；完整内容未能落盘（磁盘写入失败），请缩小输出范围或分段执行后重试]`;
   const finalText = `${head.text}${marker}${tail.text}\n\n${capHint(hint)}`;
   return buildPatch(finalText, nonTextBlocks, event, {
