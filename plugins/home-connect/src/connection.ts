@@ -216,12 +216,16 @@ export function settle(
 
 let lanCache: { value: boolean; expiresAt: number } | null = null;
 let lanInFlight: Promise<boolean> | null = null;
+let macLanCache: { value: boolean; expiresAt: number } | null = null;
+let macLanInFlight: Promise<boolean> | null = null;
 let lanEpoch = 0;
 
 export function invalidateLanCache(): void {
 	lanEpoch += 1;
 	lanCache = null;
 	lanInFlight = null;
+	macLanCache = null;
+	macLanInFlight = null;
 }
 
 async function lanAvailable(): Promise<boolean> {
@@ -248,6 +252,32 @@ async function lanAvailable(): Promise<boolean> {
 	return probe;
 }
 
+/** 家中 Mac 独立的 LAN 探测：直接校验本机到 HOME_MAC_LAN_HOST 的二层路由、CIDR 与 SSH 端口，
+ *  避免 5090D 启动为 Native Ubuntu（Windows 22222 不监听）时把 Mac 误判为不在家而强走中继。 */
+async function macLanAvailable(): Promise<boolean> {
+	if (macLanCache && Date.now() < macLanCache.expiresAt) {
+		return macLanCache.value;
+	}
+	if (macLanInFlight) {
+		return macLanInFlight;
+	}
+	const epoch = lanEpoch;
+	const probe = (async () => {
+		try {
+			const result = await run(["mac", "lan-probe"], { timeoutSec: CHECK_TIMEOUT_SEC });
+			const available = result.code === 0 && /tcp=reachable/.test(result.stdout);
+			if (epoch === lanEpoch) {
+				macLanCache = { value: available, expiresAt: Date.now() + LAN_CACHE_TTL_MS };
+			}
+			return available;
+		} finally {
+			if (macLanInFlight === probe) macLanInFlight = null;
+		}
+	})();
+	macLanInFlight = probe;
+	return probe;
+}
+
 /** mac 需要显式选 LAN/中继；windows、wsl 与 linux 由 connect.sh 内部按 LAN 优先自动选路。 */
 export function channelFor(target: Target, lan: boolean): string {
 	if (target === "mac") return lan ? "lan" : "relay";
@@ -257,6 +287,14 @@ export function channelFor(target: Target, lan: boolean): string {
 async function isLan(): Promise<boolean> {
 	try {
 		return await lanAvailable();
+	} catch {
+		return false;
+	}
+}
+
+export async function isMacLan(): Promise<boolean> {
+	try {
+		return await macLanAvailable();
 	} catch {
 		return false;
 	}
@@ -303,7 +341,7 @@ export async function execRemote(
 	options: { maxCaptureBytes?: number } = {},
 ) {
 	if (HOST_MODE && target === "mac") return { result: await runLocal(command, timeoutSec, options), channel: "local", woke: false };
-	const lan = await isLan();
+	const lan = target === "mac" ? await isMacLan() : await isLan();
 	const lanState = lan ? "available" : "unavailable";
 	const prefix = execPrefix(target, lan);
 	const first = await run(prefix, { input: command, timeoutSec, maxCaptureBytes: options.maxCaptureBytes, lanState });
@@ -333,7 +371,7 @@ export async function copyFile(
 		const args = direction === "put" ? ["wslwin", "put", localPath, remotePath] : ["wslwin", "get", remotePath, localPath];
 		return { result: await run(args, { timeoutSec: options.timeoutSec ?? 300 }), channel: "lan" };
 	}
-	const lan = await isLan();
+	const lan = target === "mac" ? await isMacLan() : await isLan();
 	const lanState = lan ? "available" : "unavailable";
 	const runOpts: RunOptions = options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec, lanState } : { lanState };
 	if (target === "mac") {

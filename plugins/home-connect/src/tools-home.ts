@@ -6,7 +6,7 @@
 import {
 	CHECK_TIMEOUT_SEC, DEFAULT_EXEC_TIMEOUT_SEC, TARGETS, WAKE_TIMEOUT_SEC,
 	acquireCopy, capOutput, channelFor, copyBatchWindows, copyFile, copyBusy,
-	execRemote, isResetInProgress, keyValues, reachable, releaseCopy, resetHomeConnect, run, wslPrefix,
+	execRemote, isMacLan, isResetInProgress, keyValues, reachable, releaseCopy, resetHomeConnect, run, wslPrefix,
 	type Target,
 } from "./connection.ts";
 import { failure, textResult, type ToolDefinition } from "./mcp.ts";
@@ -230,11 +230,12 @@ export async function callHomeTool(name: string, args: Record<string, unknown>) 
 			lan: { exitCode: lan.code, available: lanOk, ...keyValues(lan.stdout) },
 		};
 		if (target) {
-			const check = await reachable(target, lanOk);
+			const effectiveLan = target === "mac" ? await isMacLan() : lanOk;
+			const check = await reachable(target, effectiveLan);
 			report[target] = {
 				reachable: check.code === 0,
 				exitCode: check.code,
-				channel: channelFor(target, lanOk),
+				channel: channelFor(target, effectiveLan),
 				output: capOutput(`${check.stdout}${check.stderr}`.trim()),
 			};
 		}

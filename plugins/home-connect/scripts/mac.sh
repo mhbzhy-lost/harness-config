@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="${HOME_CONNECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${HOME_CONNECT_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 ROOT_ENV="${HOME_MAC_ROOT_ENV:-${ROOT}/.env}"
 CONFIG_FILE="${HOME_TUNNEL_CONFIG:-${ROOT}/config/mac-tunnel.env}"
 
@@ -14,6 +15,7 @@ Usage: scripts/connect.sh [--check|lan-check|status|sh|get <remote> [local]|get-
   sh                run a remote shell script: stdin/heredoc (recommended, zero
                     quoting) or a single-quoted one-liner argument; goes through
                     the relay - see also `lan sh`
+  lan-probe         verify home LAN route/CIDR and TCP reachability to home Mac
   lan-check         non-interactive hostname probe directly over the LAN
   lan -- <cmd...>   run a remote command directly over the LAN (no relay); on home LAN only
   lan sh            run a remote shell script over the LAN: stdin/heredoc or a
@@ -199,6 +201,20 @@ case "${mode}" in
   --check)
     create_relay_config
     relay_ssh -o BatchMode=yes "${HOME_SSH_ALIAS}" hostname
+    exit "$?"
+    ;;
+  lan-probe)
+    require_lan_config
+    LAN_SCRIPT="${SCRIPT_DIR}/lan.sh"
+    [[ -x "${LAN_SCRIPT}" ]] || {
+      printf 'Missing LAN probe script: %s\n' "${LAN_SCRIPT}" >&2
+      exit 1
+    }
+    probe_host=""
+    if [[ "${HOME_MAC_LAN_HOST}" =~ ^[0-9.]+$ ]]; then
+      probe_host="${HOME_MAC_LAN_HOST}"
+    fi
+    LAN_PROBE_HOST="${probe_host}" "${LAN_SCRIPT}" tcp-check "${HOME_MAC_LAN_PORT:-22}"
     exit "$?"
     ;;
   lan-check)
