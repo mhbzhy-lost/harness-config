@@ -13,7 +13,7 @@ description: Use when connecting to or operating home machines — home Mac, Win
 
 | `target` | 机器 | 远程 shell | 自动选路（按序尝试） | 唤醒 |
 |---|---|---|---|---|
-| `mac` | 家中 Mac | bash | 按 LAN 可用性：上传走 LAN；下载 LAN 优先、否则杭州中继 | — |
+| `mac` | 家中 Mac | bash | 按 LAN 可用性：上传与下载均 LAN 优先、否则杭州中继 | — |
 | `windows` | 家中 Windows（OpenSSH） | PowerShell | ① LAN 直连 → ② Tailscale 直连 → ③ 杭州中继兜底 | — |
 | `wsl` | Windows 内的 WSL2 Ubuntu | bash | ① LAN 直连 → ② 杭州中继兜底（不经 Tailscale） | ✅ `home_wake`（idle 约 60 秒自动关机） |
 | `linux` | Native Ubuntu（5090D，Tailscale 名 `ubuntu-5090d`） | bash | ① LAN 直连（默认 `192.168.31.25`）→ ② Tailscale 直连 → ③ 杭州中继兜底 | — 无需（不 idle 关机，不做唤醒重试） |
@@ -27,7 +27,7 @@ description: Use when connecting to or operating home machines — home Mac, Win
 | `home_status` | Tailscale 在线、是否在家（LAN）、指定通道可达性、实际走 LAN 还是中继（可带 `target`） |
 | `home_exec` | 在通道上执行命令：`windows` 用 PowerShell，`mac` / `wsl` / `linux` 用 bash；可多行（短时命令首选） |
 | `home_exec_bg` | **仅 Antigravity 暴露**：后台异步执行长时远程命令（下载、编译、安装、长脚本等，默认不设本地超时），完成后由宿主自动唤醒；其他环境沿用 `home_exec` |
-| `home_copy` | 传文件：mac 上传走 LAN、下载按 LAN 选路；windows 仅上传（多文件用 `files` 批量模式，单条 sftp 会话）；wsl / linux 双向。同一时刻只允许一个 copy 任务（含批量），并发立即报错 |
+| `home_copy` | 传文件：mac 上传/下载均按 LAN 选路（LAN 优先，否则杭州中继）；windows 仅上传（多文件用 `files` 批量模式，单条 sftp 会话）；wsl / linux 双向。同一时刻只允许一个 copy 任务（含批量），并发立即报错 |
 | `home_copy_bg` | **仅 Antigravity 暴露**：后台异步大文件/批量传输（共享同一单飞传输门禁，不设本地超时）；其他环境沿用 `home_copy` |
 | `home_wake` | 显式唤醒 WSL（`home_exec` 对 `wsl` 已自动重试，通常无需单独调用；`linux` 无需唤醒） |
 | `home_reset` | 救援：终止本插件正在执行的远程命令/传输、清理 SSH ControlMaster；不终止远端脱离 SSH 的后台任务 |

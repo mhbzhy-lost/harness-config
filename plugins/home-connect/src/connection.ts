@@ -376,7 +376,9 @@ export async function copyFile(
 	const runOpts: RunOptions = options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec, lanState } : { lanState };
 	if (target === "mac") {
 		const args = direction === "put"
-			? ["mac", "put-lan", localPath, remotePath]
+			? lan
+				? ["mac", "put-lan", localPath, remotePath]
+				: ["mac", "put", localPath, remotePath]
 			: lan
 				? ["mac", "get-lan", remotePath, localPath]
 				: ["mac", "get", remotePath, localPath];

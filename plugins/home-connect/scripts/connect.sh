@@ -14,7 +14,7 @@ usage() {
 Usage: connect.sh <target> <operation> [args...]
 
   ts|tailscale <status|peers|ping NAME|require-direct NAME|tcp-check NAME PORT>
-  mac   <sh|--check|lan-check|status|get|get-lan|put-lan|lan sh|lan --|--|--sudo> ...
+  mac   <sh|--check|lan-check|status|get|put|get-lan|put-lan|lan sh|lan --|--|--sudo> ...
         （远程 shell 一律 mac sh <<'EOF' / mac lan sh <<'EOF'，stdin/heredoc 零转义）
   windows <windows-check|win-sh|win-exec|...>  (LAN 优先，再走 Tailscale，最后杭州中继兜底)
   windows-relay <windows-check|win-sh|win-exec|...>  (强制经杭州中继直连 Windows)

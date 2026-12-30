@@ -79,7 +79,7 @@ const BASE_HOME_TOOLS: ToolDefinition[] = [
 	{
 		name: "home_copy",
 		description:
-			"在本地与家中设备之间传文件。mac 上传走 LAN、下载按 LAN 可用性选直连或中继；windows 只支持上传（下载应在远端直连拉取，避免中继计费）；wsl / linux 支持双向。大文件不要走中继。单文件模式传 localPath/remotePath；批量模式传 files 数组（仅 windows put，单条 sftp 会话内串行传输）。同一时刻只允许一个传输任务（含批量），并发调用会立即报错。",
+			"在本地与家中设备之间传文件。mac 上传/下载均按 LAN 可用性选直连或中继；windows 只支持上传（下载应在远端直连拉取，避免中继计费）；wsl / linux 支持双向。大文件不要走中继。单文件模式传 localPath/remotePath；批量模式传 files 数组（仅 windows put，单条 sftp 会话内串行传输）。同一时刻只允许一个传输任务（含批量），并发调用会立即报错。",
 		inputSchema: COPY_INPUT_SCHEMA,
 	},
 	{

@@ -8,7 +8,7 @@ CONFIG_FILE="${HOME_TUNNEL_CONFIG:-${ROOT}/config/mac-tunnel.env}"
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/connect.sh [--check|lan-check|status|sh|get <remote> [local]|get-lan <absolute-remote-path> [local]|put-lan <local-file> <absolute-remote-path>|-- <remote command>]
+Usage: scripts/connect.sh [--check|lan-check|status|sh|get <remote> [local]|put <local-file> <absolute-remote-path>|get-lan <absolute-remote-path> [local]|put-lan <local-file> <absolute-remote-path>|-- <remote command>]
 
   (no args)         interactive SSH session to the home Mac
   --check           non-interactive hostname probe through the relay
@@ -30,6 +30,10 @@ Usage: scripts/connect.sh [--check|lan-check|status|sh|get <remote> [local]|get-
                     get-lan while on the home LAN (run lan-check first)
   get --stdout <remote>
                     print the remote file to stdout
+  put <local-file> <absolute-remote-path>
+                    upload one regular local file through the relay
+                    NOTE: goes through the metered relay - for large files prefer
+                    put-lan while on the home LAN (run lan-check first)
   get-lan <absolute-remote-path> [local]
                     fetch one remote file directly over the LAN (no relay, no
                     metered traffic); run lan-check first, fails fast when not
@@ -290,6 +294,29 @@ case "${mode}" in
         exit 2
         ;;
     esac
+    ;;
+  put)
+    create_relay_config
+    [[ $# -eq 3 ]] || {
+      usage >&2
+      exit 2
+    }
+    [[ -f "$2" && ! -L "$2" ]] || {
+      printf 'Local path must be a regular file\n' >&2
+      exit 2
+    }
+    case "$3" in
+      /*) ;;
+      *)
+        printf 'Remote path must be absolute\n' >&2
+        exit 2
+        ;;
+    esac
+    new_errtmp >/dev/null
+    rc=0
+    scp -F "${tmp_config}" "${CM_OPTS[@]}" "$2" "${HOME_SSH_ALIAS}:$3" 2>"${errtmp}" || rc=$?
+    pq_filter <"${errtmp}" >&2
+    exit "${rc}"
     ;;
   get-lan)
     require_lan_config
